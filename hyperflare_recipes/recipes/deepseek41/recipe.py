@@ -39,6 +39,8 @@ from .config import (
     DFLY2_REPOSITORY,
     DFLY2_REVISION,
     dp_ep_collective_bytes,
+    dp_ep_narrow_collective_bytes,
+    dp_ep_narrow_weights_bytes,
     dp_ep_replicated_weights_bytes,
     replicated_attention_bytes,
 )
@@ -233,6 +235,23 @@ class DeepSeek41Parameters(RecipeParameters):
         status_label=lambda v: f"EP hetero-recv>={v}" if v > 0 else None,
         in_dict=False,
     )
+    dp_ep_narrow_max_fleet_concurrency: int = param(
+        0,
+        flag="--dp-ep-narrow-max-fleet-concurrency",
+        group="advanced options",
+        metavar="N",
+        value_type=int,
+        min_value=0,
+        max_value=64,
+        scope=ParameterScope.NONE,
+        requires_speculation=True,
+        help="maximum fleet-wide concurrent requests served by embedded TP-Attention + EP-local-MoE"
+             " (narrow-*) graphs inside a --dp-ep package (0=off, recommended 32, cap min(64,"
+             " per-rank concurrency); fleet demand above N switches to wide DP-EP up to"
+             " world_size * per-rank concurrency)",
+        status_label=lambda v: f"narrow TP<={v} fleet" if v > 0 else None,
+        in_dict=False,
+    )
     # Recipe capability constraints (never CLI flags or manifest entries).
     # Single-host PCIe TP=3 requires TP=3 support in b12x DcpAllToAll; cross-host SM121
     # (GB10, 1 GPU/host over RoCE) uses roce_oneshot collectives, which support TP3 alongside TP4/TP6.
@@ -323,6 +342,22 @@ class DeepSeek41Parameters(RecipeParameters):
             for dest, flag, default in self._DP_EP_DEPENDENT_OPTIONS:
                 if getattr(self, dest) != default:
                     raise ValueError(f"{flag} requires --dp-ep")
+        if (
+            type(self.dp_ep_narrow_max_fleet_concurrency) is not int
+            or not 0 <= self.dp_ep_narrow_max_fleet_concurrency <= 64
+        ):
+            raise ValueError("dp_ep_narrow_max_fleet_concurrency must be an integer in [0, 64]")
+        if self.dp_ep_narrow_max_fleet_concurrency > 0 and not self.dp_ep:
+            raise ValueError("--dp-ep-narrow-max-fleet-concurrency requires --dp-ep")
+        if self.dp_ep_narrow_max_fleet_concurrency > 0 and (
+            self.speculation is None or self.speculation.draft_tokens < 1
+        ):
+            raise ValueError("--dp-ep-narrow-max-fleet-concurrency requires positive learned draft depth")
+        if self.dp_ep_narrow_max_fleet_concurrency > self.max_concurrency:
+            raise ValueError(
+                f"--dp-ep-narrow-max-fleet-concurrency ({self.dp_ep_narrow_max_fleet_concurrency})"
+                f" cannot exceed per-rank concurrency ({self.max_concurrency})"
+            )
         if self.dp_ep and (self.row_shard_prefill or self.row_shard_attention):
             raise ValueError("--dp-ep cannot be combined with --row-shard-prefill or --row-shard-attention")
         if self.dp_ep and self.vocabulary_parallel_sampling:
@@ -389,6 +424,15 @@ class DeepSeek41Parameters(RecipeParameters):
                 )
                 if type(raw_per_rank) is not int or not 1 <= raw_per_rank <= limit:
                     raise UsageError(f"--max-concurrency-per-rank for {alias} must be 1 through {limit}")
+                raw_narrow = getattr(args, "dp_ep_narrow_max_fleet_concurrency", None)
+                effective_narrow = (
+                    raw_narrow if raw_narrow is not None else self.dp_ep_narrow_max_fleet_concurrency
+                )
+                if type(effective_narrow) is int and effective_narrow > raw_per_rank:
+                    raise UsageError(
+                        f"--dp-ep-narrow-max-fleet-concurrency ({effective_narrow})"
+                        f" cannot exceed per-rank concurrency ({raw_per_rank})"
+                    )
                 # Forward into canonical per-rank max_concurrency on a shallow copy so
                 # RecipeParameters.resolve() propagates it into composed subgroups without
                 # mutating the caller's parsed namespace.
@@ -410,7 +454,50 @@ class DeepSeek41Parameters(RecipeParameters):
                         f"{setting.source} max_concurrency={setting.value} is ambiguous with --dp-ep;"
                         " pass --max-concurrency-per-rank N explicitly (fleet slots = N * world_size)"
                     )
+            raw_narrow = getattr(args, "dp_ep_narrow_max_fleet_concurrency", None)
+            effective_narrow = (
+                raw_narrow if raw_narrow is not None else self.dp_ep_narrow_max_fleet_concurrency
+            )
+            if type(effective_narrow) is int and effective_narrow > self.max_concurrency:
+                raise UsageError(
+                    f"--dp-ep-narrow-max-fleet-concurrency ({effective_narrow})"
+                    f" cannot exceed per-rank concurrency ({self.max_concurrency})"
+                )
         return super().resolve(args, configuration, alias, context)
+
+    def capacity_relief_options(self, attempt, context: ParameterContext) -> list[str]:
+        if not (self.dp_ep and self.dp_ep_narrow_max_fleet_concurrency > 0):
+            return super().capacity_relief_options(attempt, context)
+        ctx = replace(context, root=self)
+        options: list[str] = []
+        for limit in range(self.max_concurrency - 1, 0, -1):
+            narrow = min(self.dp_ep_narrow_max_fleet_concurrency, limit)
+            candidate = replace(
+                self,
+                max_concurrency=limit,
+                dp_ep_narrow_max_fleet_concurrency=narrow,
+            )
+            if candidate.vision is not None and candidate.vision.image_concurrency is not None:
+                candidate = replace(
+                    candidate,
+                    vision=replace(candidate.vision, image_concurrency=min(candidate.vision.image_concurrency, limit)),
+                )
+            if attempt(candidate) is not None:
+                suggestion = f"--max-concurrency-per-rank {limit}"
+                if narrow < self.dp_ep_narrow_max_fleet_concurrency:
+                    suggestion += f" --dp-ep-narrow-max-fleet-concurrency {narrow}"
+                options.append(suggestion)
+                break
+        if attempt(replace(self, dp_ep_narrow_max_fleet_concurrency=0)) is not None:
+            options.append("--dp-ep-narrow-max-fleet-concurrency 0")
+        if self.vision is not None:
+            options.extend(self.vision.capacity_relief_options(attempt, ctx))
+        if self.speculation is not None:
+            options.extend(self.speculation.capacity_relief_options(attempt, ctx))
+        for dc_field, subgroup in self._subgroups():
+            if dc_field.name not in ("vision", "speculation"):
+                options.extend(subgroup.capacity_relief_options(attempt, ctx))
+        return options
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
@@ -455,6 +542,14 @@ class DeepSeek41Parameters(RecipeParameters):
             for dest, flag, default in self._DP_EP_DEPENDENT_OPTIONS:
                 if flag in context.explicit_flags or getattr(self, dest) != default:
                     raise UsageError(f"{flag} requires --dp-ep")
+        if self.dp_ep_narrow_max_fleet_concurrency > 0:
+            if self.speculation is None or self.speculation.draft_tokens < 1:
+                raise UsageError("--dp-ep-narrow-max-fleet-concurrency requires positive learned draft depth")
+            if self.dp_ep_narrow_max_fleet_concurrency > self.max_concurrency:
+                raise UsageError(
+                    f"--dp-ep-narrow-max-fleet-concurrency ({self.dp_ep_narrow_max_fleet_concurrency})"
+                    f" cannot exceed per-rank concurrency ({self.max_concurrency})"
+                )
         if self.speculation is not None and self.speculation.method == "dfly2":
             if self.speculation.draft_tokens < 1:
                 raise UsageError("DeepSeek V4.1 DFly2 requires positive draft depth")
@@ -606,7 +701,37 @@ class DeepSeek41Parameters(RecipeParameters):
                 dispatch_codec=self.ep_dispatch_codec,
                 combine_codec=self.ep_combine_codec,
             )
-            return weights_bytes + replicated + ep_buffers
+            narrow_bytes = 0
+            if self.dp_ep_narrow_max_fleet_concurrency > 0:
+                narrow_vp = (
+                    context.world_size in self.vocabulary_parallel_world_sizes
+                    and self.draft_quantization.markov_head_quantization != "nvfp4"
+                )
+                narrow_weight_bytes = dp_ep_narrow_weights_bytes(
+                    context.world_size,
+                    speculation=spec_enabled,
+                    draft_head_quantization=self.draft_quantization.draft_head_quantization,
+                )
+                narrow_coll_bytes = dp_ep_narrow_collective_bytes(
+                    context.world_size,
+                    max_fleet_concurrency=self.dp_ep_narrow_max_fleet_concurrency,
+                    prefill_chunk=self.prefill_chunk,
+                    packed_prefill=self.packed_prefill,
+                    speculation=spec_enabled,
+                    widths=self.speculation.widths if spec_enabled else (1,),
+                    draft_tokens=self.speculation.draft_tokens if spec_enabled else 0,
+                    token_capacity=(
+                        self.speculation.effective_token_capacity(self.max_concurrency)
+                        if spec_enabled else None
+                    ),
+                    graph_budget=(
+                        self.speculation.effective_graph_budget(self.max_concurrency)
+                        if spec_enabled else 24
+                    ),
+                    vocabulary_parallel_sampling=narrow_vp,
+                )
+                narrow_bytes = narrow_weight_bytes + narrow_coll_bytes
+            return weights_bytes + replicated + ep_buffers + narrow_bytes
         if self.row_shard_attention and context.world_size is not None:
             replicated = replicated_attention_bytes(
                 context.world_size,
@@ -685,6 +810,12 @@ class DeepSeek41Parameters(RecipeParameters):
         ]
         if self.ep_hetero_recv_tokens > 0:
             entries.append(("ep_hetero_recv_tokens", ParameterScope.DEPLOYMENT, self.ep_hetero_recv_tokens))
+        if self.dp_ep_narrow_max_fleet_concurrency > 0:
+            entries.append((
+                "dp_ep_narrow_max_fleet_concurrency",
+                ParameterScope.DEPLOYMENT,
+                self.dp_ep_narrow_max_fleet_concurrency,
+            ))
         return tuple(entries)
 
     def manifest_parameters(self, context: ParameterContext) -> list[tuple[str, ParameterScope, Any]]:

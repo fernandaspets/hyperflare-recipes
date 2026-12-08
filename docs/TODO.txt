@@ -509,3 +509,28 @@
     and profile auxiliary-stream SM co-residency between `PreparedEpAllToAll`
     and `PreparedMLP` shared experts. Close when locked multi-GPU replay,
     export, and native serving pass on qualified SM120 topologies.
+
+[ ] Complete contract approval, companion runtime wiring, and SM120
+    qualification for DeepSeek V4.1 dual-catalog DP-EP narrow graphs
+    (`--dp-ep-narrow-max-fleet-concurrency`): record explicit project-owner
+    approval (Luke Alonso) for the signed `dp_ep_narrow_max_fleet_concurrency`
+    deployment parameter and embedded `narrow-*` graph catalog, open and link
+    the companion `NVIDIA/hyperflare-inference` dual-catalog contract and
+    dual-mode serving PRs (pinned Helios `ef77afa6` treats equal-shape wide and
+    `narrow-*` graphs in a flat namespace as duplicates when `K > 0`), validate
+    `split_mhc` combined with `--dp-ep` sharing `workspace.auxiliary_stream`
+    under CUDA Graph capture and TorchInductor, run Layer 2 multi-GPU CUDA
+    replay and numerical parity (`FLARE_RUN_TP_CUDA_TESTS=1`, including
+    `narrow-*` and wide transitions, inactive rows, and fused `b12x`
+    `route_topk` EP-local filtering versus `filter_local_ep_routes()` fallback),
+    run Layer 3 `ignition export` (default TP, wide `--dp-ep` with `K = 0`, and
+    dual-catalog `K > 0`) plus live `flare run` fleet-concurrency ladder
+    qualification across 2-GPU, 4-GPU, and 8-GPU SM120 topologies, and measure
+    realized narrow weight repacks, `narrow_collective_slab_bytes`, and
+    incremental `core_storage.graph_pool` bytes across
+    `--draft-head-quantization` modes (`none`, `nvfp4`, `mxfp8`) to confirm the
+    geometry-derived planning formulas in `recipes/deepseek41/config.py` and
+    decide whether narrow graph-pool overhead requires a separate planning
+    reserve. Close when owner approval is recorded, the companion Helios PRs
+    are linked and locked, and 2/4/8-GPU export, replay parity, memory
+    measurements, and native serving pass.

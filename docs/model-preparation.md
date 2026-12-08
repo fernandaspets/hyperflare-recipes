@@ -153,11 +153,20 @@ alongside universal `ignition` flags (`--max-concurrency`,
 - **`--dp-ep` (`deepseek41`):** Replicate attention, KV/DSA caches, Engram
   lookup, shared MLP, and full vocabulary projection per rank while sharding
   routed experts across single-host SM120 PCIe GPUs via `b12x.comm.pcie.EpAllToAll`
-  (`--max-concurrency-per-rank`, `--ep-dispatch-codec`, `--ep-combine-codec`,
-  `--ep-expert-layout`, `--ep-hetero-recv-tokens`). Rejects ambiguous
-  `--max-concurrency` (and config-file `max_concurrency` unless overridden by
+  (`--max-concurrency-per-rank`, `--dp-ep-narrow-max-fleet-concurrency`,
+  `--ep-dispatch-codec`, `--ep-combine-codec`, `--ep-expert-layout`,
+  `--ep-hetero-recv-tokens`). Rejects ambiguous `--max-concurrency` (and
+  config-file `max_concurrency` unless overridden by
   `--max-concurrency-per-rank`) because total fleet slots equal
-  `N * world_size`.
+  `N * world_size`. Adding `--dp-ep-narrow-max-fleet-concurrency K` (`0` = off,
+  recommended `32`, cap `min(64, per-rank concurrency)`) embeds TP-Attention +
+  EP-local-MoE (`narrow-*`) graphs for up to `K` concurrent fleet-wide requests
+  alongside wide DP-EP graphs in the same package (geometry-derived
+  weight-repack and narrow PCIe collective budgets vary by world size,
+  `--draft-head-quantization`, speculative token capacity, and
+  `--packed-prefill`; see [DeepSeek V4.1 notes](models/deepseek.md)). Cores
+  with `K > 0` require companion Helios dual-catalog contract and dual-mode
+  serving support.
 - **`--native-dense-activations`, `--no-stream-overlap`,
   `--no-context-parallel`, `--dcp-size`:** Override dense activation precision,
   auxiliary-stream overlap, or decode context parallelism.

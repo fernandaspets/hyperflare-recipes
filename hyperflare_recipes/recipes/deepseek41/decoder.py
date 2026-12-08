@@ -32,12 +32,15 @@ from hyperflare_recipes.components.mhc_overlap import (
     pack_mxfp8_scale_mma,
 )
 from hyperflare_recipes.components.mlp import MLPScratch, PreparedMLP
-from hyperflare_recipes.components.moe import RouteRecord, RouterScratch, PreparedRouter, PreparedRoutedExperts
+from hyperflare_recipes.components.moe import (
+    RouteRecord, RouterScratch, PreparedRouter, PreparedRoutedExperts, supports_route_topk_ep_local,
+)
 from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
 from hyperflare_recipes.components.parallel import TensorParallelShard
 from ignition.preparation.examples import declaration_tensor
 from ignition.preparation.persistent import persistent_copy
 from ignition.preparation.scratch import ScratchArena
+from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.tuning import declare, register_finalizer
 
 from .attention import (
@@ -79,6 +82,8 @@ class Scratch:
 
     def rows(self, tokens, samples):
         def select(value, count):
+            if value is None:
+                return None
             if isinstance(value, torch.Tensor):
                 return value[:count]
             if is_dataclass(value):
@@ -89,25 +94,78 @@ class Scratch:
 
     @classmethod
     def allocate(cls, tokens, samples, world, device, *, experts=384, top_k=6,
-                 candidate_tokens=None):
-        def zeros(*shape, dtype=torch.bfloat16):
+                 candidate_tokens=None, examples=None, include_engram=True):
+        def alloc(role, shape, dtype=torch.bfloat16):
+            if examples is not None:
+                return declaration_tensor(examples, role, shape, dtype, device)
             return torch.zeros(shape, dtype=dtype, device=device)
-        residual, engram_residual = zeros(tokens, 4, 5120), zeros(tokens, 4, 5120)
-        pre_mix, attn_mix = zeros(tokens, 4, dtype=torch.float32), zeros(tokens, 4, dtype=torch.float32)
-        attention_hc = MHCScratch.allocate(tokens, 5120, device)
-        ffn_hc = MHCScratch.allocate(tokens, 5120, device)
-        attention = AttentionScratch.allocate(tokens, world, device, candidate_tokens=candidate_tokens)
-        attention_output, mlp_output = zeros(tokens, 5120), zeros(tokens, 5120)
+
+        def alloc_mhc(role):
+            if examples is None:
+                return MHCScratch.allocate(tokens, 5120, device)
+            return MHCScratch(
+                alloc(f"scratch.{role}.residual", (tokens, 4, 5120)),
+                alloc(f"scratch.{role}.post", (tokens, 4), torch.float32),
+                alloc(f"scratch.{role}.comb", (tokens, 4, 4), torch.float32),
+                alloc(f"scratch.{role}.normalized", (tokens, 5120)),
+            )
+
+        def alloc_engram():
+            if not include_engram:
+                return None
+            if examples is None:
+                return EngramScratch.allocate(tokens, device, world=world)
+            gathered = alloc("scratch.engram.gathered", (tokens, 6144))
+            local = gathered if world == 1 else alloc("scratch.engram.local", (tokens, 6144 // world))
+            partial = alloc("scratch.engram.partial", (tokens, 25600))
+            projected = partial if world == 1 else alloc("scratch.engram.projected", (tokens, 25600))
+            return EngramScratch(
+                alloc("scratch.engram.mask", (tokens,), torch.bool),
+                gathered,
+                local,
+                partial,
+                projected,
+            )
+
+        def alloc_mlp():
+            width = 2304 // world
+            if examples is None:
+                return MLPScratch.allocate(tokens, 5120, width, device)
+            return MLPScratch(
+                alloc("scratch.shared.gate_up", (tokens, 2 * width)),
+                alloc("scratch.shared.intermediate", (tokens, width)),
+                alloc("scratch.shared.output", (tokens, 5120)),
+            )
+
+        residual = alloc("scratch.residual", (tokens, 4, 5120))
+        engram_residual = alloc("scratch.engram_residual", (tokens, 4, 5120))
+        pre_mix = alloc("scratch.pre_mix", (tokens, 4), torch.float32)
+        attn_mix = alloc("scratch.attn_mix", (tokens, 4), torch.float32)
+        attention_hc = alloc_mhc("attention_hc")
+        ffn_hc = alloc_mhc("ffn_hc")
+        attention = AttentionScratch.allocate(
+            tokens, world, device, candidate_tokens=candidate_tokens, examples=examples
+        )
+        attention_output = alloc("scratch.attention_output", (tokens, 5120))
+        mlp_output = alloc("scratch.mlp_output", (tokens, 5120))
         _, vocabulary = TensorParallelShard(0, world).padded_partition(129280, alignment=64)
-        hidden = zeros(samples, 5120)
-        local_logits = zeros(samples, vocabulary, dtype=cls.logits_dtype)
-        logits = zeros(samples, 129280, dtype=cls.logits_dtype)
-        embedding = zeros(tokens, 5120)
-        engram = EngramScratch.allocate(tokens, device, world=world)
-        shared = MLPScratch.allocate(tokens, 5120, 2304 // world, device)
-        router_logits = zeros(tokens, experts, dtype=torch.float32)
-        router = RouterScratch.allocate(tokens, device, experts=experts, top_k=top_k)
-        routed, partial = zeros(tokens, 5120), zeros(tokens, 5120)
+        hidden = alloc("scratch.hidden", (samples, 5120))
+        local_logits = alloc("scratch.local_logits", (samples, vocabulary), cls.logits_dtype)
+        logits = alloc("scratch.logits", (samples, 129280), cls.logits_dtype)
+        embedding = alloc("scratch.embedding", (tokens, 5120))
+        engram = alloc_engram()
+        shared = alloc_mlp()
+        router_logits = alloc(f"scratch.router_logits.{experts}", (tokens, experts), torch.float32)
+        if examples is None:
+            router = RouterScratch.allocate(tokens, device, experts=experts, top_k=top_k)
+        else:
+            router = RouterScratch(
+                alloc("scratch.router.selected_logits", (tokens, top_k), torch.float32).zero_(),
+                alloc("scratch.router.ids", (tokens, top_k), torch.int32).zero_(),
+                alloc("scratch.router.weights", (tokens, top_k), torch.float32).fill_(1 / top_k),
+            )
+        routed = alloc("scratch.routed", (tokens, 5120))
+        partial = alloc("scratch.mlp_partial", (tokens, 5120))
         return cls(embedding, residual, engram_residual, engram, pre_mix, attn_mix, attention_hc, ffn_hc,
             attention, attention_output, shared, router_logits, router, routed, partial, mlp_output,
             hidden, local_logits, logits)
@@ -712,6 +770,56 @@ def _choose_ep_strip_tokens(tokens: int, ep_cap: int) -> int:
     return cap
 
 
+def filter_local_ep_routes(
+    route_ids: torch.Tensor,
+    route_weights: torch.Tensor,
+    *,
+    rank: int | torch.Tensor,
+    world_size: int,
+    total_experts: int,
+    layout: str = "interleaved",
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Map global top-k expert IDs to rank-local EP indices, masking non-local entries to -1.
+
+    Used by dual-mode narrow graphs (``TP-Attention + EP-local-MoE``): because post-attention
+    activations are already replicated across all ranks after the TP attention AllReduce, each
+    rank evaluates only its resident ``total_experts // world_size`` full-width experts and
+    relies on the single TP FFN AllReduce to sum routed and shared-expert partials without EP
+    All-to-All traffic.
+
+    ``rank`` may be a single-element device tensor (preferred in compiled forwards so every
+    rank shares one rank-invariant Dynamo/Inductor artifact) or a Python ``int``.
+    """
+    if world_size <= 1:
+        return route_ids, route_weights
+    if total_experts % world_size != 0:
+        raise ValueError(
+            f"EP route filtering requires total_experts ({total_experts}) divisible by world_size ({world_size})"
+        )
+    if isinstance(rank, torch.Tensor):
+        if rank.numel() != 1:
+            raise ValueError(f"EP rank tensor must contain one element, got shape {tuple(rank.shape)}")
+        rank_val = rank.to(route_ids.dtype) if rank.ndim <= 1 else rank.reshape((1,)).to(route_ids.dtype)
+    else:
+        if not 0 <= rank < world_size:
+            raise ValueError(f"EP rank {rank} out of range for world_size {world_size}")
+        rank_val = rank
+    if layout == "interleaved":
+        owned = (route_ids >= 0) & ((route_ids % world_size) == rank_val)
+        mapped = torch.div(route_ids, world_size, rounding_mode="trunc")
+    elif layout == "contiguous":
+        per_rank = total_experts // world_size
+        lo = rank_val * per_rank
+        hi = lo + per_rank
+        owned = (route_ids >= lo) & (route_ids < hi)
+        mapped = route_ids - lo
+    else:
+        raise ValueError(f"EP expert layout must be 'interleaved' or 'contiguous', got {layout!r}")
+    local_ids = torch.where(owned, mapped, -1).to(route_ids.dtype)
+    local_weights = route_weights.masked_fill(~owned, 0.0)
+    return local_ids, local_weights
+
+
 class PreparedLayer:
     def __init__(self, index, weights, tables, scratch, metadata, pool, rotary, *, shard, mode,
                  runtime, coordinator, session, name, workspace, carry, defer_post,
@@ -725,12 +833,69 @@ class PreparedLayer:
                  steering: LayerSteering | None = None,
                  dp_ep: bool = False, ep_runtime=None,
                  ep_dispatch_codec: str = "mxfp8",
-                 ep_hetero_recv_tokens: int = 0):
+                 ep_hetero_recv_tokens: int = 0,
+                 ep_local_only: bool = False,
+                 ep_expert_layout: str = "interleaved",
+                 ep_rank_tensor: torch.Tensor | None = None):
         s, text = scratch, pool.config.text
         self.scratch, self.carry = s, carry
         self.metadata = metadata
         self.steering = steering
         self.dp_ep = bool(dp_ep and ep_runtime is not None and shard.world_size > 1)
+        self.ep_local_only = bool(ep_local_only and not self.dp_ep and shard.world_size > 1)
+        self.ep_total_experts = int(weights.experts.router.shape[0]) if self.ep_local_only else 0
+        self.ep_expert_layout = ep_expert_layout
+        if self.ep_local_only and (row_shard_dma or row_shard_roce):
+            raise ValueError("ep_local_only narrow layers do not support row-sharded prefill")
+        if self.ep_local_only:
+            if not 0 <= shard.rank < shard.world_size:
+                raise ValueError(f"EP rank {shard.rank} out of range for world_size {shard.world_size}")
+            if self.ep_total_experts % shard.world_size != 0:
+                raise ValueError(
+                    f"EP route filtering requires total_experts ({self.ep_total_experts}) "
+                    f"divisible by world_size ({shard.world_size})"
+                )
+            if ep_expert_layout not in ("interleaved", "contiguous"):
+                raise ValueError(f"EP expert layout must be 'interleaved' or 'contiguous', got {ep_expert_layout!r}")
+            if ep_rank_tensor is None:
+                self.ep_rank_tensor = persistent_copy(
+                    torch.tensor([shard.rank], dtype=torch.int32, device=s.residual.device)
+                )
+                record_numeric_tensor(self.ep_rank_tensor)
+            else:
+                if (
+                    not isinstance(ep_rank_tensor, torch.Tensor)
+                    or ep_rank_tensor.numel() != 1
+                    or ep_rank_tensor.dtype not in (torch.int32, torch.int64)
+                    or ep_rank_tensor.device != s.residual.device
+                ):
+                    raise ValueError("ep_rank_tensor must be a single-element int32/int64 tensor on the layer device")
+                self.ep_rank_tensor = ep_rank_tensor
+        else:
+            self.ep_rank_tensor = None
+        ep_router_kwargs = (
+            dict(
+                ep_world_size=shard.world_size,
+                ep_layout=self.ep_expert_layout,
+                ep_rank=self.ep_rank_tensor,
+            )
+            if (
+                self.ep_local_only
+                and self.ep_rank_tensor is not None
+                and self.ep_rank_tensor.dtype == torch.int32
+                and self.ep_rank_tensor.shape == (1,)
+                and supports_route_topk_ep_local()
+            )
+            else {}
+        )
+        ep_experts_kwargs = (
+            dict(
+                ep_local_world_size=shard.world_size,
+                ep_expert_layout=self.ep_expert_layout,
+            )
+            if self.ep_local_only
+            else {}
+        )
         self.ep_a2a = None
         self.ep_strip_tokens = 0
         self.ep_num_strips = 1
@@ -1413,11 +1578,13 @@ class PreparedLayer:
                 routed_scaling_factor=text["routed_scaling_factor"], correction_bias=weights.experts.correction,
                 image_correction_bias=weights.experts.vision_correction if self.image_mask is not None else None,
                 image_mask=None if self.image_mask is None else self.image_mask[:h],
-                num_valid_tokens=metadata.live_counts[:1] if self.has_valid_tokens else None)
+                num_valid_tokens=metadata.live_counts[:1] if self.has_valid_tokens else None,
+                **ep_router_kwargs)
             self.experts = PreparedRoutedExperts(ffn_hc_scratch.normalized, weights.experts.experts,
                 router_scratch.ids, router_scratch.weights, s.routed[:h], session=session, name=name + ".experts",
                 workspace=workspace, router_plan=self.router.plan,
-                reserve_sms=collectives._collective_reserve_sms(runtime))
+                reserve_sms=collectives._collective_reserve_sms(runtime),
+                **ep_experts_kwargs)
             shared_scratch = s.shared.rows(h)
             self.shared = PreparedMLP(ffn_hc_scratch.normalized, weights.experts.shared, shared_scratch.gate_up,
                 shared_scratch.intermediate, shared_scratch.output, session=session, name=name + ".shared",
@@ -1482,7 +1649,8 @@ class PreparedLayer:
                 routed_scaling_factor=text["routed_scaling_factor"], correction_bias=weights.experts.correction,
                 image_correction_bias=weights.experts.vision_correction if self.image_mask is not None else None,
                 image_mask=self.image_mask,
-                num_valid_tokens=metadata.live_counts[:1] if self.has_valid_tokens else None)
+                num_valid_tokens=metadata.live_counts[:1] if self.has_valid_tokens else None,
+                **ep_router_kwargs)
             if self.dp_ep:
                 ep_runtime_cap = ep_runtime_max_local_tokens(ep_runtime)
                 self.ep_strip_tokens = _choose_ep_strip_tokens(tokens, ep_runtime_cap)
@@ -1526,7 +1694,7 @@ class PreparedLayer:
             else:
                 self.experts = PreparedRoutedExperts(s.ffn_hc.normalized, weights.experts.experts, s.router.ids,
                     s.router.weights, s.routed, session=session, name=name + ".experts", workspace=workspace,
-                    router_plan=self.router.plan)
+                    router_plan=self.router.plan, **ep_experts_kwargs)
             attn_hc_in = s.attention.output if self.dp_ep else s.attention_output
             if self.split_mhc:
                 ffn_weights = _mhc_weights(weights, "ffn", "ffn_norm")
@@ -2590,8 +2758,11 @@ class PreparedLayer:
             logits_a = self.router_projection(norm_a)
             route_a_kwargs = {"num_valid_tokens": valid.clamp(0, h).to(torch.int32)} if valid is not None else {}
             route_a = self.router(logits_a, image_mask=mask_a, **route_a_kwargs)
-            routed_a = self.experts(norm_a, route_a.ids, route_a.weights, router_logits=logits_a,
-                selected_logits=route_a.selected_logits, image_mask=mask_a)
+            ids_a, weights_a = self._ep_local_routes(route_a.ids, route_a.weights)
+            routed_a = self.experts(norm_a, ids_a, weights_a,
+                router_logits=None if getattr(self, "ep_local_only", False) else logits_a,
+                selected_logits=None if getattr(self, "ep_local_only", False) else route_a.selected_logits,
+                image_mask=mask_a)
             if steering is None and getattr(self.shared, "supports_residual", False):
                 partial_a = self.shared(norm_a, residual=routed_a)
             else:
@@ -2611,8 +2782,11 @@ class PreparedLayer:
             logits_b = self.router_projection(norm_b)
             route_b_kwargs = {"num_valid_tokens": (valid - h).clamp(0, h).to(torch.int32)} if valid is not None else {}
             route_b = self.router(logits_b, image_mask=mask_b, **route_b_kwargs)
-            routed_b = self.experts(norm_b, route_b.ids, route_b.weights, router_logits=logits_b,
-                selected_logits=route_b.selected_logits, image_mask=mask_b)
+            ids_b, weights_b = self._ep_local_routes(route_b.ids, route_b.weights)
+            routed_b = self.experts(norm_b, ids_b, weights_b,
+                router_logits=None if getattr(self, "ep_local_only", False) else logits_b,
+                selected_logits=None if getattr(self, "ep_local_only", False) else route_b.selected_logits,
+                image_mask=mask_b)
             if steering is None and getattr(self.shared, "supports_residual", False):
                 partial_b = self.shared(norm_b, residual=routed_b)
             else:
@@ -2708,8 +2882,11 @@ class PreparedLayer:
             expert_kwargs = dict(router_kwargs)
             if has_draft_ctx and getattr(self.experts, "accepts_draft_ctx", False):
                 expert_kwargs["has_draft_ctx"] = True
-            routed = self.experts(normalized, route.ids, route.weights, router_logits=router_logits,
-                                  selected_logits=route.selected_logits, image_mask=image_mask,
+            route_ids, route_weights = self._ep_local_routes(route.ids, route.weights)
+            routed = self.experts(normalized, route_ids, route_weights,
+                                  router_logits=None if getattr(self, "ep_local_only", False) else router_logits,
+                                  selected_logits=None if getattr(self, "ep_local_only", False) else route.selected_logits,
+                                  image_mask=image_mask,
                                   prequant_a_values=prequant_v, prequant_a_scales=prequant_s, **expert_kwargs)
             if pending_ffn_hc is not None:
                 shared = (self.shared(normalized) if self.concurrent_shared is None
@@ -2773,8 +2950,11 @@ class PreparedLayer:
         expert_kwargs = dict(router_kwargs)
         if has_draft_ctx and getattr(self.experts, "accepts_draft_ctx", False):
             expert_kwargs["has_draft_ctx"] = True
-        routed = self.experts(normalized, route.ids, route.weights, router_logits=router_logits,
-                              selected_logits=route.selected_logits, image_mask=image_mask, **expert_kwargs)
+        route_ids, route_weights = self._ep_local_routes(route.ids, route.weights)
+        routed = self.experts(normalized, route_ids, route_weights,
+                              router_logits=None if getattr(self, "ep_local_only", False) else router_logits,
+                              selected_logits=None if getattr(self, "ep_local_only", False) else route.selected_logits,
+                              image_mask=image_mask, **expert_kwargs)
         if (steering is None
                 and self.concurrent_shared is None
                 and not getattr(self.mlp_reduce, "fused_addend", False)
@@ -2790,6 +2970,20 @@ class PreparedLayer:
         incoming = ((self.post(output, residual, post, comb),) if self.post is not None
                     else (output, residual, post, comb))
         return incoming, next_mix, records, selection
+
+    def _ep_local_routes(self, route_ids, route_weights):
+        if not getattr(self, "ep_local_only", False):
+            return route_ids, route_weights
+        if getattr(getattr(self, "router", None), "ep_local_fused", False):
+            return route_ids, route_weights
+        return filter_local_ep_routes(
+            route_ids,
+            route_weights,
+            rank=self.ep_rank_tensor,
+            world_size=self.world_size,
+            total_experts=self.ep_total_experts,
+            layout=self.ep_expert_layout,
+        )
 
     def _run_dp_ep_ffn(
         self,
@@ -2873,13 +3067,25 @@ class PreparedDecoder:
                  row_shard_attention=False, lookahead_inputs=None, compact_logits=False,
                  dp_ep: bool = False, ep_runtime=None,
                  ep_dispatch_codec: str = "mxfp8",
-                 ep_hetero_recv_tokens: int = 0):
+                 ep_hetero_recv_tokens: int = 0,
+                 ep_local_only: bool = False,
+                 ep_expert_layout: str = "interleaved",
+                 ep_rank_tensor: torch.Tensor | None = None):
         self.dp_ep = bool(dp_ep and ep_runtime is not None and weights.shard.world_size > 1)
+        self.ep_local_only = bool(ep_local_only and not self.dp_ep and weights.shard.world_size > 1)
+        if self.ep_local_only and ep_rank_tensor is None:
+            ep_rank_tensor = persistent_copy(
+                torch.tensor([weights.shard.rank], dtype=torch.int32, device=scratch.residual.device)
+            )
+            record_numeric_tensor(ep_rank_tensor)
         if self.dp_ep:
             row_shard_prefill = False
             row_shard_attention = False
             vocabulary_parallel = False
             vocabulary_runtime = None
+        elif self.ep_local_only:
+            row_shard_prefill = False
+            row_shard_attention = False
         if scratch.local_logits.dtype != torch.float32 or scratch.logits.dtype != torch.float32:
             raise ValueError("DeepSeek target vocabulary logits require FP32 storage")
         self.weights, self.scratch, self.metadata, self.pool = weights, scratch, metadata, pool
@@ -2924,17 +3130,20 @@ class PreparedDecoder:
             self.packing = PreparedDecoderSuffix(metadata)
         self.output_metadata = metadata if self.packing is None else self.packing.metadata
         output_world = 1 if self.dp_ep else weights.shard.world_size
+        suffix_include_engram = not self.ep_local_only
         if self.packing is None:
             self.output_scratch = scratch
         elif examples is None:
             self.output_scratch = Scratch.allocate(
-                128, scratch.hidden.shape[0], output_world, scratch.embedding.device)
+                128, scratch.hidden.shape[0], output_world, scratch.embedding.device,
+                include_engram=suffix_include_engram)
         else:
             output_key = ("decoder.output_scratch", scratch.hidden.shape[0],
-                          output_world, scratch.embedding.device)
+                          output_world, scratch.embedding.device, suffix_include_engram)
             if output_key not in examples:
                 examples[output_key] = Scratch.allocate(
-                    128, scratch.hidden.shape[0], output_world, scratch.embedding.device)
+                    128, scratch.hidden.shape[0], output_world, scratch.embedding.device,
+                    include_engram=suffix_include_engram)
             self.output_scratch = examples[output_key]
         if suffix_runtime is not None and not _runtime_accepts(suffix_runtime, self.output_scratch.attention.output):
             suffix_runtime = None
@@ -3279,7 +3488,10 @@ class PreparedDecoder:
                 steering=None if getattr(weights, "steering", None) is None else weights.steering.layers.get(index),
                 dp_ep=self.dp_ep, ep_runtime=ep_runtime,
                 ep_dispatch_codec=ep_dispatch_codec,
-                ep_hetero_recv_tokens=ep_hetero_recv_tokens)
+                ep_hetero_recv_tokens=ep_hetero_recv_tokens,
+                ep_local_only=self.ep_local_only,
+                ep_expert_layout=ep_expert_layout,
+                ep_rank_tensor=ep_rank_tensor)
             if pipelined_attn_hc:
                 prev_reduce = self.layers[index - 1].cr_mlp_1.reduce
                 prev_plan = prev_reduce.plan
