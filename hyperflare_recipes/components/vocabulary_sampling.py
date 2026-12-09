@@ -880,7 +880,8 @@ class PreparedVocabularySoftmax:
     policy. Unexpected device filter state invalidates the row. Penalties,
     temperature and grammar use global token IDs and the committed histogram.
     Optional packed grammar masks `[batch, width, words]` unconditionally
-    intersect each submission row and verification position, including the
+    mask each submission row and verification position (replacing the 2-D
+    per-slot `sampling_grammar_mask` across all positions), including the
     position preceding the bonus token.
     """
 

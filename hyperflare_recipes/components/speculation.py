@@ -604,7 +604,8 @@ class PreparedSpeculativeDistributions:
     The committed histogram already contains the incoming pending token.
     Optional physical-slot grammar masks describe each conditional prefix.
     An optional submission-row packed grammar mask `[B, W, words]` unconditionally
-    intersects each verification position `j` with the mask for its drafted prefix.
+    masks each verification position `j` for its drafted prefix, replacing the
+    2-D per-slot `grammar_mask` across all positions.
     """
 
     _needs_vocab_ids = True

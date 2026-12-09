@@ -182,8 +182,13 @@ alongside universal `ignition` flags (`--max-concurrency`,
   (`int32[max_split_batch, width, ceil(vocab / 32)]`, emitted in
   `ExecutionManifest.graphs[].input_bindings` on split verification graphs
   only, replacing the 2-D per-slot `sampling_grammar_mask` across all
-  verification positions; omitted from `ModelContract.graphs[].inputs` pending
-  companion `NVIDIA/hyperflare-inference` contract alignment). Persistent split
+  verification positions; intentionally omitted from
+  `ModelContract.graphs[].inputs` like transport-level `frame_index`,
+  `submission_sequence`, and `logprob_*` bindings so the Protobuf `InputSource`
+  schema stays unchanged). An unstaged zero-initialized mask scores all tokens
+  `-inf` and invalidates every masked verification row (including rows with
+  `grammar_enabled == 0`) until the runtime populates allowed token bits (or
+  all-ones `-1` for unconstrained/padded/zero-live rows). Persistent split
   bridge and mask bytes are budgeted in `DeepSeek41Parameters.adjust_weights_bytes()`.
   Requires explicit contract approval and companion Helios split-speculative
   serving support.

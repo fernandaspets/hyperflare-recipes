@@ -560,8 +560,10 @@
     host-mapped `packed_grammar_drafts`, device `packed_grammar_mask`, and
     unconditional replacement masking semantics; open and link the companion
     `NVIDIA/hyperflare-inference` split-speculative contract and runtime PRs
-    and align `ModelContract.graphs[].inputs` (`deepseek41/contract.py`) with
-    `ExecutionManifest.graphs[].input_bindings` for `packed_grammar_mask`; run
+    (which validate `packed_grammar_mask` via
+    `ExecutionManifest.graphs[].input_bindings` while intentionally leaving
+    `ModelContract.graphs[].inputs` / the Protobuf `InputSource` enum
+    unchanged); run
     Layer 2 GPU tests (`FLARE_RUN_CUDA_TESTS=1` covering
     `_publish_packed_grammar_drafts`, `_target_scores_kernel` / `_score_tiles`
     with `packed_grammar_mask` including disjoint position-0 vs. position-`j`

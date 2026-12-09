@@ -173,14 +173,22 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
     proposal graphs and one shared zero-initialized device `packed_grammar_mask`
     buffer (`int32[max_split_batch, W, ceil(vocab / 32)]`, declared in
     `export_zero_ranges`, emitted in `ExecutionManifest.graphs[].input_bindings`
-    on split verification graphs only and omitted from
-    `ModelContract.graphs[].inputs` pending companion
-    `NVIDIA/hyperflare-inference` contract alignment). When bound on a
+    on split verification graphs only and intentionally omitted from
+    `ModelContract.graphs[].inputs` like transport-level `frame_index`,
+    `submission_sequence`, and `logprob_*` bindings so the Protobuf
+    `InputSource` schema stays unchanged). Because `packed_grammar_mask` is
+    zero-initialized on device, an unstaged mask scores every token `-inf` and
+    invalidates every masked verification row (including rows with
+    `grammar_enabled == 0`) until the runtime populates allowed token bits (or
+    all-ones `-1` for unconstrained, padded, and zero-live rows) for every live
+    submission row. When bound on a
     verification round, `packed_grammar_mask` applies unconditionally by
     submission row and verification position in both full-vocabulary and
     vocabulary-parallel target scoring, replacing the 2-D per-slot
     `sampling_grammar_mask` across all verification positions. Persistent
-    `SplitProposalStorage` and `packed_grammar_mask` device bytes are accounted
+    `SplitProposalStorage` (including one-shot cohort replay stamps checked by
+    `PreparedSplitVerifyRound` so mispaired, stale, or duplicate verify replays
+    fail closed) and `packed_grammar_mask` device bytes are accounted
     for in `DeepSeek41Parameters.adjust_weights_bytes()` and reported as
     `split_proposal_storage_bytes` and `packed_grammar_mask_bytes` in
     `memory_report`. Both non-default
