@@ -497,7 +497,8 @@
     zero-copy attribute reads in `PreparedEpAllToAll` (wrapper-synthesized
     fallback buffers are already removed), run the Layer 2 multi-GPU DP-EP
     replay/parity harness (`qualify/deepseek41_dp_ep.py`) and
-    `FLARE_RUN_TP_CUDA_TESTS=1` (covering post-capture `EpAllToAll.reset_state()` storage preservation on
+    `FLARE_RUN_TP_CUDA_TESTS=1` (covering post-capture
+    `EpAllToAll.reset_state()` storage preservation on
     replay, multi-strip padded-tail parity, and verifying `combine()` zeroes
     inactive rows `[live_local, max_local_tokens)` on NaN-initialized output
     buffers) plus Layer 3 `ignition export --dp-ep --max-concurrency-per-rank`
