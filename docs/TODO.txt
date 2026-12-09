@@ -517,7 +517,7 @@
     deployment parameter and embedded `narrow-*` graph catalog, align and lock
     companion `NVIDIA/hyperflare-inference#901` (dual-catalog contract) and
     `NVIDIA/hyperflare-inference#902` (dual-mode serving; pinned Helios
-    `ef77afa6` treats equal-shape wide and `narrow-*` graphs in a flat
+    `c55234cd` treats equal-shape wide and `narrow-*` graphs in a flat
     namespace as duplicates when `K > 0`), validate `split_mhc` combined with `--dp-ep` sharing
     `workspace.auxiliary_stream` under CUDA Graph capture and TorchInductor
     (confirming `fn_sinkhorn` finishes before cooperative

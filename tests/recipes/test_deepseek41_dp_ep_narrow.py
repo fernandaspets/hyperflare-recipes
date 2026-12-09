@@ -704,6 +704,22 @@ def test_dp_ep_narrow_max_fleet_concurrency_cli_status_and_per_rank_bound(monkey
     with pytest.raises(UsageError, match="cannot exceed per-rank concurrency"):
         RECIPE.parameters.resolve(bad_args, None, alias, bad_ctx)
 
+    # Without --dp-ep, both positive and explicit zero values raise UsageError consistently.
+    for value in ("32", "0"):
+        no_dp_args, no_dp_ctx = _parse(["--dp-ep-narrow-max-fleet-concurrency", value])
+        with pytest.raises(UsageError, match="--dp-ep-narrow-max-fleet-concurrency requires --dp-ep"):
+            RECIPE.parameters.resolve(no_dp_args, None, alias, no_dp_ctx)
+        with pytest.raises(UsageError, match="--dp-ep-narrow-max-fleet-concurrency requires --dp-ep"):
+            RECIPE.parameters.validate(
+                replace(no_dp_ctx, root=RECIPE.parameters, explicit_flags=frozenset({"--dp-ep-narrow-max-fleet-concurrency"}))
+            )
+
+    # Out-of-range values without --dp-ep still fail range validation before the --dp-ep check.
+    for invalid in (-1, 65, True):
+        with pytest.raises(ValueError, match="dp_ep_narrow_max_fleet_concurrency must be an integer in"):
+            DeepSeek41Parameters(dp_ep=False, dp_ep_narrow_max_fleet_concurrency=invalid, speculation=_spec())
+    assert ("dp_ep_narrow_max_fleet_concurrency", "--dp-ep-narrow-max-fleet-concurrency", 0) in DeepSeek41Parameters._DP_EP_DEPENDENT_OPTIONS
+
 
 @pytest.mark.parametrize("dp_ep", [False, True])
 def test_prepare_rank_post_tune_cleanup_without_narrow_catalog(monkeypatch, tmp_path, dp_ep: bool):

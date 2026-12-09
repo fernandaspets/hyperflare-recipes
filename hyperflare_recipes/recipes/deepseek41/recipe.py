@@ -269,6 +269,7 @@ class DeepSeek41Parameters(RecipeParameters):
         ("ep_combine_codec", "--ep-combine-codec", "bf16"),
         ("ep_expert_layout", "--ep-expert-layout", "interleaved"),
         ("ep_hetero_recv_tokens", "--ep-hetero-recv-tokens", 0),
+        ("dp_ep_narrow_max_fleet_concurrency", "--dp-ep-narrow-max-fleet-concurrency", 0),
     )
 
     @staticmethod
@@ -338,17 +339,15 @@ class DeepSeek41Parameters(RecipeParameters):
             raise ValueError("ep_expert_layout must be 'interleaved' or 'contiguous'")
         if type(self.ep_hetero_recv_tokens) is not int or not 0 <= self.ep_hetero_recv_tokens <= 32768:
             raise ValueError("ep_hetero_recv_tokens must be an integer in [0, 32768]")
-        if not self.dp_ep:
-            for dest, flag, default in self._DP_EP_DEPENDENT_OPTIONS:
-                if getattr(self, dest) != default:
-                    raise ValueError(f"{flag} requires --dp-ep")
         if (
             type(self.dp_ep_narrow_max_fleet_concurrency) is not int
             or not 0 <= self.dp_ep_narrow_max_fleet_concurrency <= 64
         ):
             raise ValueError("dp_ep_narrow_max_fleet_concurrency must be an integer in [0, 64]")
-        if self.dp_ep_narrow_max_fleet_concurrency > 0 and not self.dp_ep:
-            raise ValueError("--dp-ep-narrow-max-fleet-concurrency requires --dp-ep")
+        if not self.dp_ep:
+            for dest, flag, default in self._DP_EP_DEPENDENT_OPTIONS:
+                if getattr(self, dest) != default:
+                    raise ValueError(f"{flag} requires --dp-ep")
         if self.dp_ep_narrow_max_fleet_concurrency > 0 and (
             self.speculation is None or self.speculation.draft_tokens < 1
         ):

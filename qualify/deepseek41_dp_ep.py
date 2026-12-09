@@ -85,6 +85,7 @@ _DP_EP_VALUE_FLAGS = frozenset({
     "--ep-combine-codec",
     "--ep-expert-layout",
     "--ep-hetero-recv-tokens",
+    "--dp-ep-narrow-max-fleet-concurrency",
 })
 _DEFAULT_EP_HIDDEN_SIZE = 5120
 _DEFAULT_EP_EXPERTS = 384
@@ -1132,7 +1133,10 @@ def validate_dp_ep_memory_reports(ranks: list[dict[str, Any]], params: Any) -> d
     if world_size not in params.dp_ep_world_sizes:
         raise AssertionError(f"unexpected DP-EP rank report count: {world_size}")
     expected_max_local = params.effective_ep_max_local_tokens(world_size)
+    expected_narrow = int(params.dp_ep_narrow_max_fleet_concurrency)
     slab_bytes: list[int] = []
+    narrow_slab_bytes: list[int] = []
+    narrow_graphs: list[int] = []
     for index, report in enumerate(ranks):
         if report.get("world_size") != world_size:
             raise AssertionError(f"rank {index}: world_size {report.get('world_size')} != {world_size}")
@@ -1144,6 +1148,7 @@ def validate_dp_ep_memory_reports(ranks: list[dict[str, Any]], params: Any) -> d
             ("ep_expert_layout", params.ep_expert_layout),
             ("ep_max_local_tokens", expected_max_local),
             ("ep_hetero_recv_tokens", params.ep_hetero_recv_tokens),
+            ("dp_ep_narrow_max_fleet_concurrency", expected_narrow),
         ):
             if report.get(key) != expected:
                 raise AssertionError(f"rank {index}: {key}={report.get(key)!r} != expected {expected!r}")
@@ -1151,11 +1156,36 @@ def validate_dp_ep_memory_reports(ranks: list[dict[str, Any]], params: Any) -> d
         if rank_slab <= 0:
             raise AssertionError(f"rank {index}: expected positive ep_slab_bytes, got {rank_slab}")
         slab_bytes.append(rank_slab)
-    return {
+        rank_narrow_slab = int(report.get("narrow_collective_slab_bytes", 0))
+        if expected_narrow > 0:
+            if rank_narrow_slab <= 0:
+                raise AssertionError(
+                    f"rank {index}: expected positive narrow_collective_slab_bytes, got {rank_narrow_slab}"
+                )
+            rank_narrow_graphs = int(report.get("narrow_graphs", 0))
+            if rank_narrow_graphs <= 0:
+                raise AssertionError(f"rank {index}: expected positive narrow_graphs, got {rank_narrow_graphs}")
+            narrow_slab_bytes.append(rank_narrow_slab)
+            narrow_graphs.append(rank_narrow_graphs)
+        else:
+            if rank_narrow_slab != 0:
+                raise AssertionError(
+                    f"rank {index}: expected narrow_collective_slab_bytes=0 when narrow disabled, got {rank_narrow_slab}"
+                )
+            if "narrow_graphs" in report:
+                raise AssertionError(
+                    f"rank {index}: unexpected narrow_graphs={report.get('narrow_graphs')!r} when narrow disabled"
+                )
+    audit: dict[str, Any] = {
         "world_size": world_size,
         "ep_max_local_tokens": expected_max_local,
         "ep_slab_bytes_per_rank": slab_bytes,
+        "dp_ep_narrow_max_fleet_concurrency": expected_narrow,
     }
+    if expected_narrow > 0:
+        audit["narrow_collective_slab_bytes_per_rank"] = narrow_slab_bytes
+        audit["narrow_graphs_per_rank"] = narrow_graphs
+    return audit
 
 
 def assert_same_tensors(left: dict[str, Any], right: dict[str, Any], label: str) -> None:
@@ -1804,6 +1834,7 @@ def main(raw_argv: list[str] | None = None) -> None:
         "ep_expert_layout": params.ep_expert_layout,
         "ep_hetero_recv_tokens": int(params.ep_hetero_recv_tokens),
         "ep_max_local_tokens": int(params.effective_ep_max_local_tokens(len(selected_gpus))),
+        "dp_ep_narrow_max_fleet_concurrency": int(params.dp_ep_narrow_max_fleet_concurrency),
         "stream_overlap": bool(params.stream_overlap.enabled),
         "scope": "diagnostic Layer 2 replay and parity; not production HTTP serving throughput",
     }

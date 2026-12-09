@@ -260,6 +260,8 @@ def test_build_model_subprocess_argv_rewrites_reference_flags(tmp_path):
         "contiguous",
         "--ep-hetero-recv-tokens",
         "8192",
+        "--dp-ep-narrow-max-fleet-concurrency",
+        "32",
         "--reference-gpus",
         "0,1",
         "--save-reference",
@@ -274,6 +276,7 @@ def test_build_model_subprocess_argv_rewrites_reference_flags(tmp_path):
     assert "--dp-ep" in cand
     assert "--max-concurrency-per-rank" in cand and "64" in cand
     assert "--ep-dispatch-codec=bf16" in cand
+    assert "--dp-ep-narrow-max-fleet-concurrency" in cand and "32" in cand
     assert "--reference-gpus" not in cand and "--save-reference" not in cand
     assert cand[-10:] == [
         "--gpus", "0,1,2,3", "--mode", "model", "--internal-role", "candidate",
@@ -286,8 +289,19 @@ def test_build_model_subprocess_argv_rewrites_reference_flags(tmp_path):
     assert "--dp-ep" not in ref
     assert "--max-concurrency-per-rank" not in ref
     assert "--max-concurrency" in ref and ref[ref.index("--max-concurrency") + 1] == "64"
-    assert not any(token.startswith("--ep-") for token in ref)
+    assert not any(token.startswith(("--ep-", "--dp-ep-")) for token in ref)
+    assert "32" not in ref
     assert "--prefill-chunk" in ref and "--no-stream-overlap" in ref
+
+    ref_eq = qual.build_model_subprocess_argv(
+        ["--gpus", "0,1,2,3", "--output", str(tmp_path / "out.json"), "--dp-ep", "--max-concurrency-per-rank=64", "--dp-ep-narrow-max-fleet-concurrency=32"],
+        role="reference",
+        gpus=("0", "1", "2", "3"),
+        output_path=tmp_path / "r2.json",
+        trace_path=tmp_path / "r2.pt",
+    )
+    assert not any(token.startswith(("--ep-", "--dp-ep-")) for token in ref_eq)
+    assert "--max-concurrency" in ref_eq and "64" in ref_eq
 
 
 def test_validate_reference_plan_and_preparation_config(tmp_path):
@@ -485,14 +499,40 @@ def test_memory_report_audit_and_model_trace_comparison():
         "ep_expert_layout": "interleaved",
         "ep_max_local_tokens": 4096,
         "ep_hetero_recv_tokens": 0,
+        "dp_ep_narrow_max_fleet_concurrency": 0,
         "ep_slab_bytes": 573_308_928,
+        "narrow_collective_slab_bytes": 0,
     }
     audit = qual.validate_dp_ep_memory_reports([dict(good_rank) for _ in range(4)], params)
     assert audit["world_size"] == 4 and len(audit["ep_slab_bytes_per_rank"]) == 4
+    assert audit["dp_ep_narrow_max_fleet_concurrency"] == 0
     with pytest.raises(AssertionError, match="ep_slab_bytes"):
         qual.validate_dp_ep_memory_reports([dict(good_rank), dict(good_rank), dict(good_rank), {**good_rank, "ep_slab_bytes": 0}], params)
     with pytest.raises(AssertionError, match="dp_ep"):
         qual.validate_dp_ep_memory_reports([{**good_rank, "dp_ep": False}, *(dict(good_rank) for _ in range(3))], params)
+    with pytest.raises(AssertionError, match="narrow_collective_slab_bytes"):
+        qual.validate_dp_ep_memory_reports([{**good_rank, "narrow_collective_slab_bytes": 4096}, *(dict(good_rank) for _ in range(3))], params)
+    with pytest.raises(AssertionError, match="narrow_graphs"):
+        qual.validate_dp_ep_memory_reports([{**good_rank, "narrow_graphs": 1}, *(dict(good_rank) for _ in range(3))], params)
+
+    _, narrow_params = _parse_and_resolve(["--dp-ep", "--max-concurrency-per-rank", "64", "--dp-ep-narrow-max-fleet-concurrency", "32"])
+    narrow_rank = {
+        **good_rank,
+        "dp_ep_narrow_max_fleet_concurrency": 32,
+        "narrow_collective_slab_bytes": 4_194_304,
+        "narrow_graphs": 42,
+    }
+    narrow_audit = qual.validate_dp_ep_memory_reports([dict(narrow_rank) for _ in range(4)], narrow_params)
+    assert narrow_audit["dp_ep_narrow_max_fleet_concurrency"] == 32
+    assert narrow_audit["narrow_collective_slab_bytes_per_rank"] == [4_194_304] * 4
+    assert narrow_audit["narrow_graphs_per_rank"] == [42] * 4
+    for bad_override, match in (
+        ({"dp_ep_narrow_max_fleet_concurrency": 16}, "dp_ep_narrow_max_fleet_concurrency"),
+        ({"narrow_collective_slab_bytes": 0}, "narrow_collective_slab_bytes"),
+        ({"narrow_graphs": 0}, "narrow_graphs"),
+    ):
+        with pytest.raises(AssertionError, match=match):
+            qual.validate_dp_ep_memory_reports([{**narrow_rank, **bad_override}, *(dict(narrow_rank) for _ in range(3))], narrow_params)
 
     h0 = torch.tensor([1.0, 2.0, 3.0, 4.0], dtype=torch.bfloat16)
     h1 = torch.tensor([1.0, 2.0, 3.0, 4.0625], dtype=torch.bfloat16)

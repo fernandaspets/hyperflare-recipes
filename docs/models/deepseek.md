@@ -131,7 +131,7 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
     `dp_ep_narrow_max_fleet_concurrency` in signed `PreparationManifest`
     deployment parameters when positive and omitted when `0`. Cores carrying
     `narrow-*` graphs require companion Helios dual-catalog contract support
-    because pinned Helios (`ef77afa6`) indexes serving graphs in a single flat
+    because pinned Helios (`c55234cd`) indexes serving graphs in a single flat
     namespace and treats equal-shape wide and `narrow-*` graphs as duplicates;
     when the flag is `0`, no `narrow-*` graphs or manifest key are emitted.
     `--ep-hetero-recv-tokens` is bounded by `world_size * 4,096` during
