@@ -31,6 +31,7 @@ from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjectio
 from hyperflare_recipes.parameters import TieredMoeOffloadParameters
 from hyperflare_recipes.recipes.deepseek41.bootstrap import PreparationConfig
 from hyperflare_recipes.recipes.deepseek41.config import (
+    EP_NUM_BANKS,
     dp_ep_collective_bytes,
     dp_ep_replicated_weights_bytes,
 )
@@ -1121,7 +1122,7 @@ def test_dp_ep_planning_world_sizes_and_vram_accounting(monkeypatch):
                     topk=6,
                     dispatch_codec=d_codec,
                     combine_codec=c_codec,
-                    num_banks=2,
+                    num_banks=EP_NUM_BANKS,
                 )
                 draft_layout = EpSlabLayout.build(
                     world_size=world,
@@ -1130,7 +1131,7 @@ def test_dp_ep_planning_world_sizes_and_vram_accounting(monkeypatch):
                     topk=3,
                     dispatch_codec=d_codec,
                     combine_codec=c_codec,
-                    num_banks=2,
+                    num_banks=EP_NUM_BANKS,
                 )
                 planned_ep = dp_ep_collective_bytes(
                     world,
@@ -1246,6 +1247,7 @@ def test_create_ep_all_to_all_runtime_reports_clear_error_when_unavailable():
             hidden_size=5120,
             local_experts=96,
             topk=6,
+            num_banks=EP_NUM_BANKS,
         )
 
 
@@ -2061,3 +2063,299 @@ def test_dp_ep_hetero_recv_tokens_rejects_above_world_capacity():
                     params_bad.validate(ctx)
                 with pytest.raises(ValueError, match=pattern):
                     PreparationConfig(parameters=params_bad, devices=tuple(range(world_size)))
+
+
+def test_split_mhc_dp_ep_threads_ffn_sinkhorn_dependency_to_ep_dispatch():
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from torch.fx.experimental.proxy_tensor import make_fx
+
+    from hyperflare_recipes.components.mhc_overlap import (
+        PendingMHCSinkhorn,
+        SplitLaggedMHC,
+    )
+
+    events: list[str] = []
+    dispatched_deps: list[tuple[torch.Tensor, ...]] = []
+    combine_outputs: list[torch.Tensor] = []
+    finished_with: list[tuple[PendingMHCSinkhorn, torch.Tensor]] = []
+    pending_box: list[PendingMHCSinkhorn] = []
+
+    class _FakeMHC:
+        def post_y_norm(self, *args, pre_mix):
+            x = args[0]
+            residual = torch.zeros((x.shape[0], 4, x.shape[1]), dtype=x.dtype)
+            return residual, x + 1.0, None, None
+
+        def start_sinkhorn(self, residual, trigger, trigger2=None):
+            events.append("start_sinkhorn")
+            pending = PendingMHCSinkhorn(
+                residual,
+                torch.empty((1,), dtype=torch.float32),
+                torch.empty((residual.shape[0], 4), dtype=torch.float32),
+                torch.empty((residual.shape[0], 4), dtype=torch.float32),
+                torch.empty((residual.shape[0], 4, 4), dtype=torch.float32),
+            )
+            pending_box.append(pending)
+            return pending
+
+        def finish_sinkhorn(self, pending, dependency):
+            events.append("finish_sinkhorn")
+            finished_with.append((pending, dependency))
+            return pending.post_out, pending.comb_out, pending.pre_out
+
+    class _FakeEpA2A:
+        def start_dispatch(self, source, ids, weights, *, live_local=None, dependencies=()):
+            events.append("start_dispatch")
+            dispatched_deps.append(tuple(dependencies))
+            return (source, ids, weights)
+
+        def finish_dispatch(self, pending, *, dependencies=()):
+            events.append("finish_dispatch")
+            source, ids, weights = pending
+            return source, None, ids, weights
+
+        def combine(self, ep_out, *, addend=None, live_local=None):
+            events.append("combine")
+            out = ep_out + addend
+            combine_outputs.append(out)
+            return out
+
+        def live_count_tensor(self, count: int) -> torch.Tensor:
+            return torch.tensor([count], dtype=torch.int32)
+
+    layer = object.__new__(PreparedLayer)
+    layer.engram = None
+    layer.has_image_mask = False
+    layer.has_valid_tokens = False
+    layer.split_mhc = True
+    layer.dp_ep = True
+    layer.ep_num_strips = 1
+    layer.attention_hc = None
+    layer.ffn_hc = _FakeMHC()
+    layer.attention = lambda norm, metadata, selection, **kw: (norm, (), selection)
+    layer.router_projection = lambda norm: torch.zeros((norm.shape[0], 4), dtype=torch.float32)
+    layer.router = lambda logits, **kw: SimpleNamespace(
+        ids=torch.zeros((logits.shape[0], 2), dtype=torch.int32),
+        weights=torch.ones((logits.shape[0], 2), dtype=torch.float32),
+    )
+    layer.ep_a2a = _FakeEpA2A()
+    layer.shared = lambda norm: (events.append("shared") or norm * 2.0)
+    layer.experts = lambda vals, ids, weights, a_scales=None: (events.append("experts") or vals * 3.0)
+    layer.post = None
+
+    x = torch.ones((4, 8), dtype=torch.bfloat16)
+    res = torch.zeros((4, 4, 8), dtype=torch.bfloat16)
+    post = torch.zeros((4, 4), dtype=torch.float32)
+    comb = torch.zeros((4, 4, 4), dtype=torch.float32)
+    pre_mix = torch.zeros((4, 4), dtype=torch.float32)
+    layer((x, res, post, comb), pre_mix, SimpleNamespace(), None, None, boundary=((res, post, comb, x), pre_mix))
+
+    assert events == [
+        "start_sinkhorn",
+        "start_dispatch",
+        "shared",
+        "finish_dispatch",
+        "experts",
+        "combine",
+        "finish_sinkhorn",
+    ]
+    assert len(pending_box) == 1
+    assert len(dispatched_deps) == 1 and len(dispatched_deps[0]) == 1
+    assert dispatched_deps[0][0] is pending_box[0].pre_out
+    assert finished_with == [(pending_box[0], combine_outputs[0])]
+
+    # Multi-strip path forwards caller dependencies to strip 0 and chains prev_out thereafter.
+    layer.ep_num_strips = 2
+    layer.ep_strip_tokens = 4
+    layer.ep_tail_live = layer.ep_a2a.live_count_tensor(2)
+    dispatched_deps.clear()
+    combine_outputs.clear()
+    sentinel = torch.zeros((6, 4), dtype=torch.float32)
+    layer._run_dp_ep_ffn(
+        torch.ones((6, 8), dtype=torch.bfloat16),
+        torch.zeros((6, 2), dtype=torch.int32),
+        torch.ones((6, 2), dtype=torch.float32),
+        dependencies=(sentinel,),
+    )
+    assert len(dispatched_deps) == 2
+    assert len(dispatched_deps[0]) == 1 and dispatched_deps[0][0] is sentinel
+    assert len(dispatched_deps[1]) == 1 and dispatched_deps[1][0] is combine_outputs[0]
+
+    # Trace real SplitLaggedMHC + PreparedEpAllToAll custom ops under FakeTensorMode to confirm the FX edge.
+    with FakeTensorMode():
+        fx_layer = object.__new__(PreparedLayer)
+        fx_layer.engram = None
+        fx_layer.has_image_mask = False
+        fx_layer.has_valid_tokens = False
+        fx_layer.split_mhc = True
+        fx_layer.dp_ep = True
+        fx_layer.ep_num_strips = 1
+        fx_layer.attention_hc = None
+        fx_layer.post = None
+
+        fx_mhc = object.__new__(SplitLaggedMHC)
+        fx_mhc.partials_shape = (1,)
+        fx_mhc.weights = SimpleNamespace(
+            fn=torch.empty((8,), dtype=torch.float32),
+            scale=torch.empty((3,), dtype=torch.float32),
+            base=torch.empty((3,), dtype=torch.float32),
+        )
+        fx_mhc.rms_eps = 1e-6
+        fx_mhc.hc_eps = 1e-6
+        fx_mhc.sinkhorn_iters = 4
+        fx_mhc.stream_handle = 17
+        fx_mhc.post_y_norm = lambda att, r, p, c, pre_mix: (r, att, None, None)
+        fx_layer.ffn_hc = fx_mhc
+
+        fx_ep = object.__new__(PreparedEpAllToAll)
+        fx_ep.handle = 1
+        fx_ep.stream_handle = 17
+        fx_ep.handoff_ev = SimpleNamespace(handle=2)
+        fx_ep.done_ev = SimpleNamespace(handle=3)
+        fx_ep.max_local_tokens = 4
+        fx_ep.hidden_size = 8
+        fx_ep.dispatch_codec = "bf16"
+        fx_ep._default_live = torch.empty((1,), dtype=torch.int32)
+        fx_ep._token = torch.empty((1,), dtype=torch.int32)
+        fx_ep.ep_values = torch.empty((8, 8), dtype=torch.bfloat16)
+        fx_ep.ep_scales = None
+        fx_ep._dummy_scale = torch.empty((1,), dtype=torch.uint8)
+        fx_ep.ep_topk_ids = torch.empty((8, 2), dtype=torch.int32)
+        fx_ep.ep_topk_weights = torch.empty((8, 2), dtype=torch.float32)
+        fx_layer.ep_a2a = fx_ep
+
+        fx_ids = torch.empty((4, 2), dtype=torch.int32)
+        fx_wts = torch.empty((4, 2), dtype=torch.float32)
+        fx_layer.attention = lambda norm, metadata, selection, **kw: (norm, (), selection)
+        fx_layer.router_projection = lambda norm: norm
+        fx_layer.router = lambda logits, **kw: SimpleNamespace(ids=fx_ids, weights=fx_wts)
+        fx_layer.shared = lambda norm: norm + 1.0
+        fx_layer.experts = lambda vals, ids, weights, a_scales=None: vals * 2.0
+
+        def _fn(a, r, p, c, m):
+            inc, next_mix, _, _ = fx_layer((a, r, p, c), m, SimpleNamespace(), None, None, boundary=((r, p, c, a), m))
+            return inc[0], next_mix
+
+        gm = make_fx(_fn)(
+            torch.empty((4, 8), dtype=torch.bfloat16),
+            torch.empty((4, 4, 8), dtype=torch.bfloat16),
+            torch.empty((4, 4), dtype=torch.float32),
+            torch.empty((4, 4, 4), dtype=torch.float32),
+            torch.empty((4, 4), dtype=torch.float32),
+        )
+        nodes = list(gm.graph.nodes)
+        sink_nodes = [n for n in nodes if n.target == torch.ops.flare.start_mhc_fn_sinkhorn.default]
+        disp_nodes = [n for n in nodes if n.target == torch.ops.flare.ep_dispatch_start.default]
+        assert len(sink_nodes) == 1 and len(disp_nodes) == 1
+        assert nodes.index(sink_nodes[0]) < nodes.index(disp_nodes[0])
+        pre_out_node = sink_nodes[0].args[7]
+        assert pre_out_node in disp_nodes[0].args[5]
+
+
+def test_ep_dispatch_wait_rejects_broadcastable_shape_mismatch():
+    vals, scales, ids, wts = _make_ep_dispatch_buffers(32)
+
+    class _MismatchedRuntime:
+        world_size = 4
+        max_local_tokens = 8
+        device = torch.device("cpu")
+
+        def __init__(self, *, values, scales):
+            self._values = values
+            self._scales = scales
+
+        def dispatch_buffers(self, max_ep_tokens: int):
+            return vals[:max_ep_tokens], scales[:max_ep_tokens], ids[:max_ep_tokens], wts[:max_ep_tokens]
+
+        def dispatch_wait(self, *, live_local_tokens, max_local_tokens, max_ep_tokens):
+            return SimpleNamespace(
+                values=self._values,
+                scales=self._scales,
+                topk_ids=ids[:max_ep_tokens],
+                topk_weights=wts[:max_ep_tokens],
+            )
+
+    for label, bad_values, bad_scales in (
+        ("values", torch.zeros((1, 128), dtype=vals.dtype), scales),
+        ("values", vals[:1], scales),
+        ("scales", vals, torch.zeros((1, 4), dtype=scales.dtype)),
+    ):
+        op = PreparedEpAllToAll(
+            _MismatchedRuntime(values=bad_values, scales=bad_scales),
+            max_local_tokens=8,
+            hidden_size=128,
+            topk=2,
+            dispatch_codec="mxfp8",
+        )
+        pending = (
+            torch.zeros((8, 128), dtype=torch.bfloat16),
+            torch.zeros((8, 2), dtype=torch.int32),
+            torch.zeros((8, 2), dtype=torch.float32),
+            op._default_live,
+            op._token,
+        )
+        with pytest.raises(RuntimeError, match=rf"{label}.*shape"):
+            op.finish_dispatch(pending)
+
+
+def test_run_dp_ep_ffn_requires_preallocated_ep_tail_live():
+    class _FakeEpA2A:
+        def start_dispatch(self, source, ids, weights, *, live_local=None, dependencies=()):
+            return (source, ids, weights)
+
+        def finish_dispatch(self, pending, *, dependencies=()):
+            source, ids, weights = pending
+            return source, None, ids, weights
+
+        def combine(self, ep_out, *, addend=None, live_local=None):
+            return ep_out + addend
+
+        def live_count_tensor(self, count: int) -> torch.Tensor:
+            return torch.tensor([count], dtype=torch.int32)
+
+    layer = object.__new__(PreparedLayer)
+    layer.ep_strip_tokens = 4
+    layer.ep_num_strips = 2
+    layer.ep_tail_live = None
+    layer.ep_a2a = _FakeEpA2A()
+    layer.shared = lambda x: x
+    layer.experts = lambda vals, ids, weights, a_scales=None: vals
+
+    with pytest.raises(RuntimeError, match="ep_tail_live"):
+        layer._run_dp_ep_ffn(
+            torch.zeros((6, 8), dtype=torch.float32),
+            torch.zeros((6, 2), dtype=torch.int32),
+            torch.ones((6, 2), dtype=torch.float32),
+            live_local=None,
+        )
+
+
+def test_create_ep_all_to_all_runtime_requires_explicit_num_banks():
+    from b12x.comm import pcie
+
+    seen: list[int] = []
+
+    def _fake_ep(*args, **kwargs):
+        seen.append(kwargs["num_banks"])
+        return kwargs
+
+    with patch.object(pcie, "EpAllToAll", _fake_ep, create=True):
+        with pytest.raises(TypeError, match="num_banks"):
+            create_ep_all_to_all_runtime(
+                None,
+                torch.device("cpu"),
+                max_local_tokens=64,
+                hidden_size=5120,
+                local_experts=96,
+                topk=6,
+            )
+        create_ep_all_to_all_runtime(
+            None,
+            torch.device("cpu"),
+            max_local_tokens=64,
+            hidden_size=5120,
+            local_experts=96,
+            topk=6,
+            num_banks=EP_NUM_BANKS,
+        )
+    assert seen == [EP_NUM_BANKS]

@@ -76,7 +76,7 @@ from hyperflare_recipes.components.packed_prefill import (
 from hyperflare_recipes.components.paged_batch import BatchInputs, Metadata, PreparedBatch
 from .recipe import DeepSeek41Parameters, EP_MAX_LOCAL_TOKENS, RECIPE
 from .attention import HIERARCHICAL_INDEXER_QUERY_ROWS, INDEXER_QUERY_ROWS
-from .config import DFly2Config
+from .config import DFly2Config, EP_NUM_BANKS
 from .decoder import PreparedDecoder, Scratch, DraftScratch
 from .dfly2 import PreparedDFly2Context, PreparedDFly2Draft
 from .dfly2_weights import DFly2Weights
@@ -1826,6 +1826,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                 dispatch_codec=config.ep_dispatch_codec,
                 combine_codec=config.ep_combine_codec,
                 expert_layout=config.ep_expert_layout,
+                num_banks=EP_NUM_BANKS,
                 ipc=core_storage.peer_storage,
             )
             if (config.dp_ep and shard.world_size > 1)
@@ -1842,6 +1843,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                 dispatch_codec=config.ep_dispatch_codec,
                 combine_codec=config.ep_combine_codec,
                 expert_layout=config.ep_expert_layout,
+                num_banks=EP_NUM_BANKS,
                 ipc=core_storage.peer_storage,
             )
             if (config.dp_ep and config.dspark and not config.is_dfly2 and shard.world_size > 1)

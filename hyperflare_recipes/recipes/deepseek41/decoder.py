@@ -2669,6 +2669,7 @@ class PreparedLayer:
                 output = self._run_dp_ep_ffn(
                     normalized, route.ids, route.weights,
                     live_local=live_local, steering=steering, token_scale=token_scale,
+                    dependencies=(pending_ffn_hc.pre_out,),
                 )
                 post, comb, next_mix = self.ffn_hc.finish_sinkhorn(pending_ffn_hc, output)
                 incoming = (
@@ -2791,13 +2792,21 @@ class PreparedLayer:
         return incoming, next_mix, records, selection
 
     def _run_dp_ep_ffn(
-        self, normalized, route_ids, route_weights, *, live_local=None, steering=None, token_scale=None
+        self,
+        normalized,
+        route_ids,
+        route_weights,
+        *,
+        live_local=None,
+        steering=None,
+        token_scale=None,
+        dependencies=(),
     ):
         """Run EP-MoE + Shared MLP across 1 strip or sequential strips."""
         num_strips = getattr(self, "ep_num_strips", 1)
         if num_strips <= 1:
             ep_pending = self.ep_a2a.start_dispatch(
-                normalized, route_ids, route_weights, live_local=live_local
+                normalized, route_ids, route_weights, live_local=live_local, dependencies=dependencies
             )
             shared = self.shared(normalized)
             if steering is not None:
@@ -2830,13 +2839,17 @@ class PreparedLayer:
                     scale_s = torch.nn.functional.pad(scale_s, pad_spec)
                 if live_local is None:
                     tail_live = getattr(self, "ep_tail_live", None)
-                    live_s = tail_live if tail_live is not None else self.ep_a2a.live_count_tensor(strip_len)
+                    if tail_live is None:
+                        raise RuntimeError(
+                            f"PreparedLayer missing pre-allocated ep_tail_live for tail strip of {strip_len} tokens"
+                        )
+                    live_s = tail_live
                 else:
                     live_s = (live_local - start).clamp(0, strip_len).to(torch.int32)
             else:
                 live_s = None if live_local is None else (live_local - start).clamp(0, s_tok).to(torch.int32)
             # dependencies enforces TorchInductor graph ordering and is intentionally unread in eager custom ops.
-            deps = () if prev_out is None else (prev_out,)
+            deps = tuple(dependencies) if prev_out is None else (prev_out,)
             ep_pending = self.ep_a2a.start_dispatch(
                 norm_s, ids_s, weights_s, live_local=live_s, dependencies=deps
             )

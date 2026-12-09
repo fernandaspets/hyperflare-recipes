@@ -146,6 +146,9 @@ def dp_ep_replicated_weights_bytes(
     return ((world_size - 1) * total_replicated + world_size - 1) // world_size
 
 
+EP_NUM_BANKS = 2
+
+
 def _ep_channel_bytes(
     world_size: int,
     *,
@@ -154,7 +157,7 @@ def _ep_channel_bytes(
     topk: int,
     dispatch_codec: str,
     combine_codec: str,
-    num_banks: int = 2,
+    num_banks: int = EP_NUM_BANKS,
 ) -> int:
     """Persistent per-rank IPC slab and unpacked EP buffer bytes for one `EpAllToAll` runtime."""
     if world_size < 2 or max_local_tokens <= 0:
@@ -195,7 +198,7 @@ def dp_ep_collective_bytes(
     draft_max_local_tokens: int = 0,
     dispatch_codec: str = "mxfp8",
     combine_codec: str = "bf16",
-    num_banks: int = 2,
+    num_banks: int = EP_NUM_BANKS,
     text=TEXT_GEOMETRY,
 ) -> int:
     """Persistent per-rank device bytes for target (and optional DSpark draft) EP All-to-All runtimes."""

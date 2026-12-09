@@ -95,11 +95,11 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
     dispatch onto the main stream if contention appears.
     `--ep-hetero-recv-tokens N` sets the minimum cross-rank total EP MoE receive
     token capacity per rank graph for heterogeneous waves (summed across all
-    ranks, at most `world_size * 4,096`; `0` disables the floor). Defaults preserve checkpoint precision
-    (`mxfp8` dispatch matching `W4A8_MX` MoE activations, lossless `bf16`
-    combine, `interleaved` expert layout, and `0` heterogeneous receive floor)
-    and record derived `ep_max_local_tokens` (capped at `4,096`) in signed
-    `PreparationManifest` deployment parameters.
+    ranks, at most `world_size * 4,096`; `0` disables the floor). Defaults
+    preserve checkpoint precision (`mxfp8` dispatch matching `W4A8_MX` MoE
+    activations, lossless `bf16` combine, `interleaved` expert layout, and `0`
+    heterogeneous receive floor) and record derived `ep_max_local_tokens`
+    (capped at `4,096`) in signed `PreparationManifest` deployment parameters.
     Rejects `--enable-offload`, `--offload-extents-dir`, TrellisMX sidecar
     checkpoints, `--row-shard-prefill`, `--row-shard-attention`,
     `--vocabulary-parallel-sampling`, `--speculative-method dfly2`, SM103, and

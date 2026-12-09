@@ -2672,7 +2672,7 @@ def create_ep_all_to_all_runtime(
     dispatch_codec: str = "mxfp8",
     combine_codec: str = "bf16",
     expert_layout: str = "interleaved",
-    num_banks: int = 2,
+    num_banks: int,
     ipc=None,
 ):
     """Create a zero-sync SM120 PCIe EP All-to-All runtime for DP-Attn + EP-MoE."""
@@ -2846,6 +2846,16 @@ def _fake_ep_dispatch_start(
     pass
 
 
+def _copy_ep_dispatch_output(name: str, src: torch.Tensor, dst: torch.Tensor) -> None:
+    if src.shape != dst.shape:
+        raise RuntimeError(
+            f"EpAllToAll dispatch_wait() returned {name} with shape {tuple(src.shape)}, "
+            f"expected {tuple(dst.shape)}"
+        )
+    if src.data_ptr() != dst.data_ptr():
+        dst.copy_(src)
+
+
 @torch.library.custom_op(
     "flare::ep_dispatch_wait",
     mutates_args=("token", "values_out", "scales_out", "ids_out", "weights_out"),
@@ -2871,19 +2881,15 @@ def _ep_dispatch_wait(
         max_local_tokens=op.max_local_tokens,
         max_ep_tokens=op.max_ep_tokens,
     )
-    if res.values.data_ptr() != values_out.data_ptr():
-        values_out.copy_(res.values)
+    _copy_ep_dispatch_output("values", res.values, values_out)
     if op.uses_prequantized_scales:
         if res.scales is None:
             raise RuntimeError(
                 "EpAllToAll dispatch_wait() returned scales=None for dispatch_codec='mxfp8'"
             )
-        if res.scales.data_ptr() != scales_out.data_ptr():
-            scales_out.copy_(res.scales)
-    if res.topk_ids.data_ptr() != ids_out.data_ptr():
-        ids_out.copy_(res.topk_ids)
-    if res.topk_weights.data_ptr() != weights_out.data_ptr():
-        weights_out.copy_(res.topk_weights)
+        _copy_ep_dispatch_output("scales", res.scales, scales_out)
+    _copy_ep_dispatch_output("topk_ids", res.topk_ids, ids_out)
+    _copy_ep_dispatch_output("topk_weights", res.topk_weights, weights_out)
 
 
 @_ep_dispatch_wait.register_fake
