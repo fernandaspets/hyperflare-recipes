@@ -661,6 +661,23 @@ def test_adjust_weights_bytes_accounts_for_split_storage_and_packed_grammar_mask
         == expected_vp_storage.nbytes + expected_mask_bytes
     )
 
+    # TP1 offload disables vocabulary-parallel sampling (bootstrap.py uses world_size > 1), so no tile_masses.
+    ctx1 = ParameterContext(world_size=1, gpus=(SimpleNamespace(capability=(12, 0)),))
+    tp1_fused = replace(
+        base,
+        tensor_parallel=1,
+        vocabulary_parallel_sampling=True,
+        tiered_moe_offload=replace(base.tiered_moe_offload, enabled=True),
+    )
+    tp1_split = replace(tp1_fused, speculative_schedule="split")
+    tp1_cfg = PreparationConfig(parameters=tp1_split, devices=(0,))
+    tp1_max_b = max(b for b, _ in tp1_cfg.packed_speculative_shapes)
+    expected_tp1_storage = SplitProposalStorage.allocate(tp1_max_b, 8, 129280, device="cpu")
+    assert (
+        tp1_split.adjust_weights_bytes(seed_bytes, ctx1) - tp1_fused.adjust_weights_bytes(seed_bytes, ctx1)
+        == expected_tp1_storage.nbytes
+    )
+
     # Dual-catalog DP-EP W=4 (wide full-vocab + narrow VP) + packed grammar mask.
     dp_fused = replace(
         base,

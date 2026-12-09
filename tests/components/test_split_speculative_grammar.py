@@ -131,17 +131,21 @@ def test_split_proposal_storage_allocate_geometry_and_validation():
     assert storage.drafts.shape == (4, 7) and storage.drafts.dtype == torch.int64
     assert storage.valid.shape == (4, 7) and storage.valid.dtype == torch.bool
     assert storage.confidence.shape == (4, 7) and storage.confidence.dtype == torch.float32
+    assert storage.generations.shape == (4,) and storage.generations.dtype == torch.int64
+    assert storage.live_rows.shape == (1,) and storage.live_rows.dtype == torch.int32
+    assert storage.proposal_batch.shape == (1,) and storage.proposal_batch.dtype == torch.int32
     assert storage.tile_masses.shape == (4, 7, 2)
     assert storage.rotary_offsets.shape == (4,) and storage.rotary_offsets.dtype == torch.int64
     assert not storage.probabilities.any() and not storage.drafts.any()
+    assert not storage.generations.any() and not storage.live_rows.any() and not storage.proposal_batch.any()
 
     plain = ps.SplitProposalStorage.allocate(2, 4, 16, device="cpu")
     assert plain.tile_masses is None and plain.rotary_offsets is None
 
     from ignition.preparation.disposable import storage_ranges
 
-    assert len(storage_ranges([storage])) == 12
-    assert len(storage_ranges([plain])) == 10
+    assert len(storage_ranges([storage])) == 15
+    assert len(storage_ranges([plain])) == 13
 
     for args in ((0, 8, 16), (2, 1, 16), (2, 8, 0)):
         with pytest.raises(ValueError):
@@ -297,6 +301,111 @@ def test_split_verify_allocator_binds_storage_confidence_strides(monkeypatch):
     assert seen["slots_ptr"] == wider_storage.slots.data_ptr()
     assert seen["submitted_ptr"] == wider_storage.submitted.data_ptr()
     assert seen["source_valid_ptr"] == wider_storage.source_valid.data_ptr()
+
+
+def test_split_verify_fails_closed_on_mispaired_or_stale_storage(monkeypatch):
+    class _SingleAllReduce:
+        single = True
+
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def functional(self, *, session=None):
+            return self
+
+        def __call__(self, tensor):
+            return tensor.clone()
+
+    monkeypatch.setattr(ps, "PreparedAllReduce", _SingleAllReduce)
+    monkeypatch.setattr(ps, "PreparedCausalPrefixAllocation", lambda *a, **kw: _CpuCausalPrefixAllocator())
+
+    owner, source, target, limits, confidence_out, captured, _ = _make_split_owner(
+        batch=2, capacity=4, width=4, target_width=4, vocab=16, world_size=4, runtime=None, live=2,
+    )
+    storage = ps.SplitProposalStorage.allocate(4, 4, 16, device="cpu")
+    proposal_op = ps.PreparedSplitProposalRound(source, limits, confidence_out, storage, name="prop")
+    verify_op = ps.PreparedSplitVerifyRound(target, limits, storage, proposal_width=4, name="ver")
+
+    # 1. Verify on fresh zero-initialized storage without a prior proposal fails closed.
+    admitted = verify_op()
+    assert admitted.tolist() == [False, False]
+    assert owner.inputs.query_lengths[:2].tolist() == [0, 0]
+
+    # 2. Mismatched row_slot_ids between proposal and verify fails closed.
+    proposal_op()
+    owner.inputs.row_slot_ids[0] = 3
+    admitted = verify_op()
+    assert admitted.tolist() == [False, False]
+    assert owner.inputs.query_lengths[:2].tolist() == [0, 0]
+    owner.inputs.row_slot_ids[0] = 0
+
+    # 3. Mismatched row_generations between proposal and verify fails closed.
+    proposal_op()
+    owner.inputs.row_generations[1] = 99
+    admitted = verify_op()
+    assert admitted.tolist() == [False, False]
+    assert owner.inputs.query_lengths[:2].tolist() == [0, 0]
+    owner.inputs.row_generations[1] = 1
+
+    # 4. Changed live_rows (including zero-live) after non-empty proposal fails closed.
+    for stale_live in (1, 0):
+        owner.inputs.live_rows.fill_(2)
+        proposal_op()
+        owner.inputs.live_rows.fill_(stale_live)
+        admitted = verify_op()
+        assert admitted.tolist() == [False, False]
+        assert owner.inputs.query_lengths[:2].tolist() == [0, 0]
+    owner.inputs.live_rows.fill_(2)
+
+    # 5. Mispaired larger proposal batch (4) followed by narrower verify batch (2) fails closed.
+    _, src4, _, _, conf4, _, _ = _make_split_owner(
+        batch=4, capacity=4, width=4, target_width=4, vocab=16, world_size=4, runtime=None, live=2,
+    )
+    src4.owner = owner
+    ps.PreparedSplitProposalRound(src4, limits, conf4, storage, name="prop4")()
+    admitted = verify_op()
+    assert admitted.tolist() == [False, False]
+    assert owner.inputs.query_lengths[:2].tolist() == [0, 0]
+
+    # 6. Legitimate paired launch succeeds once, then a duplicate verify without a fresh proposal fails closed.
+    proposal_op()
+    assert verify_op().tolist() == [True, True]
+    assert owner.inputs.query_lengths[:2].tolist() == [4, 4]
+    admitted = verify_op()
+    assert admitted.tolist() == [False, False]
+    assert owner.inputs.query_lengths[:2].tolist() == [0, 0]
+    assert captured["admitted"].tolist() == [False, False]
+
+    # 7. Paired zero-live proposal -> zero-live verify stays idle cleanly.
+    owner.inputs.live_rows.fill_(0)
+    proposal_op()
+    assert verify_op().tolist() == [False, False]
+    assert owner.inputs.query_lengths[:2].tolist() == [0, 0]
+
+
+def test_split_proposal_defers_early_embed_prefetch_when_supported():
+    owner, source, _, limits, confidence_out, _, _ = _make_split_owner(
+        batch=2, capacity=4, width=4, target_width=4, vocab=16, world_size=1, runtime=None, live=2,
+    )
+    seen = {}
+    orig_propose = source.propose
+
+    def recording_propose(advance_rng=False, probabilities=None, defer_early_embed_prefetch=False):
+        seen["defer_early_embed_prefetch"] = defer_early_embed_prefetch
+        return orig_propose(advance_rng=advance_rng, probabilities=probabilities)
+
+    source.propose = recording_propose
+    source.run_deferred_early_embed_prefetch = lambda *a, **kw: False
+    storage = ps.SplitProposalStorage.allocate(4, 4, 16, device="cpu")
+    ps.PreparedSplitProposalRound(source, limits, confidence_out, storage, name="prop")()
+    assert seen["defer_early_embed_prefetch"] is True
+
+
+def test_publish_packed_grammar_drafts_uses_runtime_count_and_fixed_block():
+    assert "count" in ps._publish_packed_grammar_drafts.arg_names
+    count_index = ps._publish_packed_grammar_drafts.arg_names.index("count")
+    assert count_index not in ps._publish_packed_grammar_drafts.constexprs
+    assert ps._PUBLISH_DRAFTS_BLOCK == 256
 
 
 def _packed_distribution_case(with_plane: bool, *, chunk_width: int | None = None, disjoint_slot_mask: bool = False):
@@ -553,15 +662,16 @@ def _interpreted_kernels():
             assert scratch["valid"][0].all()
             assert torch.isfinite(scratch["scores"][0, 2, CLOSE_TAG])
 
-    # Exercise both single-CTA (21 <= 1024) and multi-CTA (1400 > 1024) draft publication.
-    for batch, depth in ((3, 7), (200, 7)):
+    # Exercise single-CTA (21, 252 <= 256) and multi-CTA (259, 1400 > 256) draft publication
+    # using runtime `count` and fixed `BLOCK = 256`.
+    for batch, depth in ((3, 7), (36, 7), (37, 7), (200, 7)):
         source = torch.arange(100, 100 + batch * depth, dtype=torch.int64).view(batch, depth)
         verify = torch.full((batch + 1, depth), -1, dtype=torch.int64)
         host = torch.full((batch + 1, depth), -1, dtype=torch.int32)
         count = batch * depth
-        block = min(1024, triton.next_power_of_2(count))
+        block = ps._PUBLISH_DRAFTS_BLOCK
         ps._publish_packed_grammar_drafts[(triton.cdiv(count, block),)](
-            source, verify, host, COUNT=count, BLOCK=block,
+            source, verify, host, count, BLOCK=block,
         )
         assert torch.equal(verify[:batch], source)
         assert torch.equal(host[:batch], source.to(torch.int32))

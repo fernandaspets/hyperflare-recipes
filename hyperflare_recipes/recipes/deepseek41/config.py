@@ -616,8 +616,11 @@ def _split_proposal_storage_bytes(
         + max_batch                                  # active (bool)
         + max_batch * depth * 4                      # confidence (float32)
         + max_batch * 8                              # slots (int64)
+        + max_batch * 8                              # generations (int64)
         + max_batch                                  # submitted (bool)
         + max_batch                                  # source_valid (bool)
+        + 4                                          # live_rows (int32[1])
+        + 4                                          # proposal_batch (int32[1])
     )
     if vocabulary_parallel_sampling:
         mass_blocks = (vocab_shard + 255) // 256
@@ -661,7 +664,7 @@ def split_speculative_storage_bytes(
         max_concurrency, logical_width, token_capacity, graph_budget,
     )
     wide_max_batch = max((batch for batch, _ in wide_shapes), default=0)
-    wide_vp = vocabulary_parallel_sampling and not dp_ep
+    wide_vp = vocabulary_parallel_sampling and not dp_ep and effective_world > 1
     wide_vocab_shard = (
         _padded_partition_width(vocab, effective_world, alignment=64) if wide_vp else vocab
     )
@@ -680,16 +683,17 @@ def split_speculative_storage_bytes(
             graph_budget,
         )
         narrow_max_batch = max((batch for batch, _ in narrow_shapes), default=0)
+        narrow_vp = narrow_vocabulary_parallel_sampling and effective_world > 1
         narrow_vocab_shard = (
             _padded_partition_width(vocab, effective_world, alignment=64)
-            if narrow_vocabulary_parallel_sampling
+            if narrow_vp
             else vocab
         )
         total += _split_proposal_storage_bytes(
             narrow_max_batch,
             logical_width,
             narrow_vocab_shard,
-            vocabulary_parallel_sampling=narrow_vocabulary_parallel_sampling,
+            vocabulary_parallel_sampling=narrow_vp,
         )
     if packed_grammar_mask:
         max_split_batch = max(wide_max_batch, narrow_max_batch)

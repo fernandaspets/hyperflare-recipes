@@ -171,8 +171,11 @@ class SplitProposalStorage:
     active: torch.Tensor
     confidence: torch.Tensor
     slots: torch.Tensor
+    generations: torch.Tensor
     submitted: torch.Tensor
     source_valid: torch.Tensor
+    live_rows: torch.Tensor
+    proposal_batch: torch.Tensor
     tile_masses: torch.Tensor | None = None
     rotary_offsets: torch.Tensor | None = None
 
@@ -190,8 +193,11 @@ class SplitProposalStorage:
                 self.active,
                 self.confidence,
                 self.slots,
+                self.generations,
                 self.submitted,
                 self.source_valid,
+                self.live_rows,
+                self.proposal_batch,
                 self.tile_masses,
                 self.rotary_offsets,
             )
@@ -227,8 +233,11 @@ class SplitProposalStorage:
             active=torch.zeros((max_batch,), dtype=torch.bool, device=device),
             confidence=torch.zeros((max_batch, depth), dtype=torch.float32, device=device),
             slots=torch.zeros((max_batch,), dtype=torch.int64, device=device),
+            generations=torch.zeros((max_batch,), dtype=torch.int64, device=device),
             submitted=torch.zeros((max_batch,), dtype=torch.bool, device=device),
             source_valid=torch.zeros((max_batch,), dtype=torch.bool, device=device),
+            live_rows=torch.zeros((1,), dtype=torch.int32, device=device),
+            proposal_batch=torch.zeros((1,), dtype=torch.int32, device=device),
             tile_masses=(
                 None
                 if mass_blocks is None
@@ -242,13 +251,32 @@ class SplitProposalStorage:
         )
 
 
+_PUBLISH_DRAFTS_BLOCK = 256
+
+
 @triton.jit
-def _publish_packed_grammar_drafts(Drafts, VerifyDrafts, HostDrafts, COUNT: tl.constexpr, BLOCK: tl.constexpr):
+def _publish_packed_grammar_drafts(Drafts, VerifyDrafts, HostDrafts, count, BLOCK: tl.constexpr):
     """Write identical drafted token IDs to device verification storage and the mapped host buffer."""
     i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    token = tl.load(Drafts + i, i < COUNT, other=0)
-    tl.store(VerifyDrafts + i, token, i < COUNT)
-    tl.store(HostDrafts + i, token.to(tl.int32), i < COUNT)
+    token = tl.load(Drafts + i, i < count, other=0)
+    tl.store(VerifyDrafts + i, token, i < count)
+    tl.store(HostDrafts + i, token.to(tl.int32), i < count)
+
+
+def _validate_split_cohort_storage(storage: SplitProposalStorage, batch: int, device) -> None:
+    for tensor, dtype in (
+        (storage.slots, torch.int64),
+        (storage.generations, torch.int64),
+        (storage.submitted, torch.bool),
+        (storage.source_valid, torch.bool),
+    ):
+        if (tensor.ndim != 1 or tensor.shape[0] < batch or tensor.dtype != dtype
+                or tensor.device != device or not tensor.is_contiguous()):
+            raise ValueError("split storage cohort vectors must cover batch on device")
+    for scalar in (storage.live_rows, storage.proposal_batch):
+        if (scalar.shape != (1,) or scalar.dtype != torch.int32
+                or scalar.device != device or not scalar.is_contiguous()):
+            raise ValueError("split storage replay stamps must be contiguous int32[1] on device")
 
 
 class PreparedSplitProposalRound:
@@ -261,10 +289,12 @@ class PreparedSplitProposalRound:
             raise ValueError("split proposal rounds require positive draft depth")
         _validate_prefix_limits(o, b, prefix_limits)
         _validate_confidence_output(o, s.width, confidence_output)
+        device = o.pool.backing.device
         if (storage.candidates.shape[0] < b or storage.candidates.shape[1] < s.width
                 or storage.probabilities.shape[0] < b or storage.probabilities.shape[1] < s.width - 1
                 or storage.drafts.shape[0] < b or storage.drafts.shape[1] < s.width - 1):
             raise ValueError("split proposal storage must cover batch and proposal width")
+        _validate_split_cohort_storage(storage, b, device)
         if packed_grammar_drafts is not None and (
                 packed_grammar_drafts.shape != (b, s.width - 1)
                 or packed_grammar_drafts.dtype != torch.int32
@@ -277,7 +307,6 @@ class PreparedSplitProposalRound:
         self.packed_grammar_drafts = packed_grammar_drafts
         self.source, self.prefix_limits = s, prefix_limits
         self.confidence_output, self.storage = confidence_output, storage
-        device = o.pool.backing.device
         confidence = torch.empty((b, s.width - 1), dtype=torch.float32, device=device)
         if getattr(o.weights.draft, "confidence_head", None) is not None:
             self.confidence_head = PreparedDraftConfidence(s, o.weights.draft.confidence_head, confidence,
@@ -294,15 +323,18 @@ class PreparedSplitProposalRound:
                 coordinator=o.collectives["coordinator"], name=name + ".confidence").functional(session=o.session)
         else:
             self.broadcast = None
+        self._can_defer_early_prefetch = callable(getattr(s, "run_deferred_early_embed_prefetch", None))
 
     def __call__(self):
         s, st = self.source, self.storage
         o, batch, width, depth = s.owner, s.batch, s.width, s.width - 1
         slots = o.inputs.row_slot_ids[:batch].long()
+        generations = o.inputs.row_generations[:batch]
+        live_rows = o.inputs.live_rows.reshape(1)
         safe = slots.clamp(0, o.requests.capacity - 1)
         finished = ((slots >= 0) & (slots < o.requests.capacity)
-            & (o.inputs.row_generations[:batch] == o.requests.generation[safe]) & (o.requests.status[safe] == 2))
-        submitted = (torch.arange(batch, device=slots.device) < o.inputs.live_rows) & ~finished
+            & (generations == o.requests.generation[safe]) & (o.requests.status[safe] == 2))
+        submitted = (torch.arange(batch, device=slots.device) < live_rows) & ~finished
         o.inputs.query_lengths[:batch].copy_(self.prefix_limits[:batch])
         write_direct = st.probabilities.shape[1] == depth and st.probabilities.is_contiguous()
         probabilities = (
@@ -310,7 +342,10 @@ class PreparedSplitProposalRound:
             if write_direct
             else torch.empty(s.probability_shape, dtype=torch.float32, device=slots.device)
         )
-        proposal = s.propose(advance_rng=False, probabilities=probabilities)
+        if getattr(self, "_can_defer_early_prefetch", False):
+            proposal = s.propose(advance_rng=False, probabilities=probabilities, defer_early_embed_prefetch=True)
+        else:
+            proposal = s.propose(advance_rng=False, probabilities=probabilities)
         s.commit_draft_rng(proposal=proposal)
         confidence = proposal.confidence if self.confidence_head is None else self.confidence_head(proposal)
         source_valid = (proposal.active & torch.isfinite(confidence).all(1)
@@ -328,18 +363,26 @@ class PreparedSplitProposalRound:
             st.drafts[:batch, :depth].copy_(proposal.drafts)
         else:
             count = batch * depth
-            block = min(1024, triton.next_power_of_2(count))
-            warps = 4 if block >= 512 else 1
-            torch.library.wrap_triton(_publish_packed_grammar_drafts)[(triton.cdiv(count, block),)](
-                proposal.drafts.contiguous(), st.drafts, self.packed_grammar_drafts,
-                COUNT=count, BLOCK=block, num_warps=warps)
+            torch.library.wrap_triton(_publish_packed_grammar_drafts)[
+                (triton.cdiv(count, _PUBLISH_DRAFTS_BLOCK),)
+            ](
+                proposal.drafts.contiguous(),
+                st.drafts,
+                self.packed_grammar_drafts,
+                count,
+                BLOCK=_PUBLISH_DRAFTS_BLOCK,
+                num_warps=4,
+            )
         st.valid[:batch, :depth].copy_(proposal.valid)
         st.before[:batch].copy_(proposal.before)
         st.active[:batch].copy_(proposal.active)
         st.confidence[:batch, :depth].copy_(confidence)
         st.slots[:batch].copy_(slots)
+        st.generations[:batch].copy_(generations)
         st.submitted[:batch].copy_(submitted)
         st.source_valid[:batch].copy_(source_valid)
+        st.live_rows.copy_(live_rows)
+        st.proposal_batch.fill_(batch)
         if st.tile_masses is not None and proposal.tile_masses is not None:
             st.tile_masses[:batch, :depth].copy_(proposal.tile_masses)
         if st.rotary_offsets is not None and proposal.rotary_offsets is not None:
@@ -365,11 +408,7 @@ class PreparedSplitVerifyRound:
                 or storage.confidence.device != device or storage.confidence.stride(0) <= 0
                 or storage.confidence.stride(1) != 1):
             raise ValueError("split verify storage must cover batch and proposal width")
-        for tensor, dtype in ((storage.slots, torch.int64), (storage.submitted, torch.bool),
-                              (storage.source_valid, torch.bool)):
-            if (tensor.ndim != 1 or tensor.shape[0] < b or tensor.dtype != dtype
-                    or tensor.device != device or not tensor.is_contiguous()):
-                raise ValueError("split verify storage cohort vectors must cover batch on device")
+        _validate_split_cohort_storage(storage, b, device)
         self.target, self.prefix_limits, self.storage = t, prefix_limits, storage
         self.proposal_width = proposal_width
         validation_input = torch.empty((2, o.requests.capacity), dtype=torch.bfloat16, device=device)
@@ -398,10 +437,29 @@ class PreparedSplitVerifyRound:
     def __call__(self):
         t, st = self.target, self.storage
         o, batch, prop_d = t.owner, t.batch, self.proposal_width - 1
+        cur_slots = o.inputs.row_slot_ids[:batch].long()
+        cur_generations = o.inputs.row_generations[:batch]
+        cur_live = o.inputs.live_rows.reshape(1)
+        active_rows = torch.arange(batch, device=cur_slots.device) < cur_live
+        safe = cur_slots.clamp(0, o.requests.capacity - 1)
+        finished = ((cur_slots >= 0) & (cur_slots < o.requests.capacity)
+            & (cur_generations == o.requests.generation[safe]) & (o.requests.status[safe] == 2))
+        cur_submitted = active_rows & ~finished
+        # Fail closed unless this verify launch consumes an immediately preceding proposal for the same cohort.
+        cohort_match = (
+            (st.proposal_batch == batch).all()
+            & (st.live_rows == cur_live).all()
+            & (st.submitted[:batch] == cur_submitted).all()
+            & (
+                ~active_rows
+                | ((st.slots[:batch] == cur_slots) & (st.generations[:batch] == cur_generations))
+            ).all()
+        )
+        st.proposal_batch.zero_()
         confidence = st.confidence[:batch, :prop_d]
-        slots = st.slots[:batch]
-        submitted = st.submitted[:batch]
-        source_valid = st.source_valid[:batch]
+        slots = cur_slots
+        submitted = cur_submitted
+        source_valid = st.source_valid[:batch] & cohort_match
         admitted = self.allocator(confidence, slots, submitted, source_valid,
             self.prefix_limits[:batch], o.inputs.query_lengths[:batch])
         validation = torch.zeros(self.validation_shape, dtype=torch.bfloat16, device=slots.device)
