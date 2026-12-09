@@ -228,7 +228,7 @@ class DeepSeek41Parameters(RecipeParameters):
         max_value=32768,
         scope=ParameterScope.NONE,
         help="minimum cross-rank total EP MoE receive token capacity per rank graph under --dp-ep"
-             " for heterogeneous waves (summed across all ranks; 0=off)",
+             " for heterogeneous waves (summed across all ranks, at most world_size * 4096; 0=off)",
         status_label=lambda v: f"EP hetero-recv>={v}" if v > 0 else None,
         in_dict=False,
     )
@@ -432,6 +432,15 @@ class DeepSeek41Parameters(RecipeParameters):
                 supported = ", ".join(map(str, self.dp_ep_world_sizes))
                 raise UsageError(
                     f"--dp-ep is not supported at world size {context.world_size}; supported sizes: {supported}"
+                )
+            if (
+                context.world_size is not None
+                and self.ep_hetero_recv_tokens > context.world_size * EP_MAX_LOCAL_TOKENS
+            ):
+                max_recv = context.world_size * EP_MAX_LOCAL_TOKENS
+                raise UsageError(
+                    f"--ep-hetero-recv-tokens ({self.ep_hetero_recv_tokens})"
+                    f" exceeds world_size * {EP_MAX_LOCAL_TOKENS} ({max_recv})"
                 )
             if any(gpu.capability == (10, 3) for gpu in context.gpus):
                 raise UsageError("--dp-ep is not qualified on SM103; select SM120 GPUs")

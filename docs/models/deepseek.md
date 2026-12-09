@@ -88,12 +88,14 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
     canonical per-rank `max_concurrency` deployment parameter in
     `PreparationManifest`. `--max-concurrency-per-rank`, `--ep-dispatch-codec`,
     `--ep-combine-codec`, `--ep-expert-layout`, and `--ep-hetero-recv-tokens`
-    all require `--dp-ep`. Pass `--no-stream-overlap` to run `PreparedEpAllToAll`
-    dispatch serially on the main stream instead of overlapping on the auxiliary
-    stream with the shared MLP.
+    all require `--dp-ep`. By default, `PreparedEpAllToAll` dispatches on the
+    auxiliary stream concurrently with the non-cooperative shared MLP; SM120
+    auxiliary-stream SM co-residency profiling remains open (see
+    [docs/TODO.txt](../TODO.txt)), so pass `--no-stream-overlap` to serialize
+    dispatch onto the main stream if contention appears.
     `--ep-hetero-recv-tokens N` sets the minimum cross-rank total EP MoE receive
     token capacity per rank graph for heterogeneous waves (summed across all
-    ranks; `0` disables the floor). Defaults preserve checkpoint precision
+    ranks, at most `world_size * 4,096`; `0` disables the floor). Defaults preserve checkpoint precision
     (`mxfp8` dispatch matching `W4A8_MX` MoE activations, lossless `bf16`
     combine, `interleaved` expert layout, and `0` heterogeneous receive floor)
     and record derived `ep_max_local_tokens` (capped at `4,096`) in signed
@@ -104,8 +106,10 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
     multi-host or RoCE placements (`--ranks > 1`, `--roce-ring`, `--roce-chain`).
     Requires `b12x.comm.pcie.EpAllToAll` in FlashInfer, Ignition view
     realization at `flare::storage_call` boundaries, and companion Helios DP-EP
-    native serving support; locked-environment export and 2-GPU/8-GPU/alternate-codec
-    qualification remain open in [docs/TODO.txt](../TODO.txt).
+    native serving support; locked-environment export, Layer 2 multi-GPU
+    replay/parity, auxiliary-stream SM co-residency profiling, and
+    2-GPU/8-GPU/alternate-codec/layout qualification remain open in
+    [docs/TODO.txt](../TODO.txt).
 - **DGX Spark TP3 note:** On GB10, TP3 with concurrency 32, 4 image slots, 7
   DSpark drafts, BF16 MLA, and CSF scales uses ~104.7 GiB/rank before cache
   backing; serve with `--memory-limit=-1G` (a 4 GiB reserve leaves insufficient

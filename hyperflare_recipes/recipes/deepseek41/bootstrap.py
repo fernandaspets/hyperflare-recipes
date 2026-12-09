@@ -420,6 +420,12 @@ class PreparationConfig(BasePreparationConfig):
         spans_hosts = self.hosts is not None and len(set(self.hosts)) > 1
         if self.dp_ep and spans_hosts:
             raise ValueError("--dp-ep requires single-host PCIe GPUs and does not support multi-host or RoCE placements")
+        if self.dp_ep and self.ep_hetero_recv_tokens > len(self.devices) * EP_MAX_LOCAL_TOKENS:
+            max_recv = len(self.devices) * EP_MAX_LOCAL_TOKENS
+            raise ValueError(
+                f"--ep-hetero-recv-tokens ({self.ep_hetero_recv_tokens})"
+                f" exceeds world_size * {EP_MAX_LOCAL_TOKENS} ({max_recv})"
+            )
         if self.dp_ep and not self.parameters._pcie_ep_all_to_all_available():
             raise ValueError(
                 "--dp-ep requires b12x.comm.pcie.EpAllToAll support in the installed flashinfer package"

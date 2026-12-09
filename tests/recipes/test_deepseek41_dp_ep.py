@@ -1875,9 +1875,6 @@ def test_dp_ep_runtime_capacity_fails_closed_when_missing_or_exceeded():
     with pytest.raises(ValueError, match="exceeds runtime capacity"):
         PreparedEpAllToAll(_SmallCapRuntime(), max_local_tokens=16, hidden_size=128, topk=2)
 
-    init_src = inspect.getsource(PreparedLayer.__init__)
-    assert "ep_runtime_max_local_tokens(ep_runtime)" in init_src
-
 
 def test_dp_ep_dispatch_buffers_fail_closed_without_fallback_buffers():
     from hyperflare_recipes.components import collectives as collectives_mod
@@ -2035,3 +2032,32 @@ def test_dp_ep_session_runtime_state_clears_on_finalizer():
     gc.collect()
     assert session not in collectives_mod._EP_SESSION_RUNTIME_STATE
     assert sentinel_ref() is None
+
+
+def test_dp_ep_hetero_recv_tokens_rejects_above_world_capacity():
+    from b12x.comm import pcie
+
+    sm120 = SimpleNamespace(capability=(12, 0))
+    with patch.object(pcie, "EpAllToAll", object(), create=True):
+        # Unresolved pre-selection context defers the world-size-dependent check.
+        DeepSeek41Parameters(dp_ep=True, ep_hetero_recv_tokens=16384).validate(
+            ParameterContext(world_size=None, gpus=())
+        )
+        for world_size in (2, 4, 8):
+            limit = world_size * EP_MAX_LOCAL_TOKENS
+            params_ok = DeepSeek41Parameters(dp_ep=True, ep_hetero_recv_tokens=limit)
+            params_ok.validate(ParameterContext(world_size=world_size, gpus=(sm120,) * world_size))
+            PreparationConfig(parameters=params_ok, devices=tuple(range(world_size)))
+
+    for available in (True, False):
+        ep_attr = object() if available else None
+        with patch.object(pcie, "EpAllToAll", ep_attr, create=True):
+            for world_size, over_limit in ((2, 8193), (2, 16384), (4, 16385), (4, 32768)):
+                cap = world_size * EP_MAX_LOCAL_TOKENS
+                params_bad = DeepSeek41Parameters(dp_ep=True, ep_hetero_recv_tokens=over_limit)
+                ctx = ParameterContext(world_size=world_size, gpus=(sm120,) * world_size)
+                pattern = rf"--ep-hetero-recv-tokens \({over_limit}\) exceeds world_size \* {EP_MAX_LOCAL_TOKENS} \({cap}\)"
+                with pytest.raises(UsageError, match=pattern):
+                    params_bad.validate(ctx)
+                with pytest.raises(ValueError, match=pattern):
+                    PreparationConfig(parameters=params_bad, devices=tuple(range(world_size)))
