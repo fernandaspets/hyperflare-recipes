@@ -12,6 +12,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
+from typing import Any, NamedTuple
 
 import torch
 
@@ -906,6 +907,45 @@ def _collective_runtimes(config, group, device, *, coordinator, core_storage, ve
     return collective, prefill, vocabulary, result, draft_vocabulary
 
 
+class NarrowCollectiveRuntimes(NamedTuple):
+    """Compact TP-Attention and sampling PCIe collectives for dual-mode ``narrow-*`` graphs."""
+
+    collective: Any = None
+    prefill: Any = None
+    vocabulary: Any = None
+    result: Any = None
+    draft_vocabulary: Any = None
+    context: Any = None
+    sampling: Any = None
+    logprob: Any = None
+
+    def resources(self) -> tuple[Any, ...]:
+        """Return runtimes in the retention order expected by ``PreparedModel.resources``."""
+        return (
+            self.collective,
+            self.prefill,
+            self.vocabulary,
+            self.draft_vocabulary,
+            self.result,
+            self.sampling,
+            self.logprob,
+            self.context,
+        )
+
+    def close_resources(self) -> tuple[Any, ...]:
+        """Return runtimes in the teardown order expected by ``PreparedModel.close_resources``."""
+        return (
+            self.sampling,
+            self.logprob,
+            self.result,
+            self.prefill,
+            self.context,
+            self.vocabulary,
+            self.draft_vocabulary,
+            self.collective,
+        )
+
+
 def _narrow_collective_runtimes(
     config,
     group,
@@ -916,10 +956,10 @@ def _narrow_collective_runtimes(
     verification_samples: int,
     max_prefill_samples: int = 1,
     max_packed_prefill_tokens: int = 0,
-):
+) -> NarrowCollectiveRuntimes:
     """Allocate compact TP-Attention + VP-sampling collectives for dual-mode ``narrow-*`` graphs."""
     if not config.dp_ep_narrow_enabled:
-        return (None,) * 8
+        return NarrowCollectiveRuntimes()
     world = len(config.devices)
     narrow_vp = config.narrow_vocabulary_parallel_sampling
     narrow_batch = config.narrow_max_batch
@@ -983,15 +1023,15 @@ def _narrow_collective_runtimes(
         )
         if config.dspark and 5120 % (world * 64) == 0 else None
     )
-    return (
-        collective,
-        prefill,
-        vocabulary,
-        result,
-        draft_vocabulary,
-        context,
-        sampling,
-        logprob,
+    return NarrowCollectiveRuntimes(
+        collective=collective,
+        prefill=prefill,
+        vocabulary=vocabulary,
+        result=result,
+        draft_vocabulary=draft_vocabulary,
+        context=context,
+        sampling=sampling,
+        logprob=logprob,
     )
 
 
@@ -2154,16 +2194,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             if config.dp_ep_narrow_enabled else 0
         )
         narrow_peer_before = _peer_storage_owned_bytes(core_storage.peer_storage)
-        (
-            narrow_collective,
-            narrow_prefill_collective,
-            narrow_vocabulary_collective,
-            narrow_result_collective,
-            narrow_draft_vocabulary_collective,
-            narrow_context_collective,
-            narrow_sampling_collective,
-            narrow_logprob_collective,
-        ) = _narrow_collective_runtimes(
+        narrow_collectives = _narrow_collective_runtimes(
             config, group, device,
             coordinator=coordinator,
             core_storage=core_storage,
@@ -2194,7 +2225,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                 tables,
                 shard=shard,
                 columns=narrow_columns,
-                readiness_runtime=narrow_collective,
+                readiness_runtime=narrow_collectives.collective,
             )
         narrow_examples = {}
         narrow_prefill_storage = narrow_decoder_storage = None
@@ -2263,7 +2294,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             narrow_decoder_factory, narrow_draft_factory = _forward_factories(
                 config.mla_compute_mode,
                 vision=vision_state,
-                draft_vocabulary_runtime=narrow_draft_vocabulary_collective,
+                draft_vocabulary_runtime=narrow_collectives.draft_vocabulary,
                 kv_runtime=None,
                 examples=narrow_examples,
                 row_shard_prefill=False,
@@ -2275,8 +2306,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                 ep_rank_tensor=narrow_ep_rank,
             )
             narrow_context_factory = (
-                partial(_CONTEXT, runtime=narrow_context_collective, coordinator=coordinator)
-                if narrow_context_collective is not None else _CONTEXT
+                partial(_CONTEXT, runtime=narrow_collectives.context, coordinator=coordinator)
+                if narrow_collectives.context is not None else _CONTEXT
             )
         forwards, signatures, metadata, scratch = {}, {}, {}, {}
         speculation = None
@@ -2307,11 +2338,11 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                     draft_tokens=config.draft_tokens,
                     completion=completion, frame=frame, sequence=sequence,
                     session=session, workspace=arena,
-                    runtime=narrow_collective, vocabulary_runtime=narrow_vocabulary_collective,
-                    markov_runtime=None, coordinator=coordinator, result_runtime=narrow_result_collective,
+                    runtime=narrow_collectives.collective, vocabulary_runtime=narrow_collectives.vocabulary,
+                    markov_runtime=None, coordinator=coordinator, result_runtime=narrow_collectives.result,
                     block_proposal_broadcast=True,
                     vocabulary_parallel_sampling=config.narrow_vocabulary_parallel_sampling,
-                    sampling_runtime=narrow_sampling_collective, logprob_runtime=narrow_logprob_collective,
+                    sampling_runtime=narrow_collectives.sampling, logprob_runtime=narrow_collectives.logprob,
                     forwards=DSparkForwards(
                         narrow_decoder_factory, DraftScratch,
                         narrow_context_factory,
@@ -2484,7 +2515,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         if config.dp_ep_narrow_enabled:
             _prepare_narrow_resume_catalog(
                 config, narrow_weights, requests, pool, inputs, completion, frame, sequence,
-                runtime=narrow_collective, vocabulary_runtime=narrow_vocabulary_collective,
+                runtime=narrow_collectives.collective, vocabulary_runtime=narrow_collectives.vocabulary,
                 coordinator=coordinator, session=session, workspace=arena, add=add,
                 resume_inputs=resume_inputs,
             )
@@ -2501,15 +2532,15 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                     )
                     scratch[name] = narrow_prefill_storage.rows(capacity, 1)
                     use_narrow_prefill_collective = (
-                        narrow_prefill_collective is not None and capacity >= 512
+                        narrow_collectives.prefill is not None and capacity >= 512
                     )
                     decoder = narrow_decoder_factory(
                         narrow_weights, narrow_tables, scratch[name], metadata[name], pool,
                         mode="prefill",
                         scoring=None,
-                        runtime=narrow_prefill_collective if use_narrow_prefill_collective else narrow_collective,
-                        suffix_runtime=narrow_collective if use_narrow_prefill_collective else None,
-                        vocabulary_runtime=narrow_vocabulary_collective,
+                        runtime=narrow_collectives.prefill if use_narrow_prefill_collective else narrow_collectives.collective,
+                        suffix_runtime=narrow_collectives.collective if use_narrow_prefill_collective else None,
+                        vocabulary_runtime=narrow_collectives.vocabulary,
                         coordinator=coordinator, session=session, name=name, workspace=arena,
                         encoder_only=encoder_only,
                         lookahead_inputs=lookahead_inputs if graph_kind == "prefill" else None,
@@ -2520,7 +2551,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                         validate_prefill=vision_state.validate_prefill if vision_state is not None else None,
                     )
                     forward = PreparedGeneration(
-                        decoder, batch, completion, frame, sequence, runtime=narrow_collective,
+                        decoder, batch, completion, frame, sequence, runtime=narrow_collectives.collective,
                         coordinator=coordinator, session=session, name=name + ".generation", workspace=arena,
                         context_factory=narrow_context_factory,
                         sample=sample,
@@ -2545,12 +2576,12 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                     mode="prefill",
                     scoring=None,
                     runtime=(
-                        narrow_prefill_collective
-                        if (narrow_prefill_collective is not None and packed_tokens >= 512)
-                        else narrow_collective
+                        narrow_collectives.prefill
+                        if (narrow_collectives.prefill is not None and packed_tokens >= 512)
+                        else narrow_collectives.collective
                     ),
                     suffix_runtime=None,
-                    vocabulary_runtime=narrow_vocabulary_collective,
+                    vocabulary_runtime=narrow_collectives.vocabulary,
                     coordinator=coordinator, session=session, name=name, workspace=arena,
                     encoder_only=False,
                     lookahead_inputs=None,
@@ -2561,7 +2592,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                     validate_prefill=None,
                 )
                 forward = PreparedGeneration(
-                    decoder, batch, completion, frame, sequence, runtime=narrow_collective,
+                    decoder, batch, completion, frame, sequence, runtime=narrow_collectives.collective,
                     coordinator=coordinator, session=session, name=name + ".generation", workspace=arena,
                     context_factory=narrow_context_factory,
                     sample=True,
@@ -2664,7 +2695,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         narrow_prefill_storage = narrow_decoder_storage = None
         arena.release_preparation()
         release_unused()
-        capture_collective = collective if collective is not None else narrow_collective
+        capture_collective = collective if collective is not None else narrow_collectives.collective
         graphs, compiled = capture_forwards(forwards, signatures, session=session, device=device, stream=stream,
             pool=graph_pool, collective=capture_collective, coordinator=coordinator, compile_decoder=config.compile_decoder,
             progress=progress, cache_root=config.kernel_cache, retain_graphs=config.retain_graphs,
@@ -2815,13 +2846,13 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         resources=(scoring, weights, narrow_weights, tables, narrow_tables, narrow_ep_rank, pool, requests, inputs, admission, commands, forwards,
             compiled, stream, graph_pool, session,
             collective, prefill_collective, vocabulary_collective, draft_vocabulary_collective, result_collective, sampling_collective, logprob_collective, kv_collective, context_collective,
-            narrow_collective, narrow_prefill_collective, narrow_vocabulary_collective, narrow_draft_vocabulary_collective, narrow_result_collective, narrow_sampling_collective, narrow_logprob_collective, narrow_context_collective,
+            *narrow_collectives.resources(),
             coordinator, speculation, narrow_speculation, confidence,
             *ep_runtimes,
             vision_state, vision_inputs, vision_prefill, feature_pool, *repack_resources, *tiered.resources()),
         close_resources=tuple(dict.fromkeys(c for c in
             (scoring, sampling_collective, logprob_collective, result_collective, prefill_collective, kv_collective, context_collective, vocabulary_collective, draft_vocabulary_collective,
-             narrow_sampling_collective, narrow_logprob_collective, narrow_result_collective, narrow_prefill_collective, narrow_context_collective, narrow_vocabulary_collective, narrow_draft_vocabulary_collective, narrow_collective,
+             *narrow_collectives.close_resources(),
              collective, *ep_runtimes, *tiered.close_resources()) if c is not None)))
     if confidence is not None:
         model.proposal_confidence = confidence.host_view

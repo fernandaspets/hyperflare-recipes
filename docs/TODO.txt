@@ -515,10 +515,10 @@
     (`--dp-ep-narrow-max-fleet-concurrency`): record explicit project-owner
     approval (Luke Alonso) for the signed `dp_ep_narrow_max_fleet_concurrency`
     deployment parameter and embedded `narrow-*` graph catalog, align and lock
-    companion `NVIDIA/hyperflare-inference#901` (dual-catalog contract) and the
-    companion dual-mode serving PR once opened (pinned Helios `ef77afa6` treats
-    equal-shape wide and `narrow-*` graphs in a flat namespace as duplicates
-    when `K > 0`), validate `split_mhc` combined with `--dp-ep` sharing
+    companion `NVIDIA/hyperflare-inference#901` (dual-catalog contract) and
+    `NVIDIA/hyperflare-inference#902` (dual-mode serving; pinned Helios
+    `ef77afa6` treats equal-shape wide and `narrow-*` graphs in a flat
+    namespace as duplicates when `K > 0`), validate `split_mhc` combined with `--dp-ep` sharing
     `workspace.auxiliary_stream` under CUDA Graph capture and TorchInductor
     (confirming `fn_sinkhorn` finishes before cooperative
     `PreparedRoutedExperts` via the `pending_ffn_hc.pre_out` dependency edge

@@ -22,6 +22,7 @@ from hyperflare_recipes.components.parallel import TensorParallelShard
 from hyperflare_recipes.components.weights import MLPWeights
 from hyperflare_recipes.parameters import DraftQuantizationParameters
 from hyperflare_recipes.recipes.deepseek41.bootstrap import (
+    NarrowCollectiveRuntimes,
     PreparationConfig,
     _narrow_collective_runtimes,
     _prepare_narrow_resume_catalog,
@@ -530,29 +531,42 @@ def test_prepare_narrow_resume_catalog_and_narrow_collective_sizing(monkeypatch)
             max_prefill_samples=16,
             max_packed_prefill_tokens=2048,
         )
-    coll, prefill, vocab, result, draft_vocab, context, sampling, logprob = rts
-    assert coll[1]["max_tokens"] == cfg.narrow_pcie_all_reduce_tokens
-    assert prefill[1]["max_tokens"] == 4096
-    assert vocab[1]["max_rows"] == 32  # covers narrow-resume32 and narrow packed prefill
-    assert draft_vocab is None
-    assert sampling[1]["max_rows"] == 256 and sampling[1]["columns"] == 64 * 4
-    assert logprob[1]["max_rows"] == 256 and logprob[1]["columns"] == 512 * 4
-    assert context[1]["max_rows"] == 2048 and context[1]["columns"] == 5120
-    assert result is not None
+    assert isinstance(rts, NarrowCollectiveRuntimes)
+    assert NarrowCollectiveRuntimes._fields == (
+        "collective",
+        "prefill",
+        "vocabulary",
+        "result",
+        "draft_vocabulary",
+        "context",
+        "sampling",
+        "logprob",
+    )
+    assert rts.collective[1]["max_tokens"] == cfg.narrow_pcie_all_reduce_tokens
+    assert rts.prefill[1]["max_tokens"] == 4096
+    assert rts.vocabulary[1]["max_rows"] == 32  # covers narrow-resume32 and narrow packed prefill
+    assert rts.draft_vocabulary is None
+    assert rts.sampling[1]["max_rows"] == 256 and rts.sampling[1]["columns"] == 64 * 4
+    assert rts.logprob[1]["max_rows"] == 256 and rts.logprob[1]["columns"] == 512 * 4
+    assert rts.context[1]["max_rows"] == 2048 and rts.context[1]["columns"] == 5120
+    assert rts.result is not None
 
-    # Disabled config returns 8 Nones.
+    # Disabled config returns an all-None NarrowCollectiveRuntimes.
     disabled_cfg = PreparationConfig(
         parameters=DeepSeek41Parameters(dp_ep=True, dp_ep_narrow_max_fleet_concurrency=0, speculation=_spec()),
         devices=(0, 1, 2, 3),
     )
-    assert _narrow_collective_runtimes(
+    disabled_rts = _narrow_collective_runtimes(
         disabled_cfg,
         group=None,
         device=torch.device("cpu"),
         coordinator=SimpleNamespace(spans_hosts=False),
         core_storage=SimpleNamespace(peer_storage=None),
         verification_samples=0,
-    ) == (None,) * 8
+    )
+    assert isinstance(disabled_rts, NarrowCollectiveRuntimes)
+    assert disabled_rts == NarrowCollectiveRuntimes()
+    assert disabled_rts == (None,) * 8
 
 
 def test_scratch_allocate_with_shared_examples_and_no_engram():
@@ -1030,9 +1044,42 @@ def test_prepare_rank_narrow_collective_slab_bytes_supports_mapping(monkeypatch,
     cfg = PreparationConfig(parameters=params, devices=(0, 1, 2, 3))
     backing = {0x1000: 1024}
 
+    sentinels = NarrowCollectiveRuntimes(
+        collective="narrow-collective",
+        prefill="narrow-prefill",
+        vocabulary="narrow-vocabulary",
+        result="narrow-result",
+        draft_vocabulary="narrow-draft-vocabulary",
+        context="narrow-context",
+        sampling="narrow-sampling",
+        logprob="narrow-logprob",
+    )
+    expected_resources = (
+        "narrow-collective",
+        "narrow-prefill",
+        "narrow-vocabulary",
+        "narrow-draft-vocabulary",
+        "narrow-result",
+        "narrow-sampling",
+        "narrow-logprob",
+        "narrow-context",
+    )
+    expected_close = (
+        "narrow-sampling",
+        "narrow-logprob",
+        "narrow-result",
+        "narrow-prefill",
+        "narrow-context",
+        "narrow-vocabulary",
+        "narrow-draft-vocabulary",
+        "narrow-collective",
+    )
+    assert sentinels.resources() == expected_resources
+    assert sentinels.close_resources() == expected_close
+
     def _fake_narrow_collectives(*args, **kwargs):
         backing[0x2000] = 4096
-        return (None,) * 8
+        return sentinels
 
     class _FakeScratch:
         @staticmethod
@@ -1169,7 +1216,8 @@ def test_prepare_rank_narrow_collective_slab_bytes_supports_mapping(monkeypatch,
     monkeypatch.setattr(bs, "PreparedMaintenance", lambda *a, **kw: object())
     monkeypatch.setattr(bs, "_prepare_speculation_catalog", lambda *a, **kw: None)
     monkeypatch.setattr(bs, "release_unused", lambda: None)
-    monkeypatch.setattr(bs, "capture_forwards", lambda *a, **kw: ({}, {}))
+    captured: dict[str, object] = {}
+    monkeypatch.setattr(bs, "capture_forwards", lambda *a, **kw: captured.update(kw) or ({}, {}))
     monkeypatch.setattr(bs, "verified_file_asset", lambda path: {})
     monkeypatch.setattr(bs, "prepare_frontend", lambda *a, **kw: {})
     monkeypatch.setattr(bs, "prepare_contract", lambda *a, **kw: {})
@@ -1180,4 +1228,8 @@ def test_prepare_rank_narrow_collective_slab_bytes_supports_mapping(monkeypatch,
 
     model = bs.prepare_rank(tmp_path, cfg, rank=0, group=None, core_storage=core_storage)
     assert model.memory_report["narrow_collective_slab_bytes"] == 4096
+    assert captured["collective"] == "narrow-collective"
+    sentinel_ids = {id(s) for s in sentinels}
+    assert tuple(r for r in model.resources if id(r) in sentinel_ids) == expected_resources
+    assert tuple(r for r in model.close_resources if id(r) in sentinel_ids) == expected_close
 
