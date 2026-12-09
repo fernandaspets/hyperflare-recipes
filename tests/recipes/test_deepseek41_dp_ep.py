@@ -2181,75 +2181,100 @@ def test_split_mhc_dp_ep_threads_ffn_sinkhorn_dependency_to_ep_dispatch():
     assert len(dispatched_deps[0]) == 1 and dispatched_deps[0][0] is sentinel
     assert len(dispatched_deps[1]) == 1 and dispatched_deps[1][0] is combine_outputs[0]
 
-    # Trace real SplitLaggedMHC + PreparedEpAllToAll custom ops under FakeTensorMode to confirm the FX edge.
-    with FakeTensorMode():
-        fx_layer = object.__new__(PreparedLayer)
-        fx_layer.engram = None
-        fx_layer.has_image_mask = False
-        fx_layer.has_valid_tokens = False
-        fx_layer.split_mhc = True
-        fx_layer.dp_ep = True
-        fx_layer.ep_num_strips = 1
-        fx_layer.attention_hc = None
-        fx_layer.post = None
+    # Trace real SplitLaggedMHC + PreparedEpAllToAll custom ops under FakeTensorMode to confirm FX edges
+    # for both single-strip (4 tokens) and uneven padded-tail multi-strip (6 tokens, 2 strips of width 4).
+    def _trace_split_mhc_dp_ep(total_tokens: int, strip_tokens: int):
+        num_strips = (total_tokens + strip_tokens - 1) // strip_tokens
+        tail_tokens = total_tokens - (num_strips - 1) * strip_tokens
+        with FakeTensorMode():
+            fx_layer = object.__new__(PreparedLayer)
+            fx_layer.engram = None
+            fx_layer.has_image_mask = False
+            fx_layer.has_valid_tokens = False
+            fx_layer.split_mhc = True
+            fx_layer.dp_ep = True
+            fx_layer.ep_num_strips = num_strips
+            fx_layer.ep_strip_tokens = strip_tokens
+            fx_layer.ep_tail_live = torch.empty((1,), dtype=torch.int32) if (num_strips > 1 and tail_tokens < strip_tokens) else None
+            fx_layer.attention_hc = None
+            fx_layer.post = None
 
-        fx_mhc = object.__new__(SplitLaggedMHC)
-        fx_mhc.partials_shape = (1,)
-        fx_mhc.weights = SimpleNamespace(
-            fn=torch.empty((8,), dtype=torch.float32),
-            scale=torch.empty((3,), dtype=torch.float32),
-            base=torch.empty((3,), dtype=torch.float32),
-        )
-        fx_mhc.rms_eps = 1e-6
-        fx_mhc.hc_eps = 1e-6
-        fx_mhc.sinkhorn_iters = 4
-        fx_mhc.stream_handle = 17
-        fx_mhc.post_y_norm = lambda att, r, p, c, pre_mix: (r, att, None, None)
-        fx_layer.ffn_hc = fx_mhc
+            fx_mhc = object.__new__(SplitLaggedMHC)
+            fx_mhc.partials_shape = (1,)
+            fx_mhc.weights = SimpleNamespace(
+                fn=torch.empty((8,), dtype=torch.float32),
+                scale=torch.empty((3,), dtype=torch.float32),
+                base=torch.empty((3,), dtype=torch.float32),
+            )
+            fx_mhc.rms_eps = 1e-6
+            fx_mhc.hc_eps = 1e-6
+            fx_mhc.sinkhorn_iters = 4
+            fx_mhc.stream_handle = 17
+            fx_mhc.post_y_norm = lambda att, r, p, c, pre_mix: (r, att, None, None)
+            fx_layer.ffn_hc = fx_mhc
 
-        fx_ep = object.__new__(PreparedEpAllToAll)
-        fx_ep.handle = 1
-        fx_ep.stream_handle = 17
-        fx_ep.handoff_ev = SimpleNamespace(handle=2)
-        fx_ep.done_ev = SimpleNamespace(handle=3)
-        fx_ep.max_local_tokens = 4
-        fx_ep.hidden_size = 8
-        fx_ep.dispatch_codec = "bf16"
-        fx_ep._default_live = torch.empty((1,), dtype=torch.int32)
-        fx_ep._token = torch.empty((1,), dtype=torch.int32)
-        fx_ep.ep_values = torch.empty((8, 8), dtype=torch.bfloat16)
-        fx_ep.ep_scales = None
-        fx_ep._dummy_scale = torch.empty((1,), dtype=torch.uint8)
-        fx_ep.ep_topk_ids = torch.empty((8, 2), dtype=torch.int32)
-        fx_ep.ep_topk_weights = torch.empty((8, 2), dtype=torch.float32)
-        fx_layer.ep_a2a = fx_ep
+            fx_ep = object.__new__(PreparedEpAllToAll)
+            fx_ep.handle = 1
+            fx_ep.stream_handle = 17
+            fx_ep.handoff_ev = SimpleNamespace(handle=2)
+            fx_ep.done_ev = SimpleNamespace(handle=3)
+            fx_ep.max_local_tokens = strip_tokens
+            fx_ep.hidden_size = 8
+            fx_ep.dispatch_codec = "bf16"
+            fx_ep._default_live = torch.empty((1,), dtype=torch.int32)
+            fx_ep._token = torch.empty((1,), dtype=torch.int32)
+            fx_ep.ep_values = torch.empty((strip_tokens * 2, 8), dtype=torch.bfloat16)
+            fx_ep.ep_scales = None
+            fx_ep._dummy_scale = torch.empty((1,), dtype=torch.uint8)
+            fx_ep.ep_topk_ids = torch.empty((strip_tokens * 2, 2), dtype=torch.int32)
+            fx_ep.ep_topk_weights = torch.empty((strip_tokens * 2, 2), dtype=torch.float32)
+            fx_layer.ep_a2a = fx_ep
 
-        fx_ids = torch.empty((4, 2), dtype=torch.int32)
-        fx_wts = torch.empty((4, 2), dtype=torch.float32)
-        fx_layer.attention = lambda norm, metadata, selection, **kw: (norm, (), selection)
-        fx_layer.router_projection = lambda norm: norm
-        fx_layer.router = lambda logits, **kw: SimpleNamespace(ids=fx_ids, weights=fx_wts)
-        fx_layer.shared = lambda norm: norm + 1.0
-        fx_layer.experts = lambda vals, ids, weights, a_scales=None: vals * 2.0
+            fx_ids = torch.empty((total_tokens, 2), dtype=torch.int32)
+            fx_wts = torch.empty((total_tokens, 2), dtype=torch.float32)
+            fx_layer.attention = lambda norm, metadata, selection, **kw: (norm, (), selection)
+            fx_layer.router_projection = lambda norm: norm
+            fx_layer.router = lambda logits, **kw: SimpleNamespace(ids=fx_ids, weights=fx_wts)
+            fx_layer.shared = lambda norm: norm + 1.0
+            fx_layer.experts = lambda vals, ids, weights, a_scales=None: vals * 2.0
 
-        def _fn(a, r, p, c, m):
-            inc, next_mix, _, _ = fx_layer((a, r, p, c), m, SimpleNamespace(), None, None, boundary=((r, p, c, a), m))
-            return inc[0], next_mix
+            def _fn(a, r, p, c, m):
+                inc, next_mix, _, _ = fx_layer((a, r, p, c), m, SimpleNamespace(), None, None, boundary=((r, p, c, a), m))
+                return inc[0], next_mix
 
-        gm = make_fx(_fn)(
-            torch.empty((4, 8), dtype=torch.bfloat16),
-            torch.empty((4, 4, 8), dtype=torch.bfloat16),
-            torch.empty((4, 4), dtype=torch.float32),
-            torch.empty((4, 4, 4), dtype=torch.float32),
-            torch.empty((4, 4), dtype=torch.float32),
-        )
-        nodes = list(gm.graph.nodes)
-        sink_nodes = [n for n in nodes if n.target == torch.ops.flare.start_mhc_fn_sinkhorn.default]
-        disp_nodes = [n for n in nodes if n.target == torch.ops.flare.ep_dispatch_start.default]
-        assert len(sink_nodes) == 1 and len(disp_nodes) == 1
-        assert nodes.index(sink_nodes[0]) < nodes.index(disp_nodes[0])
-        pre_out_node = sink_nodes[0].args[7]
-        assert pre_out_node in disp_nodes[0].args[5]
+            return fx_ep._default_live, fx_layer.ep_tail_live, make_fx(_fn)(
+                torch.empty((total_tokens, 8), dtype=torch.bfloat16),
+                torch.empty((total_tokens, 4, 8), dtype=torch.bfloat16),
+                torch.empty((total_tokens, 4), dtype=torch.float32),
+                torch.empty((total_tokens, 4, 4), dtype=torch.float32),
+                torch.empty((total_tokens, 4), dtype=torch.float32),
+            )
+
+    _, _, gm_single = _trace_split_mhc_dp_ep(4, 4)
+    nodes_single = list(gm_single.graph.nodes)
+    sink_single = [n for n in nodes_single if n.target == torch.ops.flare.start_mhc_fn_sinkhorn.default]
+    disp_single = [n for n in nodes_single if n.target == torch.ops.flare.ep_dispatch_start.default]
+    assert len(sink_single) == 1 and len(disp_single) == 1
+    assert nodes_single.index(sink_single[0]) < nodes_single.index(disp_single[0])
+    assert sink_single[0].args[7] in disp_single[0].args[5]
+
+    default_live, tail_live, gm_multi = _trace_split_mhc_dp_ep(6, 4)
+    nodes_multi = list(gm_multi.graph.nodes)
+    sink_multi = [n for n in nodes_multi if n.target == torch.ops.flare.start_mhc_fn_sinkhorn.default]
+    disp_multi = [n for n in nodes_multi if n.target == torch.ops.flare.ep_dispatch_start.default]
+    comb_multi = [n for n in nodes_multi if n.target == torch.ops.flare.ep_combine.default]
+    assert len(sink_multi) == 1 and len(disp_multi) == 2 and len(comb_multi) == 2
+    assert (
+        nodes_multi.index(sink_multi[0])
+        < nodes_multi.index(disp_multi[0])
+        < nodes_multi.index(comb_multi[0])
+        < nodes_multi.index(disp_multi[1])
+        < nodes_multi.index(comb_multi[1])
+    )
+    assert sink_multi[0].args[7] in disp_multi[0].args[5]
+    assert comb_multi[0].args[4] in disp_multi[1].args[5]
+    assert getattr(gm_multi, disp_multi[0].args[3].target) is default_live
+    assert getattr(gm_multi, disp_multi[1].args[3].target) is tail_live
 
 
 def test_ep_dispatch_wait_rejects_broadcastable_shape_mismatch():

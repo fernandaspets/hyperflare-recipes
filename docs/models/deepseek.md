@@ -106,8 +106,12 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
     multi-host or RoCE placements (`--ranks > 1`, `--roce-ring`, `--roce-chain`).
     Requires `b12x.comm.pcie.EpAllToAll` in FlashInfer, Ignition view
     realization at `flare::storage_call` boundaries, and companion Helios DP-EP
-    native serving support; locked-environment export, Layer 2 multi-GPU
-    replay/parity, auxiliary-stream SM co-residency profiling, and
+    native serving support. The Layer 2 multi-GPU replay and parity driver lives
+    at `qualify/deepseek41_dp_ep.py` (`python -m qualify.deepseek41_dp_ep --gpus
+    0,1,2,3 --dp-ep --max-concurrency-per-rank 64 --output
+    /tmp/deepseek41-dp-ep.json`, supporting `--mode all|ep-ops|model`);
+    locked-environment export, execution of that SM120 replay/parity run,
+    auxiliary-stream SM co-residency profiling, and
     2-GPU/8-GPU/alternate-codec/layout qualification remain open in
     [docs/TODO.txt](../TODO.txt).
 - **DGX Spark TP3 note:** On GB10, TP3 with concurrency 32, 4 image slots, 7
