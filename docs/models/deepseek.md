@@ -152,6 +152,35 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
     auxiliary-stream SM co-residency profiling, and
     2-GPU/8-GPU/alternate-codec/layout qualification remain open in
     [docs/TODO.txt](../TODO.txt).
+  - **Split speculation and packed grammar masks (`--speculative-schedule`,
+    `--packed-grammar-mask`):** `--speculative-schedule {fused,split,both}`
+    (default `fused`, requires positive learned draft depth, rejected on
+    single-GPU reference SM103) splits adaptive packed speculative rounds into
+    paired `packed-proposal{B}x{W}-drafts{D}` (`packed_token_capacity = B`,
+    `confidence_width = D`) and
+    `packed-verify{B}x{W}-drafts{D}-tokens{P}` (`confidence_width = 0`) graphs
+    (plus matching `narrow-` graphs when `--dp-ep-narrow-max-fleet-concurrency`
+    is positive). Wide and narrow catalogs each allocate their own zero-initialized
+    `SplitProposalStorage` (exported in `export_zero_ranges`; dominant term
+    `max_split_batch * D * vocab_shard * 4` bytes for FP32 proposal
+    probabilities). With `--speculative-schedule both` and
+    `--packed-grammar-mask` disabled, split verification graphs reuse each fused
+    twin's prepared target forward. Enabling `--packed-grammar-mask` (default
+    off, requires `--speculative-schedule` in `{split, both}`) allocates one
+    shared host-mapped `packed_grammar_drafts` output buffer
+    (`int32[max_split_batch, D]`, omitted from graph `inputs`) populated by split
+    proposal graphs and one shared zero-initialized device `packed_grammar_mask`
+    buffer (`int32[max_split_batch, W, ceil(vocab / 32)]`, exported in
+    `export_zero_ranges`, bound only on split verification graphs) intersected
+    unconditionally by submission row and verification position in both
+    full-vocabulary and vocabulary-parallel target scoring. Both non-default
+    values are emitted in `PreparationManifest` `COMBINE` parameters and omitted
+    at defaults. Serving cores exported with split speculative graphs or packed
+    grammar masks requires companion Helios split-speculative runtime support,
+    and the paired speculative graph / packed-grammar serving contract requires
+    project-owner approval prior to upstream merge. Exported `--packed-prefill`
+    graphs follow the text-only `terminal_prefill` contract with
+    `token_capacity = max_query_tokens` (`128`) and no vision metadata bindings.
 - **DGX Spark TP3 note:** On GB10, TP3 with concurrency 32, 4 image slots, 7
   DSpark drafts, BF16 MLA, and CSF scales uses ~104.7 GiB/rank before cache
   backing; serve with `--memory-limit=-1G` (a 4 GiB reserve leaves insufficient

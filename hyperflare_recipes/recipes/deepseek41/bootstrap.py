@@ -284,6 +284,14 @@ class PreparationConfig(BasePreparationConfig):
         return bool(self.parameters.speculation and self.parameters.speculation.packed_verification)
 
     @property
+    def speculative_schedule(self) -> str:
+        return self.parameters.speculative_schedule
+
+    @property
+    def packed_grammar_mask(self) -> bool:
+        return self.parameters.packed_grammar_mask
+
+    @property
     def draft_prefix_selection(self) -> str:
         if self.parameters.speculation is None:
             return "cpu"
@@ -381,6 +389,14 @@ class PreparationConfig(BasePreparationConfig):
             raise ValueError("row_shard_attention requires row_shard_prefill")
         if self.tiered_moe_offload.enabled and self.row_shard_prefill:
             raise ValueError("tiered_moe_offload cannot accompany row_shard_prefill")
+        if self.speculative_schedule not in ("fused", "split", "both"):
+            raise ValueError("speculative_schedule must be 'fused', 'split', or 'both'")
+        if type(self.packed_grammar_mask) is not bool:
+            raise TypeError("packed_grammar_mask must be a boolean")
+        if self.speculative_schedule != "fused" and not drafting:
+            raise ValueError("--speculative-schedule requires positive learned draft depth")
+        if self.packed_grammar_mask and self.speculative_schedule == "fused":
+            raise ValueError("--packed-grammar-mask requires --speculative-schedule split or both")
         if self.dp_ep:
             if self.tiered_moe_offload.enabled:
                 raise ValueError("tiered_moe_offload cannot accompany dp_ep")
@@ -413,6 +429,8 @@ class PreparationConfig(BasePreparationConfig):
                 raise ValueError("reference SM103 preparation does not support --row-shard-prefill")
             if self.packed_prefill:
                 raise ValueError("reference SM103 preparation does not support --packed-prefill")
+            if self.speculative_schedule != "fused":
+                raise ValueError("reference SM103 preparation does not support --speculative-schedule")
             if self.vocabulary_parallel_sampling:
                 raise ValueError("reference SM103 preparation does not support vocabulary-parallel sampling on one GPU")
             if self.is_dfly2:
@@ -674,24 +692,80 @@ def _packed_proposal_depth(batch: int, packed_tokens: int, max_drafts: int) -> i
     return min(max_drafts, packed_tokens - 1)
 
 
+def _speculative_packed_graph_count(
+    packed_shapes: tuple[tuple[int, int], ...],
+    schedule: str,
+) -> int:
+    """Return the count of fused, proposal, and verification packed speculative graphs."""
+    if not packed_shapes:
+        return 0
+    verify_count = len(packed_shapes)
+    if schedule == "fused":
+        return verify_count
+    proposal_count = len({batch for batch, _ in packed_shapes})
+    if schedule == "split":
+        return proposal_count + verify_count
+    if schedule == "both":
+        return proposal_count + 2 * verify_count
+    raise ValueError("speculative_schedule must be 'fused', 'split', or 'both'")
+
+
+def _allocate_packed_grammar_buffers(
+    *,
+    max_split_batch: int,
+    logical_width: int,
+    draft_tokens: int,
+    mask_words: int,
+    host_allocate,
+    buffers: dict,
+    device,
+    split_storage_out=None,
+    split_host_resources_out=None,
+):
+    """Allocate shared host-mapped draft output and zero-initialized device grammar mask buffers."""
+    drafts_handle = host_allocate("packed_grammar_drafts", (max_split_batch, draft_tokens), torch.int32)
+    grammar_drafts = drafts_handle.device_view
+    # Zero-initialize to deny all tokens until the runtime stages rows for each verification replay.
+    grammar_mask = torch.zeros((max_split_batch, logical_width, mask_words), dtype=torch.int32, device=device)
+    buffers.update(packed_grammar_drafts=grammar_drafts, packed_grammar_mask=grammar_mask)
+    if split_storage_out is not None:
+        split_storage_out.append(grammar_mask)
+    if split_host_resources_out is not None:
+        split_host_resources_out.append(drafts_handle)
+    return grammar_drafts, grammar_mask
+
+
 def _prepare_speculation_catalog(config, speculation, *, add, buffers,
                                  forward_inputs, host_allocate, device,
                                  name_prefix: str = "",
                                  speculative_shapes=None,
                                  packed_speculative_shapes=None,
                                  shared_confidence=None,
-                                 shared_prefix_limits=None):
+                                 shared_prefix_limits=None,
+                                 shared_grammar_drafts=None,
+                                 shared_grammar_mask=None,
+                                 split_storage_out=None,
+                                 split_host_resources_out=None):
     if speculation is None:
         return shared_confidence
     from hyperflare_recipes.components.parallel_draft import PreparedParallelDraftRound
 
+    schedule = getattr(config, "speculative_schedule", "fused")
+    packed_grammar_mask = getattr(config, "packed_grammar_mask", False)
+    emit_fused = schedule in ("fused", "both")
+    emit_split = schedule in ("split", "both")
     raw_width1 = config.speculative_shapes if speculative_shapes is None else speculative_shapes
     raw_packed = config.packed_speculative_shapes if packed_speculative_shapes is None else packed_speculative_shapes
     confidence = shared_confidence
     prefix_limits = shared_prefix_limits
     if config.draft_tokens and raw_packed:
         from ignition.components.capacity import proposal_shapes
-        from hyperflare_recipes.components.packed_speculation import PreparedPackedSpeculativeRound
+        from hyperflare_recipes.components.packed_speculation import (
+            PreparedPackedSpeculativeRound,
+            PreparedSplitProposalRound,
+            PreparedSplitVerifyRound,
+            SplitProposalStorage,
+        )
 
         slots = config.request_capacity
         if confidence is None:
@@ -710,6 +784,8 @@ def _prepare_speculation_catalog(config, speculation, *, add, buffers,
             for batch, depth in sorted(proposal_shapes(config.max_active, config.draft_tokens), reverse=True):
                 if batch not in packed_batches:
                     continue
+                if not emit_fused and depth != config.draft_tokens:
+                    continue
                 name = f"{name_prefix}proposal{batch}x{depth + 1}"
                 source = PreparedParallelDraftRound(speculation, batch, depth + 1, name,
                     proposal_only=True)
@@ -717,14 +793,18 @@ def _prepare_speculation_catalog(config, speculation, *, add, buffers,
                 proposals[(batch, depth)] = source
         else:
             for batch in sorted(packed_batches, reverse=True):
-                depths = sorted(
+                depth_set = (
                     {
                         _packed_proposal_depth(batch, packed_tokens, config.draft_tokens)
                         for b, packed_tokens in raw_packed
                         if b == batch
-                    },
-                    reverse=True,
+                    }
+                    if emit_fused
+                    else set()
                 )
+                if emit_split:
+                    depth_set.add(config.draft_tokens)
+                depths = sorted(depth_set, reverse=True)
                 widest = depths[0]
                 widest_name = f"{name_prefix}proposal{batch}x{widest + 1}"
                 source = PreparedParallelDraftRound(speculation, batch, widest + 1, widest_name,
@@ -743,26 +823,200 @@ def _prepare_speculation_catalog(config, speculation, *, add, buffers,
         forward = PreparedParallelDraftRound(speculation, batch, 1, name)
         forward.prepare()
         add(name, forward, "speculative", batch, 1, forward_inputs, enabled=True)
-    for batch, packed_tokens in sorted(raw_packed,
-            key=lambda shape: (shape[1], shape[0]), reverse=True):
+    sorted_packed = sorted(raw_packed, key=lambda shape: (shape[1], shape[0]), reverse=True)
+    # Fused and unmasked split verification graphs sharing (batch, packed_tokens) reuse one target forward.
+    fused_targets = {}
+    if emit_fused and config.draft_tokens and sorted_packed:
         logical_width = max(config.speculative_widths)
-        eff_drafts = (
-            config.draft_tokens
-            if config.is_dfly2
-            else _packed_proposal_depth(batch, packed_tokens, config.draft_tokens)
+        for batch, packed_tokens in sorted_packed:
+            eff_drafts = (
+                config.draft_tokens
+                if config.is_dfly2
+                else _packed_proposal_depth(batch, packed_tokens, config.draft_tokens)
+            )
+            eff_width = eff_drafts + 1
+            target_name = f"{name_prefix}verification{batch}x{eff_width}-tokens{packed_tokens}"
+            target = PreparedParallelDraftRound(speculation, batch, eff_width, target_name,
+                generate_proposals=False, target_token_capacity=packed_tokens,
+                reported_verification_width=logical_width)
+            target.prepare()
+            fused_targets[(batch, packed_tokens)] = target
+            name = f"{name_prefix}packed-speculative{batch}x{logical_width}-drafts{eff_drafts}-tokens{packed_tokens}"
+            forward = PreparedPackedSpeculativeRound(proposals[(batch, eff_drafts)], target, prefix_limits, confidence.device_view,
+                name=name)
+            add(name, forward, "speculative", batch, logical_width, packed_inputs,
+                enabled=True, packed_tokens=packed_tokens, draft_tokens=eff_drafts)
+    if emit_split and config.draft_tokens and sorted_packed:
+        from hyperflare_recipes.components.paged_batch import RotaryBatch
+
+        logical_width = max(config.speculative_widths)
+        max_split_batch = max(packed_batches)
+        sample_source = proposals[(max_split_batch, config.draft_tokens)]
+        vocab_shard = sample_source.probability_shape[-1]
+        mass_blocks = (
+            sample_source.draft_mass_shape[-1]
+            if getattr(sample_source, "vocabulary_parallel", False)
+            else None
         )
-        eff_width = eff_drafts + 1
-        target_name = f"{name_prefix}verification{batch}x{eff_width}-tokens{packed_tokens}"
-        target = PreparedParallelDraftRound(speculation, batch, eff_width, target_name,
-            generate_proposals=False, target_token_capacity=packed_tokens,
-            reported_verification_width=logical_width)
-        target.prepare()
-        name = f"{name_prefix}packed-speculative{batch}x{logical_width}-drafts{eff_drafts}-tokens{packed_tokens}"
-        forward = PreparedPackedSpeculativeRound(proposals[(batch, eff_drafts)], target, prefix_limits, confidence.device_view,
-            name=name)
-        add(name, forward, "speculative", batch, logical_width, packed_inputs,
-            enabled=True, packed_tokens=packed_tokens, draft_tokens=eff_drafts)
+        has_rotary = isinstance(getattr(sample_source, "validator", None), RotaryBatch)
+        split_storage = SplitProposalStorage.allocate(
+            max_split_batch,
+            logical_width,
+            vocab_shard,
+            device=device,
+            mass_blocks=mass_blocks,
+            has_rotary_offsets=has_rotary,
+        )
+        if split_storage_out is not None:
+            split_storage_out.append(split_storage)
+        grammar_drafts = shared_grammar_drafts
+        grammar_mask = shared_grammar_mask
+        verify_inputs = packed_inputs
+        if packed_grammar_mask:
+            mask_words = speculation.requests.grammar_mask.shape[1]
+            if (grammar_drafts is None) != (grammar_mask is None):
+                raise ValueError("shared packed grammar drafts and mask buffers must be provided together")
+            if grammar_drafts is None:
+                grammar_drafts, grammar_mask = _allocate_packed_grammar_buffers(
+                    max_split_batch=max_split_batch,
+                    logical_width=logical_width,
+                    draft_tokens=config.draft_tokens,
+                    mask_words=mask_words,
+                    host_allocate=host_allocate,
+                    buffers=buffers,
+                    device=device,
+                    split_storage_out=split_storage_out,
+                    split_host_resources_out=split_host_resources_out,
+                )
+            else:
+                if (grammar_drafts.ndim != 2 or grammar_drafts.shape[0] < max_split_batch
+                        or grammar_drafts.shape[1] != config.draft_tokens
+                        or grammar_drafts.dtype != torch.int32 or not grammar_drafts.is_contiguous()):
+                    raise ValueError("shared packed_grammar_drafts must be contiguous int32[max_batch, draft_tokens]")
+                if (grammar_mask.ndim != 3 or grammar_mask.shape[0] < max_split_batch
+                        or grammar_mask.shape[1] != logical_width or grammar_mask.shape[2] != mask_words
+                        or grammar_mask.dtype != torch.int32 or not grammar_mask.is_contiguous()):
+                    raise ValueError(
+                        "shared packed_grammar_mask must be contiguous int32[max_batch, width, mask_words]"
+                    )
+            verify_inputs = (*packed_inputs, "packed_grammar_mask")
+        for batch in sorted(packed_batches, reverse=True):
+            prop_name = f"{name_prefix}packed-proposal{batch}x{logical_width}-drafts{config.draft_tokens}"
+            prop_forward = PreparedSplitProposalRound(
+                proposals[(batch, config.draft_tokens)],
+                prefix_limits,
+                confidence.device_view,
+                split_storage,
+                name=prop_name,
+                packed_grammar_drafts=None if grammar_drafts is None else grammar_drafts[:batch],
+            )
+            add(prop_name, prop_forward, "speculative", batch, logical_width, packed_inputs,
+                enabled=True, packed_tokens=batch, draft_tokens=config.draft_tokens,
+                confidence_width=config.draft_tokens)
+        for batch, packed_tokens in sorted_packed:
+            eff_drafts = (
+                config.draft_tokens
+                if config.is_dfly2
+                else _packed_proposal_depth(batch, packed_tokens, config.draft_tokens)
+            )
+            eff_width = eff_drafts + 1
+            if grammar_mask is not None and batch > 1:
+                # Keep the full published draft-row stride on batched masked verifiers.
+                eff_width = logical_width
+            target = fused_targets.get((batch, packed_tokens)) if grammar_mask is None else None
+            if target is None:
+                target_name = f"{name_prefix}split-verification{batch}x{eff_width}-tokens{packed_tokens}"
+                target = PreparedParallelDraftRound(speculation, batch, eff_width, target_name,
+                    generate_proposals=False, target_token_capacity=packed_tokens,
+                    reported_verification_width=logical_width,
+                    packed_grammar_mask=None if grammar_mask is None else grammar_mask[:batch])
+                target.prepare()
+            verify_name = f"{name_prefix}packed-verify{batch}x{logical_width}-drafts{config.draft_tokens}-tokens{packed_tokens}"
+            verify_forward = PreparedSplitVerifyRound(
+                target,
+                prefix_limits,
+                split_storage,
+                proposal_width=logical_width,
+                name=verify_name,
+            )
+            add(verify_name, verify_forward, "speculative", batch, logical_width, verify_inputs,
+                enabled=True, packed_tokens=packed_tokens, draft_tokens=config.draft_tokens,
+                confidence_width=0)
     return confidence
+
+
+def _prepare_speculation_catalogs(
+    config,
+    speculation,
+    narrow_speculation,
+    *,
+    add,
+    buffers,
+    requests,
+    forward_inputs,
+    host_allocate,
+    device,
+    split_storage_out=None,
+    split_host_resources_out=None,
+):
+    """Register wide and optional dual-catalog narrow speculation graphs sharing host-visible split buffers."""
+    if narrow_speculation is None:
+        return _prepare_speculation_catalog(
+            config, speculation, add=add, buffers=buffers,
+            forward_inputs=forward_inputs, host_allocate=host_allocate, device=device,
+            split_storage_out=split_storage_out,
+            split_host_resources_out=split_host_resources_out,
+        )
+    confidence = None
+    shared_prefix_limits = None
+    shared_grammar_drafts = None
+    shared_grammar_mask = None
+    all_packed = (*config.packed_speculative_shapes, *config.narrow_packed_speculative_shapes)
+    if config.draft_tokens and all_packed:
+        slots = config.request_capacity
+        confidence = host_allocate("proposal_confidence", (2, slots, config.draft_tokens), torch.float32)
+        buffers["proposal_confidence"] = confidence.device_view
+        shared_prefix_limits = torch.zeros(slots, dtype=torch.int32, device=device)
+        buffers["speculative_prefix_limits"] = shared_prefix_limits
+        if (
+            getattr(config, "speculative_schedule", "fused") in ("split", "both")
+            and getattr(config, "packed_grammar_mask", False)
+        ):
+            shared_max_split_batch = max(batch for batch, _ in all_packed)
+            shared_grammar_drafts, shared_grammar_mask = _allocate_packed_grammar_buffers(
+                max_split_batch=shared_max_split_batch,
+                logical_width=max(config.speculative_widths),
+                draft_tokens=config.draft_tokens,
+                mask_words=requests.grammar_mask.shape[1],
+                host_allocate=host_allocate,
+                buffers=buffers,
+                device=device,
+                split_storage_out=split_storage_out,
+                split_host_resources_out=split_host_resources_out,
+            )
+    confidence = _prepare_speculation_catalog(
+        config, speculation, add=add, buffers=buffers,
+        forward_inputs=forward_inputs, host_allocate=host_allocate, device=device,
+        shared_confidence=confidence,
+        shared_prefix_limits=shared_prefix_limits,
+        shared_grammar_drafts=shared_grammar_drafts,
+        shared_grammar_mask=shared_grammar_mask,
+        split_storage_out=split_storage_out,
+        split_host_resources_out=split_host_resources_out,
+    )
+    return _prepare_speculation_catalog(
+        config, narrow_speculation, add=add, buffers=buffers,
+        forward_inputs=forward_inputs, host_allocate=host_allocate, device=device,
+        name_prefix="narrow-",
+        speculative_shapes=config.narrow_speculative_shapes,
+        packed_speculative_shapes=config.narrow_packed_speculative_shapes,
+        shared_confidence=confidence,
+        shared_prefix_limits=shared_prefix_limits,
+        shared_grammar_drafts=shared_grammar_drafts,
+        shared_grammar_mask=shared_grammar_mask,
+        split_storage_out=split_storage_out,
+        split_host_resources_out=split_host_resources_out,
+    )
 
 
 def _prefill_uses_dma(capacity: int, world: int, *, stream_overlap: bool) -> bool:
@@ -2374,35 +2628,51 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         frozenset(terminal_prefill_capacities(config.narrow_prefill_capacities, has_terminal_op=has_terminal_prefill))
         if config.dp_ep_narrow_enabled else frozenset()
     )
+    wide_packed_graph_count = _speculative_packed_graph_count(
+        config.packed_speculative_shapes if config.draft_tokens else (),
+        config.speculative_schedule,
+    )
+    narrow_packed_graph_count = _speculative_packed_graph_count(
+        config.narrow_packed_speculative_shapes if config.draft_tokens else (),
+        config.speculative_schedule,
+    )
     narrow_count = (
         len(config.narrow_batch_capacities)
         + len(config.narrow_prefill_capacities)
         + len(narrow_terminal_capacities)
         + len(narrow_packed_prefill_catalog)
         + len(config.narrow_speculative_shapes)
-        + len(config.narrow_packed_speculative_shapes)
+        + narrow_packed_graph_count
         if config.dp_ep_narrow_enabled else 0
     )
     count = (len(modes) * (prefill_graph_count(config.prefill_capacities, scoring)
                            + len(terminal_capacities)
                            + len(config.packed_prefill_shapes)
                            + 4 * len(config.batch_capacities))
-             + len(config.speculative_shapes) + len(config.packed_speculative_shapes)
+             + len(config.speculative_shapes) + wide_packed_graph_count
              + (len(config.batch_capacities) if False in modes else 0)
              + narrow_count)
     count += len(PATCH_CAPACITIES) if vision_state is not None else 0
     catalog_bytes = {}
     catalog_previous = torch.cuda.memory_allocated(device)
+    split_resources = []
+    split_host_resources = []
     with phase(progress, "Construct graph catalog", total=count) as stage:
-        def add(name, forward, kind, rows, tokens, fields, *, enabled=None, packed_tokens=0, draft_tokens=None):
+        def add(name, forward, kind, rows, tokens, fields, *, enabled=None, packed_tokens=0, draft_tokens=None,
+                confidence_width=None):
             nonlocal catalog_previous
             if kind == "scored_prefill":
                 forward = PreparedScoredPrefill(forward, requests, inputs)
                 fields = (*fields, "prompt_target_tokens")
             forwards[name] = forward
+            resolved_confidence_width = (
+                (draft_tokens if "speculative_prefix_limits" in fields else 0)
+                if confidence_width is None
+                else confidence_width
+            )
             signatures[name] = GraphSignature(kind, rows, tokens, tuple(fields), speculation_enabled=enabled,
                                               packed_token_capacity=packed_tokens, draft_tokens=draft_tokens,
-                confidence_width=draft_tokens if "speculative_prefix_limits" in fields else 0)
+                confidence_width=resolved_confidence_width)
             allocated = torch.cuda.memory_allocated(device)
             catalog_bytes[kind] = catalog_bytes.get(kind, 0) + allocated - catalog_previous
             catalog_previous = allocated
@@ -2601,37 +2871,14 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                     name, forward, "terminal_prefill", batch_rows, req_tokens,
                     forward_inputs, enabled=True, packed_tokens=packed_tokens,
                 )
-        if narrow_speculation is not None:
-            confidence = None
-            shared_prefix_limits = None
-            if config.draft_tokens and (config.packed_speculative_shapes or config.narrow_packed_speculative_shapes):
-                confidence = core_storage.host_allocate(
-                    "proposal_confidence", (2, slots, config.draft_tokens), torch.float32
-                )
-                buffers["proposal_confidence"] = confidence.device_view
-                shared_prefix_limits = torch.zeros(slots, dtype=torch.int32, device=device)
-                buffers["speculative_prefix_limits"] = shared_prefix_limits
-            confidence = _prepare_speculation_catalog(
-                config, speculation, add=add, buffers=buffers,
-                forward_inputs=forward_inputs,
-                host_allocate=core_storage.host_allocate, device=device,
-                shared_confidence=confidence,
-                shared_prefix_limits=shared_prefix_limits,
-            )
-            confidence = _prepare_speculation_catalog(
-                config, narrow_speculation, add=add, buffers=buffers,
-                forward_inputs=forward_inputs,
-                host_allocate=core_storage.host_allocate, device=device,
-                name_prefix="narrow-",
-                speculative_shapes=config.narrow_speculative_shapes,
-                packed_speculative_shapes=config.narrow_packed_speculative_shapes,
-                shared_confidence=confidence,
-                shared_prefix_limits=shared_prefix_limits,
-            )
-        else:
-            confidence = _prepare_speculation_catalog(config, speculation, add=add, buffers=buffers,
-                forward_inputs=forward_inputs,
-                host_allocate=core_storage.host_allocate, device=device)
+        confidence = _prepare_speculation_catalogs(
+            config, speculation, narrow_speculation,
+            add=add, buffers=buffers, requests=requests,
+            forward_inputs=forward_inputs,
+            host_allocate=core_storage.host_allocate, device=device,
+            split_storage_out=split_resources,
+            split_host_resources_out=split_host_resources,
+        )
         if vision_state is not None:
             vision_max = VisionScratch.allocate(max(PATCH_CAPACITIES), device, hidden=5120)
             for capacity in reversed(PATCH_CAPACITIES):
@@ -2802,6 +3049,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
     if scoring is not None:
         memory.update(scoring.memory_report())
     memory["draft_prefix_selection"] = config.draft_prefix_selection
+    memory["speculative_schedule"] = config.speculative_schedule
+    memory["packed_grammar_mask"] = config.packed_grammar_mask
     if config.dspark:
         server_config.update(speculative_widths=config.speculative_widths,
             speculative_token_capacity=speculative_token_capacity(
@@ -2819,7 +3068,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                 narrow_speculative_shapes=config.narrow_speculative_shapes,
                 narrow_packed_speculative_shapes=config.narrow_packed_speculative_shapes,
             )
-    disposable = [tables.buffers()]
+    disposable = [tables.buffers(), *split_resources]
     if repack_scratch is not None:
         disposable.append(repack_scratch)
     if vision_state is not None:
@@ -2848,6 +3097,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             collective, prefill_collective, vocabulary_collective, draft_vocabulary_collective, result_collective, sampling_collective, logprob_collective, kv_collective, context_collective,
             *narrow_collectives.resources(),
             coordinator, speculation, narrow_speculation, confidence,
+            *split_resources, *split_host_resources,
             *ep_runtimes,
             vision_state, vision_inputs, vision_prefill, feature_pool, *repack_resources, *tiered.resources()),
         close_resources=tuple(dict.fromkeys(c for c in

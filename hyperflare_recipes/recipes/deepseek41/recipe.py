@@ -131,6 +131,33 @@ class DeepSeek41Parameters(RecipeParameters):
         status_label=lambda v: "vocabulary-parallel block sampling" if v else None,
         in_dict=False,
     )
+    speculative_schedule: str = param(
+        "fused",
+        flag="--speculative-schedule",
+        group="advanced options",
+        choices=("fused", "split", "both"),
+        scope=ParameterScope.COMBINE,
+        requires_speculation=True,
+        default_label="fused",
+        help="export schedule for adaptive packed speculative graphs: 'fused' emits combined"
+             " packed-speculative graphs, 'split' emits paired packed-proposal and packed-verify"
+             " graphs, and 'both' emits fused and split graphs side by side",
+        status_label=lambda v: None if v == "fused" else f"speculative schedule ({v})",
+        in_dict=False,
+    )
+    packed_grammar_mask: bool = param(
+        False,
+        flag="--packed-grammar-mask",
+        group="advanced options",
+        scope=ParameterScope.COMBINE,
+        requires_speculation=True,
+        default_label="off",
+        help="publish split proposal draft token IDs to packed_grammar_drafts and require a"
+             " per-position packed_grammar_mask buffer on split verification graphs; requires"
+             " --speculative-schedule split or both",
+        status_label=lambda v: "per-position split grammar mask" if v else None,
+        in_dict=False,
+    )
     row_shard_prefill: bool = param(
         False,
         flag="--row-shard-prefill",
@@ -319,6 +346,16 @@ class DeepSeek41Parameters(RecipeParameters):
             raise TypeError("packed_prefill must be a boolean")
         if type(self.dp_ep) is not bool:
             raise TypeError("dp_ep must be a boolean")
+        if self.speculative_schedule not in ("fused", "split", "both"):
+            raise ValueError("speculative_schedule must be 'fused', 'split', or 'both'")
+        if type(self.packed_grammar_mask) is not bool:
+            raise TypeError("packed_grammar_mask must be a boolean")
+        if self.speculative_schedule != "fused" and (
+            self.speculation is None or self.speculation.draft_tokens < 1
+        ):
+            raise ValueError("--speculative-schedule requires positive learned draft depth")
+        if self.packed_grammar_mask and self.speculative_schedule == "fused":
+            raise ValueError("--packed-grammar-mask requires --speculative-schedule split or both")
         if self.max_concurrency_per_rank is not None:
             if (
                 type(self.max_concurrency_per_rank) is not int
@@ -403,6 +440,23 @@ class DeepSeek41Parameters(RecipeParameters):
         context: ParameterContext,
     ) -> DeepSeek41Parameters:
         dp_ep = bool(getattr(args, "dp_ep", False)) or self.dp_ep
+        no_mtp = bool(getattr(args, "no_mtp", False))
+        raw_schedule = getattr(args, "speculative_schedule", None)
+        effective_schedule = raw_schedule if raw_schedule is not None else self.speculative_schedule
+        raw_packed_grammar = getattr(args, "packed_grammar_mask", None)
+        effective_packed_grammar = (
+            raw_packed_grammar if raw_packed_grammar is not None else self.packed_grammar_mask
+        )
+        if not no_mtp:
+            if effective_schedule not in ("fused", "split", "both"):
+                raise UsageError("--speculative-schedule must be 'fused', 'split', or 'both'")
+            if type(effective_packed_grammar) is not bool:
+                raise UsageError("--packed-grammar-mask must be a boolean")
+            if effective_packed_grammar and effective_schedule == "fused":
+                raise UsageError("--packed-grammar-mask requires --speculative-schedule split or both")
+            raw_draft = getattr(args, "draft_tokens", None)
+            if effective_schedule != "fused" and raw_draft == 0:
+                raise UsageError("--speculative-schedule requires positive learned draft depth")
         per_rank_explicit = self._option_explicit(args, "max_concurrency_per_rank", "--max-concurrency-per-rank")
         max_conc_explicit = self._option_explicit(args, "max_concurrency", "--max-concurrency")
         if not dp_ep:
@@ -549,6 +603,13 @@ class DeepSeek41Parameters(RecipeParameters):
                     f"--dp-ep-narrow-max-fleet-concurrency ({self.dp_ep_narrow_max_fleet_concurrency})"
                     f" cannot exceed per-rank concurrency ({self.max_concurrency})"
                 )
+        if self.speculative_schedule != "fused":
+            if self.speculation is None or self.speculation.draft_tokens < 1:
+                raise UsageError("--speculative-schedule requires positive learned draft depth")
+            if context.world_size == 1 and any(gpu.capability == (10, 3) for gpu in context.gpus):
+                raise UsageError("reference SM103 preparation does not support --speculative-schedule")
+        if self.packed_grammar_mask and self.speculative_schedule == "fused":
+            raise UsageError("--packed-grammar-mask requires --speculative-schedule split or both")
         if self.speculation is not None and self.speculation.method == "dfly2":
             if self.speculation.draft_tokens < 1:
                 raise UsageError("DeepSeek V4.1 DFly2 requires positive draft depth")
@@ -821,6 +882,10 @@ class DeepSeek41Parameters(RecipeParameters):
         entries = super().manifest_parameters(context)
         if self.speculation is None:
             entries = [item for item in entries if item[0] != "speculation.vocabulary_parallel_sampling"]
+        if self.speculative_schedule == "fused":
+            entries = [item for item in entries if item[0] != "speculative_schedule"]
+        if not self.packed_grammar_mask:
+            entries = [item for item in entries if item[0] != "packed_grammar_mask"]
         entries.extend(self._active_dp_ep_parameters(context))
         return entries
 
@@ -866,6 +931,10 @@ class DeepSeek41Parameters(RecipeParameters):
                 **result["speculation"],
                 "vocabulary_parallel_sampling": self.vocabulary_parallel_sampling,
             }
+        if self.speculative_schedule != "fused":
+            result["speculative_schedule"] = self.speculative_schedule
+        if self.packed_grammar_mask:
+            result["packed_grammar_mask"] = True
         for key, _, value in self._active_dp_ep_parameters(context):
             result[key] = value
         return result

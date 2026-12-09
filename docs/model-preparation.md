@@ -167,6 +167,21 @@ alongside universal `ignition` flags (`--max-concurrency`,
   `--packed-prefill`; see [DeepSeek V4.1 notes](models/deepseek.md)). Cores
   with `K > 0` require companion Helios dual-catalog contract and dual-mode
   serving support.
+- **`--speculative-schedule`, `--packed-grammar-mask` (`DeepSeek41Parameters`):**
+  Opt-in split adaptive speculative graph export on `deepseek41`.
+  `--speculative-schedule {fused,split,both}` defaults to `fused`; `split`
+  emits paired `packed-proposal*` (`packed_token_capacity = batch_capacity`,
+  `confidence_width = draft_tokens`) and `packed-verify*`
+  (`confidence_width = 0`) graphs bridged by persistent per-catalog
+  `SplitProposalStorage`, and `both` emits fused and split graphs side by side
+  (reusing fused verification target forwards when `--packed-grammar-mask` is
+  off). `--packed-grammar-mask` (requires `--speculative-schedule` set to
+  `split` or `both`) adds the shared host-mapped `packed_grammar_drafts` output
+  buffer (`int32[max_split_batch, draft_tokens]`, excluded from graph upload
+  inputs) and the shared zero-initialized device buffer `packed_grammar_mask`
+  (`int32[max_split_batch, width, ceil(vocab / 32)]`, listed in `input_bindings`
+  on split verification graphs only). Requires companion Helios split-speculative
+  serving support.
 - **`--native-dense-activations`, `--no-stream-overlap`,
   `--no-context-parallel`, `--dcp-size`:** Override dense activation precision,
   auxiliary-stream overlap, or decode context parallelism.
@@ -183,7 +198,7 @@ architecture, quirks, and qualification status):
 | [Qwen3.8 / Qwen4](models/qwen38.md) | `qwen38` (`qwen3.8-flash`) | 1, 2, 4 | 262,144 (64; YaRN to 1M) | 32 / 4096 / 5 packed (128, `dflash2`) | Y / Y / N | `--mixed-prefill`, `--enable-offload`, `--force-moe-decode-a16`, `--shard-hyperconnections`, `--mtp-expert-quantization`, `--steering-sidecar`, `--expert-scale-compression`, `--online-mxfp8`, `--online-mxfp8-scope` |
 | [Qwen3.8 / Qwen4](models/qwen38.md) | `qwen4_35b` (`qwen4-35b-a3b`) | 1, 2, 4 | 1,048,576 (64) | 32 / 4096 / 5 packed (128, `dflash2`) | Y / Y / N | Same `Qwen38Parameters` as `qwen38` |
 | [Qwen3.8 / Qwen4](models/qwen38.md) | `qwen38_dense` (`qwen3.8-27b`, `qwen3.8-27b-qad`) | 1 | 262,144 (128) | 32 / 4096 / 7 packed (128, b=64) | Y / Y / Y | `--packed-prefill`, `--mixed-prefill` (with `--no-mtp`), `--online-mxfp8`, `--draft-head-quantization` |
-| [DeepSeek](models/deepseek.md) | `deepseek41` (`deepseek-v4.1-flash`) | 2*, 3, 4, 6 (2, 4, 8†) | 1,048,576 (128) | 32 / 4096 / 7 packed (128, `dspark`/`dfly2`) | Y / Y / N | `--enable-offload`, `--dp-ep`, `--max-concurrency-per-rank`, `--ep-*`, `--packed-prefill`, `--mla-compute-mode`, `--vocabulary-parallel-sampling`, `--row-shard-prefill`, `--row-shard-attention`, `--steering-sidecar`, `--expert-scale-compression`, `--draft-*-quantization` |
+| [DeepSeek](models/deepseek.md) | `deepseek41` (`deepseek-v4.1-flash`) | 2*, 3, 4, 6 (2, 4, 8†) | 1,048,576 (128) | 32 / 4096 / 7 packed (128, `dspark`/`dfly2`) | Y / Y / N | `--enable-offload`, `--dp-ep`, `--max-concurrency-per-rank`, `--ep-*`, `--speculative-schedule`, `--packed-grammar-mask`, `--packed-prefill`, `--mla-compute-mode`, `--vocabulary-parallel-sampling`, `--row-shard-prefill`, `--row-shard-attention`, `--steering-sidecar`, `--expert-scale-compression`, `--draft-*-quantization` |
 | [DeepSeek](models/deepseek.md) | `deepseek4` (`deepseek-v4-flash`) | 2, 4 | 1,048,576 (256) | 32 / 4096 / 5 packed (128, b=64) | Y / Y / N | `--draft-head-quantization`, `--markov-head-quantization`, `--no-stream-overlap` |
 | [GLM 5.3](models/glm53.md) | `glm53` (`glm-5.3-flash`, `glm-5.3-flash-nvfp4`) | 1, 2, 4 | 1,048,576 (256) | 32 / 4096 / 5 rect (128) | Y / Y / N | `--enable-offload`, `--row-shard-prefill`, `--row-shard-attention`, `--draft-projection-quantization`, `--no-context-parallel` |
 | [Kimi](models/kimi.md) | `kimi3` (`kimi-k3-mxfp4-csf`, `kimi-k3`, `kimi-k3-dspark`) | 16 | 1,048,576 (128) | 32 / 4096 / 7 packed (128, b=64) | Y / Y / N | `--enable-offload`, `--row-shard-prefill`, `--online-mxfp8`, `--expert-scale-compression`, `--no-context-parallel` |
