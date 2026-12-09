@@ -243,7 +243,7 @@ class DeepSeek41Parameters(RecipeParameters):
         value_type=int,
         min_value=0,
         max_value=64,
-        scope=ParameterScope.NONE,
+        scope=ParameterScope.NONE,  # Emitted as ParameterScope.DEPLOYMENT by _active_dp_ep_parameters() when > 0.
         requires_speculation=True,
         help="maximum fleet-wide concurrent requests served by embedded TP-Attention + EP-local-MoE"
              " (narrow-*) graphs inside a --dp-ep package (0=off, recommended 32, cap min(64,"

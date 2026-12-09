@@ -1010,3 +1010,174 @@ def test_narrow_review_guards_roce_moe_backends_hetero_cap_and_small_packed_pref
     assert PreparationConfig(parameters=params_b2, devices=(0, 1, 2, 3)).narrow_packed_prefill_shapes == ((2, 128, 256),)
     assert PreparationConfig(parameters=params_b1, devices=(0, 1, 2, 3)).narrow_packed_prefill_shapes == ()
 
+
+def test_prepare_rank_narrow_collective_slab_bytes_supports_mapping(monkeypatch, tmp_path):
+    import contextlib
+    import json
+    from types import MappingProxyType
+
+    from hyperflare_recipes.recipes.deepseek41 import bootstrap as bs
+
+    (tmp_path / "config.json").write_text(json.dumps({}))
+    monkeypatch.setattr(DeepSeek41Parameters, "_pcie_ep_all_to_all_available", staticmethod(lambda: True))
+    params = DeepSeek41Parameters(
+        dp_ep=True,
+        max_concurrency_per_rank=2,
+        prefill_chunk=256,
+        dp_ep_narrow_max_fleet_concurrency=0,
+        speculation=None,
+    )
+    cfg = PreparationConfig(parameters=params, devices=(0, 1, 2, 3))
+    backing = {0x1000: 1024}
+
+    def _fake_narrow_collectives(*args, **kwargs):
+        backing[0x2000] = 4096
+        return (None,) * 8
+
+    class _FakeScratch:
+        @staticmethod
+        def allocate(*args, **kwargs):
+            return SimpleNamespace(rows=lambda *a, **kw: SimpleNamespace())
+
+    class _FakeTiered:
+        packer = None
+        shares_resident_slabs = False
+        uses_canonical_w4a8_atoms = False
+
+        @staticmethod
+        def configure(*args, **kwargs):
+            return _FakeTiered()
+
+        def bind_weights(self, *args, **kwargs):
+            pass
+
+        def register_buffers(self, buffers):
+            pass
+
+        def close(self):
+            pass
+
+        def identity_fields(self):
+            return {}
+
+        def export_kwargs(self, **kwargs):
+            return {}
+
+        def resources(self):
+            return ()
+
+        def close_resources(self):
+            return ()
+
+        def zero_ranges(self):
+            return ()
+
+    class _FakeSession:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def register_benchmark_resource(self, *args, **kwargs):
+            pass
+
+        def register_scratch(self, arena):
+            pass
+
+        def tune(self, **kwargs):
+            return {}
+
+        def freeze(self):
+            pass
+
+    fake_model_cfg = SimpleNamespace(
+        text={"hidden_size": 5120, "n_routed_experts": 384, "num_experts_per_tok": 6, "candidate_source_layer_id": 20},
+        decoder_start=None,
+        draft=None,
+    )
+    fake_weights = SimpleNamespace(
+        config=fake_model_cfg,
+        allocated_bytes=0,
+        vision=None,
+        draft=None,
+        steering=None,
+        replicated_attention=None,
+        narrow=None,
+    )
+    fake_tables = SimpleNamespace(
+        sources=(),
+        buffers=dict,
+        prefetch_mailboxes={},
+        events=lambda: (),
+        resident_catalog=lambda: None,
+    )
+    fake_pool = SimpleNamespace(
+        backing=torch.zeros(1),
+        memory_capacity=torch.tensor([1]),
+        clear_for_preparation=lambda: None,
+    )
+    core_storage = SimpleNamespace(
+        transient=lambda **kw: contextlib.nullcontext(),
+        host_allocate=lambda *a, **kw: SimpleNamespace(device_view=torch.zeros(1), host_view=torch.zeros(1)),
+        peer_storage=SimpleNamespace(owned=MappingProxyType(backing)),
+        graph_pool=SimpleNamespace(id=0),
+    )
+
+    cpu = torch.device("cpu")
+    monkeypatch.setattr(bs.torch, "device", lambda *a, **kw: cpu)
+    monkeypatch.setattr(bs.torch.cuda, "set_device", lambda dev: None)
+    monkeypatch.setattr(bs.torch.cuda, "Stream", lambda device=None: object())
+    monkeypatch.setattr(bs.torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(bs.torch.cuda, "memory_allocated", lambda dev=None: 0)
+    monkeypatch.setattr(bs.torch.cuda, "memory_reserved", lambda dev=None: 0)
+    monkeypatch.setattr(bs.torch.cuda, "synchronize", lambda dev=None: None)
+    monkeypatch.setattr(bs.torch.cuda, "mem_get_info", lambda dev=None: (0, 0))
+    monkeypatch.setattr(bs, "inspect_indexed_checkpoint", lambda snap: SimpleNamespace(metadata_path=tmp_path, snapshot=tmp_path, shards=()))
+    monkeypatch.setattr("hyperflare_recipes.components.model.validate_max_position_embeddings", lambda *a, **kw: None)
+    monkeypatch.setattr("hyperflare_recipes.components.tiered_moe_offload.TieredMoeAttachment", _FakeTiered)
+    monkeypatch.setattr("hyperflare_recipes.recipes.deepseek41.trellismx.resolve_trellismx_source", lambda *a, **kw: None)
+    monkeypatch.setattr("hyperflare_recipes.recipes.deepseek41.trellismx.trellismx_predictor_model_tag", lambda src: None)
+    monkeypatch.setattr(bs, "ModelWeights", SimpleNamespace(load=lambda *a, **kw: fake_weights))
+    monkeypatch.setattr(bs, "Tables", SimpleNamespace(prepare=lambda *a, **kw: fake_tables))
+    monkeypatch.setattr(bs, "continuation_layout", lambda *a, **kw: SimpleNamespace(snapshot_capacity=lambda b: 1, row_bytes=16))
+    monkeypatch.setattr(bs, "page_bytes", lambda cfg: 16)
+    monkeypatch.setattr(bs, "virtual_device_memory", lambda *a, **kw: 1 << 30)
+    monkeypatch.setattr(bs, "ContinuationPool", SimpleNamespace(allocate=lambda *a, **kw: fake_pool))
+    monkeypatch.setattr(bs, "DeviceRequestState", SimpleNamespace(allocate=lambda *a, **kw: SimpleNamespace(grammar_mask=torch.zeros(1), pending_token=torch.zeros(1))))
+    monkeypatch.setattr(bs, "BatchInputs", SimpleNamespace(allocate=lambda *a, **kw: SimpleNamespace(buffers=dict)))
+    monkeypatch.setattr(bs, "AdmissionBuffers", SimpleNamespace(allocate=lambda *a, **kw: SimpleNamespace(__dataclass_fields__={})))
+    monkeypatch.setattr(bs, "StateCommands", SimpleNamespace(allocate=lambda *a, **kw: SimpleNamespace(buffers=dict)))
+    monkeypatch.setattr(bs, "CompletionOutputs", SimpleNamespace(allocate=lambda *a, **kw: SimpleNamespace(buffers=dict, zero_ranges=lambda: (), nbytes=0)))
+    monkeypatch.setattr(bs, "_collective_runtimes", lambda *a, **kw: (None,) * 5)
+    monkeypatch.setattr(bs, "_narrow_collective_runtimes", _fake_narrow_collectives)
+    monkeypatch.setattr(bs, "_kv_gather_runtime", lambda *a, **kw: None)
+    monkeypatch.setattr(bs, "_context_gather_runtime", lambda *a, **kw: None)
+    class _FakeEpRuntime:
+        slab_bytes = 0
+
+    monkeypatch.setattr(bs, "create_ep_all_to_all_runtime", lambda *a, **kw: _FakeEpRuntime())
+    monkeypatch.setattr(bs, "RecordedPreparationSession", _FakeSession)
+    monkeypatch.setattr(bs, "ScratchArena", lambda *a, **kw: SimpleNamespace(release_preparation=lambda: None, nbytes=0))
+    monkeypatch.setattr(bs, "Scratch", _FakeScratch)
+    monkeypatch.setattr(bs, "PromptScoring", SimpleNamespace(allocate=lambda *a, **kw: None))
+    monkeypatch.setattr(bs, "_forward_factories", lambda *a, **kw: (lambda *fa, **fkw: object(), lambda *fa, **fkw: object()))
+    monkeypatch.setattr(bs, "Metadata", SimpleNamespace(allocate=lambda *a, **kw: SimpleNamespace()))
+    monkeypatch.setattr(bs, "PreparedBatch", lambda *a, **kw: object())
+    monkeypatch.setattr(bs, "PreparedGeneration", lambda *a, **kw: object())
+    monkeypatch.setattr(bs, "PreparedResume", lambda *a, **kw: object())
+    monkeypatch.setattr(bs, "PreparedMaintenance", lambda *a, **kw: object())
+    monkeypatch.setattr(bs, "_prepare_speculation_catalog", lambda *a, **kw: None)
+    monkeypatch.setattr(bs, "release_unused", lambda: None)
+    monkeypatch.setattr(bs, "capture_forwards", lambda *a, **kw: ({}, {}))
+    monkeypatch.setattr(bs, "verified_file_asset", lambda path: {})
+    monkeypatch.setattr(bs, "prepare_frontend", lambda *a, **kw: {})
+    monkeypatch.setattr(bs, "prepare_contract", lambda *a, **kw: {})
+    monkeypatch.setattr(bs, "declare_weights", lambda *a, **kw: ())
+    monkeypatch.setattr(bs, "storage_ranges", lambda *a, **kw: ())
+    monkeypatch.setattr(bs, "replace", lambda obj, **kw: obj)
+    monkeypatch.setattr(bs, "PreparedModel", lambda **kw: SimpleNamespace(**kw))
+
+    model = bs.prepare_rank(tmp_path, cfg, rank=0, group=None, core_storage=core_storage)
+    assert model.memory_report["narrow_collective_slab_bytes"] == 4096
+

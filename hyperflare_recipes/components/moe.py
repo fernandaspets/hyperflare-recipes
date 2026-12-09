@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from functools import partial
+from functools import lru_cache, partial
 import inspect
 
 import torch
@@ -21,20 +21,33 @@ from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.tuning import declare, register_finalizer
 
 
-def supports_route_topk_ep_local() -> bool:
-    """True when installed b12x fused_moe.RouteTopKInvocation accepts ep_world_size."""
+@lru_cache(maxsize=16)
+def _cached_has_parameter(target, parameter: str) -> bool:
     try:
-        return "ep_world_size" in inspect.signature(fused_moe.RouteTopKInvocation).parameters
+        return parameter in inspect.signature(target).parameters
     except (TypeError, ValueError):
         return False
+
+
+def _callable_has_parameter(target, parameter: str) -> bool:
+    """Return whether target's signature declares parameter, caching per hashable callable."""
+    try:
+        return _cached_has_parameter(target, parameter)
+    except TypeError:
+        try:
+            return parameter in inspect.signature(target).parameters
+        except (TypeError, ValueError):
+            return False
+
+
+def supports_route_topk_ep_local() -> bool:
+    """True when installed b12x fused_moe.RouteTopKInvocation accepts ep_world_size."""
+    return _callable_has_parameter(fused_moe.RouteTopKInvocation, "ep_world_size")
 
 
 def supports_execution_ep_local() -> bool:
     """True when installed b12x fused_moe.ExecutionCapacity accepts ep_local_world_size."""
-    try:
-        return "ep_local_world_size" in inspect.signature(fused_moe.ExecutionCapacity).parameters
-    except (TypeError, ValueError):
-        return False
+    return _callable_has_parameter(fused_moe.ExecutionCapacity, "ep_local_world_size")
 
 
 def _prepare_scale_expansion(state, *, ids, experts, workspace):
@@ -254,6 +267,19 @@ def validate_a4_prefill_terms(a4_prefill_terms: int | None, *, a4_prefill: bool)
         raise ValueError("a4_prefill_terms requires a4_prefill=True")
 
 
+def _strip_unsupported_ep_local_kwargs(kwargs: dict, backend_label: str) -> dict:
+    """Reject ep_local_world_size != 1 and drop EP-local-only kwargs for backends without support."""
+    ep_local_world_size = kwargs.get("ep_local_world_size", 1)
+    if type(ep_local_world_size) is not int or ep_local_world_size != 1:
+        raise ValueError(
+            f"{backend_label} does not support ep_local_world_size={ep_local_world_size!r}"
+        )
+    return {
+        k: v for k, v in kwargs.items()
+        if k not in ("ep_local_world_size", "ep_expert_layout")
+    }
+
+
 class PreparedRoutedExperts:
     """Prepared native expert execution with fixed source and route storage.
 
@@ -269,15 +295,7 @@ class PreparedRoutedExperts:
         from hyperflare_recipes.components.moe_sm103 import Sm103Experts, Sm103RoutedExperts
 
         if isinstance(experts, Sm103Experts):
-            ep_local_world_size = kwargs.get("ep_local_world_size", 1)
-            if type(ep_local_world_size) is not int or ep_local_world_size != 1:
-                raise ValueError(
-                    f"Sm103RoutedExperts does not support ep_local_world_size={ep_local_world_size!r}"
-                )
-            sm103_kwargs = {
-                k: v for k, v in kwargs.items()
-                if k not in ("ep_local_world_size", "ep_expert_layout")
-            }
+            sm103_kwargs = _strip_unsupported_ep_local_kwargs(kwargs, "Sm103RoutedExperts")
             return Sm103RoutedExperts(source, experts, *args, **sm103_kwargs)
         if getattr(experts, "_is_offloaded_layer_scales", False):
             from hyperflare_recipes.components.tiered_moe_offload import (
@@ -287,15 +305,7 @@ class PreparedRoutedExperts:
             )
 
             if isinstance(experts, (OffloadedLayerScales, OffloadedTrellisLayer)):
-                ep_local_world_size = kwargs.get("ep_local_world_size", 1)
-                if type(ep_local_world_size) is not int or ep_local_world_size != 1:
-                    raise ValueError(
-                        f"PreparedTieredRoutedExperts does not support ep_local_world_size={ep_local_world_size!r}"
-                    )
-                tiered_kwargs = {
-                    k: v for k, v in kwargs.items()
-                    if k not in ("ep_local_world_size", "ep_expert_layout")
-                }
+                tiered_kwargs = _strip_unsupported_ep_local_kwargs(kwargs, "PreparedTieredRoutedExperts")
                 return PreparedTieredRoutedExperts.from_offloaded_scales(
                     source, experts, *args, **tiered_kwargs,
                 )

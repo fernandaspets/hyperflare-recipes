@@ -8,6 +8,7 @@ import contextlib
 import ctypes
 import hashlib
 import json
+from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
@@ -774,6 +775,11 @@ def _prefill_uses_dma(capacity: int, world: int, *, stream_overlap: bool) -> boo
         if ((capacity // 2) * 5120) % align != 0:
             return False
     return True
+
+
+def _peer_storage_owned_bytes(peer_storage) -> int:
+    owned = getattr(peer_storage, "owned", None)
+    return sum(owned.values()) if isinstance(owned, Mapping) else 0
 
 
 def _prepare_narrow_resume_catalog(
@@ -2147,8 +2153,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             config.narrow_max_batch * max(config.speculative_widths)
             if config.dp_ep_narrow_enabled else 0
         )
-        peer_owned = getattr(core_storage.peer_storage, "owned", None)
-        narrow_peer_before = sum(peer_owned.values()) if isinstance(peer_owned, dict) else 0
+        narrow_peer_before = _peer_storage_owned_bytes(core_storage.peer_storage)
         (
             narrow_collective,
             narrow_prefill_collective,
@@ -2166,9 +2171,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             max_prefill_samples=max_narrow_prefill_samples,
             max_packed_prefill_tokens=max_narrow_packed_prefill_tokens,
         )
-        narrow_collective_slab_bytes = (
-            max(0, sum(peer_owned.values()) - narrow_peer_before)
-            if isinstance(peer_owned, dict) else 0
+        narrow_collective_slab_bytes = max(
+            0, _peer_storage_owned_bytes(core_storage.peer_storage) - narrow_peer_before
         )
         narrow_tables = None
         narrow_ep_rank = None
