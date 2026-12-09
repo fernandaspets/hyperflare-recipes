@@ -82,7 +82,16 @@ def _target_scores_kernel(
         score = tl.where(count > 0, adjusted, score)
         score = score - (count > 0).to(tl.float32) * presence - count.to(tl.float32) * frequency
     score = tl.math.div_rn(score, tl.where(temperature > 0, temperature, 1.))
-    if tl.load(GrammarEnabled + safe) != 0:
+    if HAS_PACKED_GRAMMAR:
+        # Packed verification masks supply complete per-position allowances by submission row,
+        # replacing the 2-D position-0 slot mask across all verification positions.
+        word = tl.load(
+            PackedGrammar + row.to(tl.int64) * packed_row_stride + prefix.to(tl.int64) * packed_col_stride
+            + token // 32,
+            mask=inside, other=0,
+        )
+        score = tl.where(((word >> (token % 32)) & 1) != 0, score, -float("inf"))
+    elif tl.load(GrammarEnabled + safe) != 0:
         if HAS_3D_GRAMMAR:
             word = tl.load(
                 GrammarMask + safe * mask_row_stride + prefix.to(tl.int64) * mask_col_stride + token // 32,
@@ -90,15 +99,6 @@ def _target_scores_kernel(
             )
         else:
             word = tl.load(GrammarMask + safe * mask_row_stride + token // 32, mask=inside, other=0)
-        score = tl.where(((word >> (token % 32)) & 1) != 0, score, -float("inf"))
-    if HAS_PACKED_GRAMMAR:
-        # Intersect the submission-row, prefix-position mask plane unconditionally
-        # (matching vocabulary_sampling._score_tiles).
-        word = tl.load(
-            PackedGrammar + row.to(tl.int64) * packed_row_stride + prefix.to(tl.int64) * packed_col_stride
-            + token // 32,
-            mask=inside, other=0,
-        )
         score = tl.where(((word >> (token % 32)) & 1) != 0, score, -float("inf"))
     tl.store(Scores + pid0.to(tl.int64) * V + token, score, mask=inside)
     has_nan = tl.max((inside & (score != score)).to(tl.int32), 0)
@@ -761,14 +761,15 @@ class PreparedSpeculativeDistributions:
         scores = scores - (counts > 0) * params[:, None, 4:5] - counts * params[:, None, 5:6]
         temperature = params[:, None, :1]
         scores = scores / torch.where(temperature > 0, temperature, 1)
-        if self.grammar_masks is None:
-            words = state.grammar_mask[safe][:, None, self.vocab_ids // 32]
-        else:
-            words = self.grammar_masks[safe][:, prefix][:, :, self.vocab_ids // 32]
-        allowed = ((words >> (self.vocab_ids % 32)) & 1).bool() | ~state.grammar_enabled[safe, None, None].bool()
         if self.packed_grammar_mask is not None:
             planes = self.packed_grammar_mask[rows][:, prefix][:, :, self.vocab_ids // 32]
-            allowed = allowed & ((planes >> (self.vocab_ids % 32)) & 1).bool()
+            allowed = ((planes >> (self.vocab_ids % 32)) & 1).bool()
+        else:
+            if self.grammar_masks is None:
+                words = state.grammar_mask[safe][:, None, self.vocab_ids // 32]
+            else:
+                words = self.grammar_masks[safe][:, prefix][:, :, self.vocab_ids // 32]
+            allowed = ((words >> (self.vocab_ids % 32)) & 1).bool() | ~state.grammar_enabled[safe, None, None].bool()
         scratch["scores"].copy_(torch.where(allowed, scores, -torch.inf))
         scratch["maximum"].copy_(_sliced(scratch["scores"]).amax(-1).amax(-1))
         scratch["valid"].copy_(live[:, None] & prefix_valid & torch.isfinite(scratch["maximum"]))

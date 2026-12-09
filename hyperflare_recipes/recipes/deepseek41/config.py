@@ -595,6 +595,110 @@ def dp_ep_narrow_collective_bytes(
     return total
 
 
+def _split_proposal_storage_bytes(
+    max_batch: int,
+    max_width: int,
+    vocab_shard: int,
+    *,
+    vocabulary_parallel_sampling: bool = False,
+    has_rotary_offsets: bool = False,
+) -> int:
+    """Exact per-catalog device bytes allocated by ``SplitProposalStorage.allocate``."""
+    if max_batch <= 0 or max_width < 2 or vocab_shard <= 0:
+        return 0
+    depth = max_width - 1
+    total = (
+        max_batch * depth * vocab_shard * 4          # probabilities (float32)
+        + max_batch * max_width * 8                  # candidates (int64)
+        + max_batch * depth * 8                      # drafts (int64)
+        + max_batch * depth                          # valid (bool)
+        + max_batch * 8                              # before (int64)
+        + max_batch                                  # active (bool)
+        + max_batch * depth * 4                      # confidence (float32)
+        + max_batch * 8                              # slots (int64)
+        + max_batch                                  # submitted (bool)
+        + max_batch                                  # source_valid (bool)
+    )
+    if vocabulary_parallel_sampling:
+        mass_blocks = (vocab_shard + 255) // 256
+        total += max_batch * depth * mass_blocks * 4
+    if has_rotary_offsets:
+        total += max_batch * 8
+    return total
+
+
+def split_speculative_storage_bytes(
+    *,
+    world_size: int | None,
+    max_concurrency: int,
+    widths: tuple[int, ...],
+    draft_tokens: int,
+    token_capacity: int | None,
+    graph_budget: int,
+    speculative_schedule: str,
+    packed_grammar_mask: bool = False,
+    vocabulary_parallel_sampling: bool = False,
+    dp_ep: bool = False,
+    dp_ep_narrow_max_fleet_concurrency: int = 0,
+    narrow_vocabulary_parallel_sampling: bool = False,
+    text=TEXT_GEOMETRY,
+) -> int:
+    """Persistent per-rank device bytes for split proposal bridge storage and shared packed grammar masks.
+
+    Matches ``SplitProposalStorage.allocate`` (one per active wide/narrow catalog) and the shared
+    zero-initialized device ``packed_grammar_mask`` tensor allocated in ``bootstrap.py``.
+    """
+    if speculative_schedule not in ("split", "both") or draft_tokens < 1 or not widths:
+        return 0
+    logical_width = max(widths)
+    if logical_width < 2:
+        return 0
+    from ignition.components.capacity import packed_speculative_shapes
+
+    vocab = text["vocab_size"]
+    effective_world = world_size if (world_size is not None and world_size > 0) else 1
+    wide_shapes = packed_speculative_shapes(
+        max_concurrency, logical_width, token_capacity, graph_budget,
+    )
+    wide_max_batch = max((batch for batch, _ in wide_shapes), default=0)
+    wide_vp = vocabulary_parallel_sampling and not dp_ep
+    wide_vocab_shard = (
+        _padded_partition_width(vocab, effective_world, alignment=64) if wide_vp else vocab
+    )
+    total = _split_proposal_storage_bytes(
+        wide_max_batch,
+        logical_width,
+        wide_vocab_shard,
+        vocabulary_parallel_sampling=wide_vp,
+    )
+    narrow_max_batch = 0
+    if dp_ep and dp_ep_narrow_max_fleet_concurrency > 0:
+        narrow_shapes = narrow_packed_speculative_shapes(
+            dp_ep_narrow_max_fleet_concurrency,
+            logical_width,
+            token_capacity,
+            graph_budget,
+        )
+        narrow_max_batch = max((batch for batch, _ in narrow_shapes), default=0)
+        narrow_vocab_shard = (
+            _padded_partition_width(vocab, effective_world, alignment=64)
+            if narrow_vocabulary_parallel_sampling
+            else vocab
+        )
+        total += _split_proposal_storage_bytes(
+            narrow_max_batch,
+            logical_width,
+            narrow_vocab_shard,
+            vocabulary_parallel_sampling=narrow_vocabulary_parallel_sampling,
+        )
+    if packed_grammar_mask:
+        max_split_batch = max(wide_max_batch, narrow_max_batch)
+        if max_split_batch > 0:
+            mask_words = (vocab + 31) // 32
+            total += max_split_batch * logical_width * mask_words * 4
+    return total
+
+
 DFLY2_REPOSITORY = "AngelSlim/DS-V4.1-Flash-DFly2-B6"
 DFLY2_REVISION = "d08e55a6897b1974307ea9771038838de5986e66"
 

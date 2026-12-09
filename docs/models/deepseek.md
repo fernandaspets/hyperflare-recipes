@@ -161,19 +161,29 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
     `packed-verify{B}x{W}-drafts{D}-tokens{P}` (`confidence_width = 0`) graphs
     (plus matching `narrow-` graphs when `--dp-ep-narrow-max-fleet-concurrency`
     is positive). Wide and narrow catalogs each allocate their own zero-initialized
-    `SplitProposalStorage` (exported in `export_zero_ranges`; dominant term
-    `max_split_batch * D * vocab_shard * 4` bytes for FP32 proposal
-    probabilities). With `--speculative-schedule both` and
+    `SplitProposalStorage` (declared in `export_zero_ranges` so the exporter
+    omits disposable bridge tensors from the serialized core image and zeroes
+    them at load; dominant term `max_split_batch * D * vocab_shard * 4` bytes
+    for FP32 proposal probabilities). With `--speculative-schedule both` and
     `--packed-grammar-mask` disabled, split verification graphs reuse each fused
     twin's prepared target forward. Enabling `--packed-grammar-mask` (default
     off, requires `--speculative-schedule` in `{split, both}`) allocates one
     shared host-mapped `packed_grammar_drafts` output buffer
     (`int32[max_split_batch, D]`, omitted from graph `inputs`) populated by split
     proposal graphs and one shared zero-initialized device `packed_grammar_mask`
-    buffer (`int32[max_split_batch, W, ceil(vocab / 32)]`, exported in
-    `export_zero_ranges`, bound only on split verification graphs) intersected
-    unconditionally by submission row and verification position in both
-    full-vocabulary and vocabulary-parallel target scoring. Both non-default
+    buffer (`int32[max_split_batch, W, ceil(vocab / 32)]`, declared in
+    `export_zero_ranges`, emitted in `ExecutionManifest.graphs[].input_bindings`
+    on split verification graphs only and omitted from
+    `ModelContract.graphs[].inputs` pending companion
+    `NVIDIA/hyperflare-inference` contract alignment). When bound on a
+    verification round, `packed_grammar_mask` applies unconditionally by
+    submission row and verification position in both full-vocabulary and
+    vocabulary-parallel target scoring, replacing the 2-D per-slot
+    `sampling_grammar_mask` across all verification positions. Persistent
+    `SplitProposalStorage` and `packed_grammar_mask` device bytes are accounted
+    for in `DeepSeek41Parameters.adjust_weights_bytes()` and reported as
+    `split_proposal_storage_bytes` and `packed_grammar_mask_bytes` in
+    `memory_report`. Both non-default
     values are emitted in `PreparationManifest` `COMBINE` parameters and omitted
     at defaults. Serving cores exported with split speculative graphs or packed
     grammar masks requires companion Helios split-speculative runtime support,

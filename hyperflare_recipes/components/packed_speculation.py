@@ -176,6 +176,28 @@ class SplitProposalStorage:
     tile_masses: torch.Tensor | None = None
     rotary_offsets: torch.Tensor | None = None
 
+    @property
+    def nbytes(self) -> int:
+        """Total device bytes across all persistent split proposal tensors."""
+        return sum(
+            tensor.nbytes
+            for tensor in (
+                self.probabilities,
+                self.candidates,
+                self.drafts,
+                self.valid,
+                self.before,
+                self.active,
+                self.confidence,
+                self.slots,
+                self.submitted,
+                self.source_valid,
+                self.tile_masses,
+                self.rotary_offsets,
+            )
+            if tensor is not None
+        )
+
     @classmethod
     def allocate(
         cls,
@@ -333,13 +355,23 @@ class PreparedSplitVerifyRound:
         if proposal_width <= 1 or t.width <= 1:
             raise ValueError("split verify rounds require positive draft depth")
         query_lengths = _validate_prefix_limits(o, b, prefix_limits)
+        device = o.pool.backing.device
+        prop_d = proposal_width - 1
         if (storage.candidates.shape[0] < b or storage.candidates.shape[1] < proposal_width
-                or storage.probabilities.shape[0] < b or storage.probabilities.shape[1] < proposal_width - 1
-                or storage.drafts.shape[0] < b or storage.drafts.shape[1] < proposal_width - 1):
+                or storage.probabilities.shape[0] < b or storage.probabilities.shape[1] < prop_d
+                or storage.drafts.shape[0] < b or storage.drafts.shape[1] < prop_d
+                or storage.confidence.ndim != 2 or storage.confidence.shape[0] < b
+                or storage.confidence.shape[1] < prop_d or storage.confidence.dtype != torch.float32
+                or storage.confidence.device != device or storage.confidence.stride(0) <= 0
+                or storage.confidence.stride(1) != 1):
             raise ValueError("split verify storage must cover batch and proposal width")
+        for tensor, dtype in ((storage.slots, torch.int64), (storage.submitted, torch.bool),
+                              (storage.source_valid, torch.bool)):
+            if (tensor.ndim != 1 or tensor.shape[0] < b or tensor.dtype != dtype
+                    or tensor.device != device or not tensor.is_contiguous()):
+                raise ValueError("split verify storage cohort vectors must cover batch on device")
         self.target, self.prefix_limits, self.storage = t, prefix_limits, storage
         self.proposal_width = proposal_width
-        device = o.pool.backing.device
         validation_input = torch.empty((2, o.requests.capacity), dtype=torch.bfloat16, device=device)
         self.validation_shape = tuple(validation_input.shape)
         self.validation = PreparedAllReduce(validation_input, torch.empty_like(validation_input),
@@ -350,12 +382,18 @@ class PreparedSplitVerifyRound:
             if getattr(self.validation, "single", o.collectives["runtime"] is None)
             else o.weights.shard.world_size
         )
-        confidence = torch.empty((b, proposal_width - 1), dtype=torch.float32, device=device)
-        slots = torch.empty((b,), dtype=torch.int64, device=device)
-        submitted, source_valid, admitted = (torch.empty((b,), dtype=torch.bool, device=device) for _ in range(3))
-        self.allocator = PreparedCausalPrefixAllocation(confidence, slots, submitted, source_valid,
-            prefix_limits[:b], query_lengths, admitted, token_capacity=t.target_token_capacity,
-            request_capacity=o.requests.capacity).functional()
+        admitted = torch.empty((b,), dtype=torch.bool, device=device)
+        self.allocator = PreparedCausalPrefixAllocation(
+            storage.confidence[:b, :prop_d],
+            storage.slots[:b],
+            storage.submitted[:b],
+            storage.source_valid[:b],
+            prefix_limits[:b],
+            query_lengths,
+            admitted,
+            token_capacity=t.target_token_capacity,
+            request_capacity=o.requests.capacity,
+        ).functional()
 
     def __call__(self):
         t, st = self.target, self.storage

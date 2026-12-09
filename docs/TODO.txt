@@ -551,3 +551,26 @@
     FlashInfer PRs are locked, the public `b12x` slab-budget helper replaces
     the mirrored formulas, and 2/4/8-GPU export, replay parity, memory
     measurements, and native serving pass.
+
+[ ] Complete contract approval, companion runtime wiring, and SM120
+    qualification for DeepSeek V4.1 split speculative schedules and per-position
+    packed grammar masks (`--speculative-schedule {split,both}`,
+    `--packed-grammar-mask`): record explicit project-owner approval (Luke
+    Alonso) for paired `packed-proposal*` / `packed-verify*` graph families,
+    host-mapped `packed_grammar_drafts`, device `packed_grammar_mask`, and
+    unconditional replacement masking semantics; open and link the companion
+    `NVIDIA/hyperflare-inference` split-speculative contract and runtime PRs
+    and align `ModelContract.graphs[].inputs` (`deepseek41/contract.py`) with
+    `ExecutionManifest.graphs[].input_bindings` for `packed_grammar_mask`; run
+    Layer 2 GPU tests (`FLARE_RUN_CUDA_TESTS=1` covering
+    `_publish_packed_grammar_drafts`, `_target_scores_kernel` / `_score_tiles`
+    with `packed_grammar_mask` including disjoint position-0 vs. position-`j`
+    transitions in `test_conditional_scores_cuda.py`,
+    `_score_tiles_markov_batched`, split proposal-to-verify transitions, and
+    `SplitProposalStorage` persistence); and run Layer 3 `ignition export` plus
+    live `flare run` on SM120 (single-catalog TP and dual-catalog `--dp-ep`),
+    verifying realized `split_proposal_storage_bytes` and
+    `packed_grammar_mask_bytes` in `memory_report` against
+    `DeepSeek41Parameters.adjust_weights_bytes()`. Close when owner approval is
+    recorded, the companion Helios PRs are linked and locked, and Layer 2/3
+    SM120 qualification passes.

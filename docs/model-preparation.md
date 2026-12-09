@@ -179,8 +179,13 @@ alongside universal `ignition` flags (`--max-concurrency`,
   `split` or `both`) adds the shared host-mapped `packed_grammar_drafts` output
   buffer (`int32[max_split_batch, draft_tokens]`, excluded from graph upload
   inputs) and the shared zero-initialized device buffer `packed_grammar_mask`
-  (`int32[max_split_batch, width, ceil(vocab / 32)]`, listed in `input_bindings`
-  on split verification graphs only). Requires companion Helios split-speculative
+  (`int32[max_split_batch, width, ceil(vocab / 32)]`, emitted in
+  `ExecutionManifest.graphs[].input_bindings` on split verification graphs
+  only, replacing the 2-D per-slot `sampling_grammar_mask` across all
+  verification positions; omitted from `ModelContract.graphs[].inputs` pending
+  companion `NVIDIA/hyperflare-inference` contract alignment). Persistent split
+  bridge and mask bytes are budgeted in `DeepSeek41Parameters.adjust_weights_bytes()`.
+  Requires explicit contract approval and companion Helios split-speculative
   serving support.
 - **`--native-dense-activations`, `--no-stream-overlap`,
   `--no-context-parallel`, `--dcp-size`:** Override dense activation precision,

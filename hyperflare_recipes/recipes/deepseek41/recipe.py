@@ -43,6 +43,7 @@ from .config import (
     dp_ep_narrow_weights_bytes,
     dp_ep_replicated_weights_bytes,
     replicated_attention_bytes,
+    split_speculative_storage_bytes,
 )
 
 _TRELLISMX_HEADROOM_OVERHEAD = 4 << 30
@@ -439,24 +440,15 @@ class DeepSeek41Parameters(RecipeParameters):
         alias: str,
         context: ParameterContext,
     ) -> DeepSeek41Parameters:
+        def _resolve_with_usage_errors(resolved_args: Any) -> DeepSeek41Parameters:
+            try:
+                return super(DeepSeek41Parameters, self).resolve(
+                    resolved_args, configuration, alias, context,
+                )
+            except (ValueError, TypeError) as exc:
+                raise UsageError(str(exc)) from exc
+
         dp_ep = bool(getattr(args, "dp_ep", False)) or self.dp_ep
-        no_mtp = bool(getattr(args, "no_mtp", False))
-        raw_schedule = getattr(args, "speculative_schedule", None)
-        effective_schedule = raw_schedule if raw_schedule is not None else self.speculative_schedule
-        raw_packed_grammar = getattr(args, "packed_grammar_mask", None)
-        effective_packed_grammar = (
-            raw_packed_grammar if raw_packed_grammar is not None else self.packed_grammar_mask
-        )
-        if not no_mtp:
-            if effective_schedule not in ("fused", "split", "both"):
-                raise UsageError("--speculative-schedule must be 'fused', 'split', or 'both'")
-            if type(effective_packed_grammar) is not bool:
-                raise UsageError("--packed-grammar-mask must be a boolean")
-            if effective_packed_grammar and effective_schedule == "fused":
-                raise UsageError("--packed-grammar-mask requires --speculative-schedule split or both")
-            raw_draft = getattr(args, "draft_tokens", None)
-            if effective_schedule != "fused" and raw_draft == 0:
-                raise UsageError("--speculative-schedule requires positive learned draft depth")
         per_rank_explicit = self._option_explicit(args, "max_concurrency_per_rank", "--max-concurrency-per-rank")
         max_conc_explicit = self._option_explicit(args, "max_concurrency", "--max-concurrency")
         if not dp_ep:
@@ -499,7 +491,7 @@ class DeepSeek41Parameters(RecipeParameters):
                     }
                     forwarded_recorded["max_concurrency"] = "--max-concurrency"
                     setattr(forwarded, EXPLICIT_FLAGS_ATTR, forwarded_recorded)
-                return super().resolve(forwarded, configuration, alias, context)
+                return _resolve_with_usage_errors(forwarded)
             if configuration is not None:
                 setting = configuration.max_concurrency(alias, self.max_concurrency)
                 if setting.source != "recipe":
@@ -516,7 +508,7 @@ class DeepSeek41Parameters(RecipeParameters):
                     f"--dp-ep-narrow-max-fleet-concurrency ({effective_narrow})"
                     f" cannot exceed per-rank concurrency ({self.max_concurrency})"
                 )
-        return super().resolve(args, configuration, alias, context)
+        return _resolve_with_usage_errors(args)
 
     def capacity_relief_options(self, attempt, context: ParameterContext) -> list[str]:
         if not (self.dp_ep and self.dp_ep_narrow_max_fleet_concurrency > 0):
@@ -739,8 +731,13 @@ class DeepSeek41Parameters(RecipeParameters):
             weights_bytes = offload_params.adjust_weights_bytes(base, context)
         else:
             weights_bytes = super().adjust_weights_bytes(weights_bytes, context)
+        spec_enabled = self.speculation is not None and self.speculation.draft_tokens > 0
+        effective_world = self._effective_world_size(context)
+        narrow_vp = (
+            effective_world in self.vocabulary_parallel_world_sizes
+            and self.draft_quantization.markov_head_quantization != "nvfp4"
+        )
         if self.dp_ep and context.world_size is not None and context.world_size > 1:
-            spec_enabled = self.speculation is not None and self.speculation.draft_tokens > 0
             replicated = dp_ep_replicated_weights_bytes(
                 context.world_size,
                 speculation=spec_enabled,
@@ -763,10 +760,6 @@ class DeepSeek41Parameters(RecipeParameters):
             )
             narrow_bytes = 0
             if self.dp_ep_narrow_max_fleet_concurrency > 0:
-                narrow_vp = (
-                    context.world_size in self.vocabulary_parallel_world_sizes
-                    and self.draft_quantization.markov_head_quantization != "nvfp4"
-                )
                 narrow_weight_bytes = dp_ep_narrow_weights_bytes(
                     context.world_size,
                     speculation=spec_enabled,
@@ -791,8 +784,8 @@ class DeepSeek41Parameters(RecipeParameters):
                     vocabulary_parallel_sampling=narrow_vp,
                 )
                 narrow_bytes = narrow_weight_bytes + narrow_coll_bytes
-            return weights_bytes + replicated + ep_buffers + narrow_bytes
-        if self.row_shard_attention and context.world_size is not None:
+            weights_bytes += replicated + ep_buffers + narrow_bytes
+        elif self.row_shard_attention and context.world_size is not None:
             replicated = replicated_attention_bytes(
                 context.world_size,
                 prompt_logprobs=bool(self.prompt_logprobs and self.prompt_logprobs.enabled),
@@ -800,7 +793,22 @@ class DeepSeek41Parameters(RecipeParameters):
             )
             if type(replicated) is not int or replicated < 0:
                 raise ValueError("replicated_attention_bytes must return a non-negative integer")
-            return weights_bytes + replicated
+            weights_bytes += replicated
+        if spec_enabled and self.speculative_schedule in ("split", "both"):
+            weights_bytes += split_speculative_storage_bytes(
+                world_size=effective_world,
+                max_concurrency=self.max_concurrency,
+                widths=self.speculation.widths,
+                draft_tokens=self.speculation.draft_tokens,
+                token_capacity=self.speculation.effective_token_capacity(self.max_concurrency),
+                graph_budget=self.speculation.effective_graph_budget(self.max_concurrency),
+                speculative_schedule=self.speculative_schedule,
+                packed_grammar_mask=self.packed_grammar_mask,
+                vocabulary_parallel_sampling=self.vocabulary_parallel_sampling,
+                dp_ep=self.dp_ep,
+                dp_ep_narrow_max_fleet_concurrency=self.dp_ep_narrow_max_fleet_concurrency,
+                narrow_vocabulary_parallel_sampling=narrow_vp,
+            )
         return weights_bytes
 
     def _effective_world_size(self, context: ParameterContext | None) -> int | None:
