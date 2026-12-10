@@ -12,6 +12,7 @@ from types import MappingProxyType, SimpleNamespace
 from typing import Any, ClassVar
 
 from ignition import planning
+from ignition.components.capacity import MAX_CONCURRENCY
 from ignition.declaration import (
     Checkpoint, RankCosts, RankUsage, Recipe, SamplingDefaults, SamplingRange, SpeculativeMethod,
 )
@@ -1064,9 +1065,10 @@ RECIPE = Recipe(
     ),
     context=1048576,
     page_tokens=128,
+    verification_rows=0,
     parameters=DeepSeek41Parameters(
         max_concurrency=32,
-        max_concurrency_limit=64,
+        max_concurrency_limit=MAX_CONCURRENCY,
         prefill_chunk=4096,
         speculation=SpeculationParameters(
             draft_tokens=7,
