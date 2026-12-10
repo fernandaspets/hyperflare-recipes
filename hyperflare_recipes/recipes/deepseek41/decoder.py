@@ -94,7 +94,8 @@ class Scratch:
 
     @classmethod
     def allocate(cls, tokens, samples, world, device, *, experts=384, top_k=6,
-                 candidate_tokens=None, examples=None, include_engram=True):
+                 candidate_tokens=None, local_logits_rows=None, full_logits_rows=None,
+                 examples=None, include_engram=True):
         def alloc(role, shape, dtype=torch.bfloat16):
             if examples is not None:
                 return declaration_tensor(examples, role, shape, dtype, device)
@@ -150,8 +151,18 @@ class Scratch:
         mlp_output = alloc("scratch.mlp_output", (tokens, 5120))
         _, vocabulary = TensorParallelShard(0, world).padded_partition(129280, alignment=64)
         hidden = alloc("scratch.hidden", (samples, 5120))
-        local_logits = alloc("scratch.local_logits", (samples, vocabulary), cls.logits_dtype)
-        logits = alloc("scratch.logits", (samples, 129280), cls.logits_dtype)
+        if local_logits_rows is not None and (isinstance(local_logits_rows, bool) or not isinstance(local_logits_rows, int) or local_logits_rows < 0):
+            raise ValueError("local_logits_rows must be a nonnegative integer")
+        if full_logits_rows is not None and (isinstance(full_logits_rows, bool) or not isinstance(full_logits_rows, int) or full_logits_rows < 0):
+            raise ValueError("full_logits_rows must be a nonnegative integer")
+        local_rows = samples if local_logits_rows is None else local_logits_rows
+        local_logits = alloc("scratch.local_logits", (local_rows, vocabulary), cls.logits_dtype)
+        if full_logits_rows == 0:
+            logits = local_logits
+        elif full_logits_rows is not None:
+            logits = alloc("scratch.logits", (full_logits_rows, 129280), cls.logits_dtype)
+        else:
+            logits = alloc("scratch.logits", (samples, 129280), cls.logits_dtype)
         embedding = alloc("scratch.embedding", (tokens, 5120))
         engram = alloc_engram()
         shared = alloc_mlp()
