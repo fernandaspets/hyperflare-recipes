@@ -882,6 +882,7 @@ def _prepare_speculation_catalog(
     speculative_shapes=None,
     packed_speculative_shapes=None,
     shared_buffers: _SharedSplitBuffers | None = None,
+    split_pool=None,
 ):
     if speculation is None:
         return None if shared_buffers is None else shared_buffers.confidence
@@ -990,14 +991,15 @@ def _prepare_speculation_catalog(
             else None
         )
         has_rotary = isinstance(getattr(sample_source, "validator", None), RotaryBatch)
-        split_storage = SplitProposalStorage.allocate(
-            max_split_batch,
-            logical_width,
-            vocab_shard,
-            device=device,
-            mass_blocks=mass_blocks,
-            has_rotary_offsets=has_rotary,
-        )
+        with (contextlib.nullcontext() if split_pool is None else split_pool):
+            split_storage = SplitProposalStorage.allocate(
+                max_split_batch,
+                logical_width,
+                vocab_shard,
+                device=device,
+                mass_blocks=mass_blocks,
+                has_rotary_offsets=has_rotary,
+            )
         shared.storages.append(split_storage)
         grammar_drafts = shared.grammar_drafts if packed_grammar_mask else None
         grammar_mask = shared.grammar_mask if packed_grammar_mask else None
@@ -1056,6 +1058,7 @@ def _prepare_speculation_catalogs(
     host_allocate,
     device,
     shared_buffers: _SharedSplitBuffers | None = None,
+    split_pool=None,
 ):
     """Register wide and optional dual-catalog narrow speculation graphs sharing host-visible split buffers."""
     all_packed = (
@@ -1080,6 +1083,7 @@ def _prepare_speculation_catalogs(
         host_allocate=host_allocate,
         device=device,
         shared_buffers=shared,
+        split_pool=split_pool,
     )
     if narrow_speculation is None:
         return confidence
@@ -1095,6 +1099,7 @@ def _prepare_speculation_catalogs(
         speculative_shapes=config.narrow_speculative_shapes,
         packed_speculative_shapes=config.narrow_packed_speculative_shapes,
         shared_buffers=shared,
+        split_pool=split_pool,
     )
 
 
@@ -1119,6 +1124,7 @@ def _peer_storage_owned_bytes(peer_storage) -> int:
 def _prepare_narrow_resume_catalog(
     config, weights, requests, pool, inputs, completion, frame, sequence, *,
     runtime, vocabulary_runtime, coordinator, session, workspace, add, resume_inputs,
+    examples=None,
 ):
     """Construct cached-prefix resume graphs with the narrow TP vocabulary layout."""
     for capacity in config.narrow_batch_capacities:
@@ -1128,6 +1134,7 @@ def _prepare_narrow_resume_catalog(
             rows=capacity, runtime=runtime, vocabulary_runtime=vocabulary_runtime,
             coordinator=coordinator, session=session, name=name,
             logits_dtype=torch.float32, workspace=workspace,
+            examples=examples,
         )
         add(name, forward, "resume", capacity, 1, resume_inputs, enabled=True)
 
@@ -2496,19 +2503,49 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         arena = ScratchArena(device, overlap=config.stream_overlap)
         session.register_scratch(arena)
         examples = {}
-        scratch_examples = {} if config.dp_ep_narrow_enabled else None
+        scratch_examples = {}
+        metadata_examples = {}
         candidate_tokens = config.prefill_chunk_size
         if (weights.config.decoder_start is not None
                 and weights.config.text["candidate_source_layer_id"] >= weights.config.decoder_start):
             candidate_tokens = max(min(candidate_tokens, 128), config.packed_prefill_max_tokens)
         scratch_world = 1 if config.dp_ep else shard.world_size
-        prefill_storage = Scratch.allocate(config.prefill_chunk_size, config.packed_prefill_max_batch,
-            scratch_world, device, candidate_tokens=candidate_tokens, examples=scratch_examples)
+        private_dp_ep_logits = bool(config.dp_ep and shard.world_size > 1 and not use_vp_sampling)
+        decoder_local_logits_rows = (
+            min(verification_samples, config.decode_tokens) if private_dp_ep_logits else None
+        )
+        prefill_storage = Scratch.allocate(
+            config.prefill_chunk_size,
+            config.packed_prefill_max_batch,
+            scratch_world,
+            device,
+            candidate_tokens=candidate_tokens,
+            local_logits_rows=(
+                max(config.packed_prefill_max_batch, decoder_local_logits_rows)
+                if decoder_local_logits_rows is not None else None
+            ),
+            full_logits_rows=0 if private_dp_ep_logits else None,
+            examples=scratch_examples,
+        )
         scored_storage = (Scratch.allocate(config.prefill_chunk_size, 1, scratch_world, device,
             candidate_tokens=config.prefill_chunk_size)
             if config.prompt_logprobs else None)
-        decoder_storage = Scratch.allocate(config.decode_tokens, verification_samples, scratch_world, device,
-            examples=scratch_examples)
+        decoder_storage = Scratch.allocate(
+            config.decode_tokens,
+            verification_samples,
+            scratch_world,
+            device,
+            local_logits_rows=decoder_local_logits_rows,
+            full_logits_rows=0 if private_dp_ep_logits else None,
+            examples=scratch_examples,
+        )
+        if private_dp_ep_logits:
+            # Keep expanded DP-EP target logits out of shared scratch_examples so smaller
+            # views cannot retain verification_samples rows across session.tune().
+            decoder_storage = replace(
+                decoder_storage,
+                logits=torch.zeros((verification_samples, 129280), dtype=Scratch.logits_dtype, device=device),
+            )
         narrow_weights = (
             weights.for_narrow(vocabulary_parallel_sampling=config.narrow_vocabulary_parallel_sampling)
             if config.dp_ep_narrow_enabled else None
@@ -2526,6 +2563,22 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             config.narrow_max_batch * max(config.speculative_widths)
             if config.dp_ep_narrow_enabled else 0
         )
+        from ignition.preparation.examples import declaration_tensor as _decl_tensor
+
+        max_page_table_rows = max(
+            slots,
+            config.packed_prefill_max_batch,
+            config.narrow_max_batch if config.dp_ep_narrow_enabled else 0,
+        )
+        max_metadata_tokens = max(
+            config.prefill_chunk_size,
+            config.decode_tokens,
+            verification_samples,
+            config.narrow_decode_tokens if config.dp_ep_narrow_enabled else 0,
+            narrow_verification_samples,
+        )
+        _decl_tensor(metadata_examples, "metadata.page_table", (max_page_table_rows, blocks), torch.int32, device).fill_(-1)
+        _decl_tensor(metadata_examples, "metadata.token_page_table", (max_metadata_tokens, blocks), torch.int32, device).fill_(-1)
         narrow_peer_before = _peer_storage_owned_bytes(core_storage.peer_storage)
         narrow_collectives = _narrow_collective_runtimes(
             config, group, device,
@@ -2661,10 +2714,11 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                     decoder_factory, DraftScratch,
                     _CONTEXT_DFLY2 if config.is_dfly2 else context_factory,
                     draft_factory,
-                    None if config.is_dfly2 else PreparedMarkov,
+                    None if config.is_dfly2 else partial(PreparedMarkov, examples=scratch_examples),
                 ),
                 block_size=config.draft_block_size if config.is_dfly2 else None,
-                logit_offset=1 if config.is_dfly2 else 0)
+                logit_offset=1 if config.is_dfly2 else 0,
+                metadata_examples=metadata_examples)
             if config.dp_ep_narrow_enabled:
                 narrow_speculation = SpeculativePreparation(
                     narrow_weights, narrow_tables, pool, requests, inputs, narrow_decoder_storage,
@@ -2680,13 +2734,15 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                         narrow_decoder_factory, DraftScratch,
                         narrow_context_factory,
                         narrow_draft_factory,
-                        PreparedMarkov,
+                        partial(PreparedMarkov, examples=scratch_examples),
                     ),
                     block_size=None,
                     logit_offset=0,
                     rng=speculation.rng,
                     generation=speculation.generation,
                     offset=speculation.offset,
+                    metadata_examples=metadata_examples,
+                    max_batch=config.narrow_max_batch or None,
                 )
 
     scoring = PromptScoring.allocate(config, device, buffers, frame=frame,
@@ -2866,6 +2922,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                 runtime=narrow_collectives.collective, vocabulary_runtime=narrow_collectives.vocabulary,
                 coordinator=coordinator, session=session, workspace=arena, add=add,
                 resume_inputs=resume_inputs,
+                examples=scratch_examples,
             )
             for capacity in config.narrow_prefill_capacities:
                 variants = (
@@ -2949,12 +3006,18 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                     name, forward, "terminal_prefill", batch_rows, req_tokens,
                     forward_inputs, enabled=True, packed_tokens=packed_tokens,
                 )
+        split_pool = (
+            core_storage.scratch_pool()
+            if (speculation is not None and config.draft_tokens and config.speculative_schedule != "fused")
+            else None
+        )
         confidence = _prepare_speculation_catalogs(
             config, speculation, narrow_speculation,
             add=add, buffers=buffers, requests=requests,
             forward_inputs=forward_inputs,
             host_allocate=core_storage.host_allocate, device=device,
             shared_buffers=split_buffers,
+            split_pool=split_pool,
         )
         if vision_state is not None:
             vision_max = VisionScratch.allocate(max(PATCH_CAPACITIES), device, hidden=5120)
@@ -2973,7 +3036,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                 forward = PreparedResume(mode_weights, requests, pool, inputs, completion, frame, sequence,
                     rows=capacity, runtime=collective, vocabulary_runtime=vocabulary_collective,
                     coordinator=coordinator, session=session, name=name, logits_dtype=torch.float32,
-                    workspace=arena, gather=not config.dp_ep)
+                    workspace=arena, gather=not config.dp_ep, examples=scratch_examples)
                 add(name, forward, "resume", capacity, 1, resume_inputs, enabled=enabled)
                 for mode in ("init", "restore", "snapshot"):
                     name = f"{mode}{capacity}" + suffix
@@ -2982,6 +3045,20 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                         capacity=capacity, admission_buffers=admission, draft_state=enabled)
                     fields = row_inputs if mode == "snapshot" else ("request_state_rows", *admission.__dataclass_fields__)
                     add(name, forward, mode, capacity, 1, (*fields, "page_tables", *commands.buffers()), enabled=enabled)
+    if speculation is not None:
+        speculation.release_examples()
+    if narrow_speculation is not None:
+        narrow_speculation.release_examples()
+    metadata.clear()
+    scratch.clear()
+    examples.clear()
+    scratch_examples.clear()
+    metadata_examples.clear()
+    narrow_examples.clear()
+    vision_max = vision_storage = None
+    prefill_storage = decoder_storage = scored_storage = storage = decoder = batch = None
+    narrow_prefill_storage = narrow_decoder_storage = None
+    release_unused()
     transient.close()
     release_unused()
     torch.cuda.empty_cache()
@@ -2993,30 +3070,23 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
     def materialize():
         if feature_pool is not None:
             feature_pool.materialize()
+        if split_pool is not None:
+            split_pool.materialize()
         pool.clear_for_preparation()
 
     if feature_pool is not None:
         feature_pool.release_backing()
     try:
+        if split_pool is not None:
+            split_pool.release_backing()
+            if progress is not None:
+                progress(f"after releasing split proposal backing: {torch.cuda.mem_get_info(device)[0] >> 20} MiB free")
         # Materialized serving plan bindings and preparation workspaces intentionally survive
         # tuning pool retirement until arena.release_preparation() and serving teardown.
         with phase(progress, "Prepare and tune kernels") as stage, core_storage.transient(allow_pinned=True):
             tuning = session.tune(show_progress=progress is not None and rank == 0,
                                   console=stage.console)
         stream, graph_pool = torch.cuda.Stream(device=device), core_storage.graph_pool.id
-        if speculation is not None:
-            speculation.release_examples()
-        if narrow_speculation is not None:
-            narrow_speculation.release_examples()
-        metadata.clear()
-        scratch.clear()
-        examples.clear()
-        if scratch_examples is not None:
-            scratch_examples.clear()
-        narrow_examples.clear()
-        vision_max = vision_storage = None
-        prefill_storage = decoder_storage = scored_storage = storage = decoder = batch = None
-        narrow_prefill_storage = narrow_decoder_storage = None
         arena.release_preparation()
         release_unused()
         capture_collective = collective if collective is not None else narrow_collectives.collective
@@ -3056,6 +3126,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         tiered.close()
         raise
     finally:
+        if split_pool is not None:
+            split_pool.materialize()
         if feature_pool is not None:
             feature_pool.materialize()
     session.freeze()
@@ -3179,7 +3251,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             coordinator, speculation, narrow_speculation, confidence,
             *split_device_resources, *split_buffers.host_resources,
             *ep_runtimes,
-            vision_state, vision_inputs, vision_prefill, feature_pool, *repack_resources, *tiered.resources()),
+            vision_state, vision_inputs, vision_prefill, feature_pool, split_pool, *repack_resources, *tiered.resources()),
         close_resources=tuple(dict.fromkeys(c for c in
             (scoring, sampling_collective, logprob_collective, result_collective, prefill_collective, kv_collective, context_collective, vocabulary_collective, draft_vocabulary_collective,
              *narrow_collectives.close_resources(),
