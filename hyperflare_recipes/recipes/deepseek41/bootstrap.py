@@ -27,6 +27,7 @@ from hyperflare_recipes.components.prompt_logprobs import (
 )
 
 from ignition.components.capacity import (
+    MAX_CONCURRENCY,
     speculative_token_capacity, batch_capacities,
     request_capacity, serving_modes,
 )
@@ -112,7 +113,7 @@ def _has_terminal_prefill_op() -> bool:
 def _default_parameters() -> DeepSeek41Parameters:
     return DeepSeek41Parameters(
         max_concurrency=32,
-        max_concurrency_limit=64,
+        max_concurrency_limit=MAX_CONCURRENCY,
         prefill_chunk=4096,
         mla_compute_mode="auto",
         expert_scale_compression=ExpertScaleCompressionParameters(encoding=None),

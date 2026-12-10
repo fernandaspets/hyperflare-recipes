@@ -3171,19 +3171,43 @@ class PreparedDecoder:
             num_rows=metadata.live_counts[:1], session=session, name=name + ".embedding").functional(session=session, dynamic_inputs=True)
         self.rotary = Rotary(weights.config, scratch.embedding.device)
         self.window_commit = None
+        self._compact_verify_staging = False
+        verify_layer_staging = None
         if mode == "verify":
-            verify_staging = declaration_tensor(
-                examples,
-                "verify.window_staging",
-                (len(weights.layers), metadata.state_rows.numel(), (128 + metadata.max_query_tokens) * 528),
-                torch.uint8,
-                metadata.state_rows.device,
-            )
-            self.window_commit = PreparedRingCommit(pool.reserved_backing,
-                [pool.layout.region(f"layer{index}.window").offset for index in range(len(weights.layers))],
-                metadata.state_rows, metadata.starts,
-                token_capacity=metadata.max_query_tokens,
-                window_tokens=128, record_bytes=528, staging=verify_staging)
+            self._compact_verify_staging = metadata.max_query_tokens <= 128
+            if self._compact_verify_staging:
+                verify_layer_staging = declaration_tensor(
+                    examples,
+                    "verify.window_layer_staging",
+                    (metadata.state_rows.numel(), (128 + metadata.max_query_tokens) * 528),
+                    torch.uint8,
+                    metadata.state_rows.device,
+                )
+                verify_staging = declaration_tensor(
+                    examples,
+                    "verify.window_staging",
+                    (len(weights.layers), metadata.state_rows.numel(), metadata.max_query_tokens * 528),
+                    torch.uint8,
+                    metadata.state_rows.device,
+                )
+                self.window_commit = PreparedRingCommit(pool.reserved_backing,
+                    [pool.layout.region(f"layer{index}.window").offset for index in range(len(weights.layers))],
+                    metadata.state_rows, metadata.starts,
+                    token_capacity=metadata.max_query_tokens,
+                    window_tokens=128, record_bytes=528, staging=verify_staging, compact_staging=True)
+            else:
+                verify_staging = declaration_tensor(
+                    examples,
+                    "verify.window_staging",
+                    (len(weights.layers), metadata.state_rows.numel(), (128 + metadata.max_query_tokens) * 528),
+                    torch.uint8,
+                    metadata.state_rows.device,
+                )
+                self.window_commit = PreparedRingCommit(pool.reserved_backing,
+                    [pool.layout.region(f"layer{index}.window").offset for index in range(len(weights.layers))],
+                    metadata.state_rows, metadata.starts,
+                    token_capacity=metadata.max_query_tokens,
+                    window_tokens=128, record_bytes=528, staging=verify_staging)
         ratios = weights.config.text["compress_ratios"][:len(weights.layers)]
         prefix_ratios = ratios if (self.packing is None and not self.encoder_only) else ratios[:decoder_start + 1]
         self.window_metadata = AttentionIndices(metadata, mode=mode,
@@ -3464,7 +3488,10 @@ class PreparedDecoder:
                 shard=weights.shard, mode=mode, runtime=layer_runtime,
                 coordinator=coordinator, session=session, name=f"{name}.layer{index}", workspace=workspace,
                 carry=carry, defer_post=defer, boundary=boundary, replay_start=replay_start,
-                window_staging=None if self.window_commit is None else self.window_commit.staging[index],
+                window_staging=(
+                    None if self.window_commit is None
+                    else (verify_layer_staging if verify_layer_staging is not None else self.window_commit.staging[index])
+                ),
                 mla_compute_mode=mla_compute_mode,
                 window_metadata=(self.window_metadata if layer_metadata is metadata else self.suffix_window_metadata),
                 examples=layer_examples, pipelined_ffn=pipelined_ffn, pipelined_attn_hc=pipelined_attn_hc,
@@ -3650,6 +3677,7 @@ class PreparedDecoder:
             self.suffix_window_metadata.functional()
             self.packing.functional()
         self.staging_shape = None if self.window_commit is None else tuple(self.window_commit.staging.shape)
+        self.layer_staging_shape = None if verify_layer_staging is None else tuple(verify_layer_staging.shape)
         if self.window_commit is not None:
             self.window_commit.functional()
         register_finalizer(session, self.release_outputs)
@@ -3855,6 +3883,8 @@ class PreparedDecoder:
             selection = (torch.full((selection_rows, 512), -1, dtype=torch.int32, device=embedding.device), None, None)
         staging = (None if self.staging_shape is None else torch.empty(
             self.staging_shape, dtype=torch.uint8, device=embedding.device))
+        layer_staging = (None if self.layer_staging_shape is None else torch.empty(
+            self.layer_staging_shape, dtype=torch.uint8, device=embedding.device))
         if self.encoder_only:
             auxiliary = None
             aux_inputs = None
@@ -3918,10 +3948,17 @@ class PreparedDecoder:
             if has_draft_ctx:
                 layer_kw["has_draft_ctx"] = True
             layer_image_mask = image_mask_sh if getattr(layer, "row_shard_roce", False) else image_mask
+            layer_window_cache = (
+                layer_staging if layer_staging is not None
+                else (None if staging is None else staging[index])
+            )
             incoming, pre_mix, record, selection = layer(incoming, pre_mix, metadata, indices, selection,
-                boundary=boundary, window_cache=None if staging is None else staging[index],
+                boundary=boundary, window_cache=layer_window_cache,
                 image_mask=layer_image_mask, engram_projected=engram_projected, engram_gathered=engram_gathered,
                 engram_overlap=engram_overlap, engram_project=engram_project, **layer_kw)
+            if layer_staging is not None and staging is not None:
+                staging[index].copy_(layer_staging[:, 128 * 528:])
+                record = (None, record[1])
             if self.index_capture_layers and index in self.index_capture_layers:
                 column = self.index_capture_layers.index(index)
                 auxiliary[:, column, :].copy_(selection[0])
