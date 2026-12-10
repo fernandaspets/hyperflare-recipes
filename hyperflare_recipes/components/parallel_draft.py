@@ -425,11 +425,13 @@ class PreparedParallelDraftRound:
                 workspace=None,
             )
         else:
+            filter_batch = max(1, 256 // w) if b * w > 256 else None
             target = PreparedSpeculativeDistributions(
                 self.decoder.scratch.logits.view(b, w, -1), *args, self.drafts,
                 packed_grammar_mask=self.packed_grammar_mask,
                 token_limits=o.inputs.query_lengths[:b],
-                workspace=None
+                workspace=None,
+                filter_batch=filter_batch,
             )
         head = getattr(getattr(o.weights, "draft", None), "markov_head", None)
         from .markov_sampling import RowScaledFP8MarkovWeight
