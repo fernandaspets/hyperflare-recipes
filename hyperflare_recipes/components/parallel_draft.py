@@ -668,6 +668,7 @@ class PreparedParallelDraftRound:
                 token_limits=o.inputs.query_lengths[:b],
                 workspace=None,
                 dummy=self.verification_dummy,
+                consume_inputs=True,
                 **verify_index_kwargs,
             )
             verify.prepare()

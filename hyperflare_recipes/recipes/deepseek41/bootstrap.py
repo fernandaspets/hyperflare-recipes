@@ -2393,7 +2393,9 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         if snapshots < 1:
             raise ValueError("snapshot budget must hold a complete DeepSeek continuation")
         slots, blocks = config.request_capacity, config.context // PAGE_TOKENS
-        execution_rows = slots * (max(config.speculative_widths) if config.dspark else 1)
+        # Active continuation execution uses one state row per concurrent request slot
+        # (matching RECIPE.verification_rows = 0 and the reference allocator above).
+        execution_rows = slots
         state_rows = snapshots + execution_rows
         pages = (config.prefill_chunk_size + PAGE_TOKENS - 1) // PAGE_TOKENS + 2 * slots
         if config.kv_pages is not None:

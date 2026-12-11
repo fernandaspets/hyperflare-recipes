@@ -106,3 +106,230 @@ assert int(out[64]) == 0
     env = {**os.environ, "TRITON_INTERPRET": "1"}
     proc = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True)
     assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+
+
+def test_prepare_rank_sizes_dspark_execution_rows_to_slots(monkeypatch, tmp_path):
+    import contextlib
+    from types import SimpleNamespace
+
+    import hyperflare_recipes.components.model as model_mod
+    import hyperflare_recipes.components.tiered_moe_offload as tiered_mod
+    import hyperflare_recipes.recipes.deepseek41.bootstrap as bootstrap_mod
+    import hyperflare_recipes.recipes.deepseek41.trellismx as trellismx_mod
+
+    class _StopAfterPool(Exception):
+        pass
+
+    recorded = {}
+    fake_snapshots = 1411
+    fake_row_bytes = 3_043_840
+
+    class _FakeCoreStorage:
+        host_allocate = staticmethod(lambda *a, **kw: None)
+
+        @staticmethod
+        def transient(allow_pinned=True):
+            return contextlib.nullcontext()
+
+    fake_tiered = SimpleNamespace(
+        packer=None,
+        shares_resident_slabs=False,
+        bind_weights=lambda *a, **kw: None,
+    )
+    fake_torch = SimpleNamespace(
+        device=lambda *a, **kw: torch.device("cpu"),
+        cuda=SimpleNamespace(set_device=lambda *a, **kw: None),
+        zeros=lambda *a, **kw: torch.zeros(*a, **{**kw, "device": "cpu"}),
+        int64=torch.int64,
+        int32=torch.int32,
+    )
+    monkeypatch.setattr(bootstrap_mod, "torch", fake_torch)
+    monkeypatch.setattr(
+        bootstrap_mod,
+        "inspect_indexed_checkpoint",
+        lambda path: SimpleNamespace(metadata_path=tmp_path, snapshot=tmp_path),
+    )
+    monkeypatch.setattr(model_mod, "validate_max_position_embeddings", lambda *a, **kw: None)
+    monkeypatch.setattr(trellismx_mod, "resolve_trellismx_source", lambda *a, **kw: None)
+    monkeypatch.setattr(trellismx_mod, "trellismx_predictor_model_tag", lambda *a, **kw: None)
+    monkeypatch.setattr(tiered_mod.TieredMoeAttachment, "configure", staticmethod(lambda *a, **kw: fake_tiered))
+    monkeypatch.setattr(
+        bootstrap_mod.ModelWeights,
+        "load",
+        staticmethod(lambda *a, **kw: SimpleNamespace(config=SimpleNamespace(), allocated_bytes=0)),
+    )
+    monkeypatch.setattr(bootstrap_mod, "release_unused", lambda: None)
+    monkeypatch.setattr(bootstrap_mod.Tables, "prepare", staticmethod(lambda *a, **kw: None))
+    monkeypatch.setattr(
+        bootstrap_mod,
+        "continuation_layout",
+        lambda *a, **kw: SimpleNamespace(snapshot_capacity=lambda _budget: fake_snapshots, row_bytes=fake_row_bytes),
+    )
+    monkeypatch.setattr(bootstrap_mod, "page_bytes", lambda _cfg: 1 << 20)
+    monkeypatch.setattr(bootstrap_mod, "virtual_device_memory", lambda *a, **kw: 96 << 30)
+
+    def _capture_pool(cfg, rows, pages, device, **kwargs):
+        recorded["rows"] = rows
+        recorded["backed_slots"] = kwargs["backed_slots"]
+        raise _StopAfterPool()
+
+    monkeypatch.setattr(bootstrap_mod.ContinuationPool, "allocate", staticmethod(_capture_pool))
+
+    config = SimpleNamespace(
+        sm103=None,
+        devices=(0, 1, 2, 3),
+        lcm_shards=None,
+        dp_ep=True,
+        context=131072,
+        tiered_moe_offload=SimpleNamespace(enabled=False),
+        prefill_capacities=(4096,),
+        row_shard_prefill=False,
+        trellismx_source=None,
+        kernel_cache=tmp_path,
+        dspark=True,
+        is_dfly2=False,
+        draft_tokens=7,
+        speculative_widths=(1, 8),
+        expert_scale_compression="none",
+        draft_head_quantization=None,
+        markov_head_quantization=None,
+        vocabulary_parallel_sampling=False,
+        row_shard_attention=False,
+        steering_sidecar=None,
+        ep_expert_layout="interleaved",
+        dp_ep_narrow_enabled=True,
+        narrow_vocabulary_parallel_sampling=True,
+        prefill_chunk_size=4096,
+        decode_tokens=1024,
+        snapshot_budget_bytes=4 << 30,
+        request_capacity=128,
+        kv_pages=None,
+        tuning_replica=False,
+        autotune_effort="default",
+    )
+    with pytest.raises(_StopAfterPool):
+        bootstrap_mod.prepare_rank(tmp_path, config, rank=0, group=None, core_storage=_FakeCoreStorage())
+
+    assert recorded["rows"] == fake_snapshots + 128 + 1
+    assert recorded["backed_slots"] == 1 + 128 + 128
+
+
+@pytest.mark.parametrize("compact_target", [False, True])
+def test_parallel_draft_round_prepare_enables_consume_inputs_for_verification(monkeypatch, compact_target):
+    from types import SimpleNamespace
+
+    import hyperflare_recipes.components.parallel_draft as parallel_draft_mod
+    import hyperflare_recipes.components.speculation as spec_mod
+
+    batch, width, vocab = 4, 4, 32
+    tokens = 6 if compact_target else batch * width
+    captured = {}
+
+    class _FakeDist:
+        def __init__(self, *args, **kwargs):
+            shape = (tokens, vocab) if compact_target else (batch, width, vocab)
+            self.probabilities = torch.empty(shape, dtype=torch.float32)
+            self.valid = torch.ones((batch, width), dtype=torch.bool)
+
+        def prepare(self):
+            pass
+
+    class _FakeVerify:
+        def __init__(self, *args, **kwargs):
+            captured.update(kwargs)
+            self.output = SimpleNamespace()
+
+        def prepare(self):
+            pass
+
+    class _FakeCommit:
+        def __init__(self, *args, **kwargs):
+            self.logprobs = None
+
+        def prepare(self):
+            pass
+
+    class _FakeVpLogprobs:
+        def __init__(self, *args, **kwargs):
+            pass
+
+    monkeypatch.setattr(parallel_draft_mod, "PreparedSpeculativeDistributions", _FakeDist)
+    monkeypatch.setattr(parallel_draft_mod, "PreparedStochasticVerification", _FakeVerify)
+    monkeypatch.setattr(parallel_draft_mod, "prepare_sampling_broadcasts", lambda *a, **kw: None)
+    monkeypatch.setattr(spec_mod, "PreparedSpeculativeCommit", _FakeCommit)
+    monkeypatch.setattr(parallel_draft_mod, "PreparedSpeculativeCommit", _FakeCommit)
+    if compact_target:
+        import hyperflare_recipes.components.vocabulary_logprobs as vp_logprobs_mod
+
+        monkeypatch.setattr(vp_logprobs_mod, "PreparedVocabularyParallelLogprobs", _FakeVpLogprobs)
+
+    round_obj = parallel_draft_mod.PreparedParallelDraftRound.__new__(parallel_draft_mod.PreparedParallelDraftRound)
+    round_obj.batch = batch
+    round_obj.width = width
+    round_obj.target_token_capacity = tokens
+    round_obj.vocabulary_parallel = False
+    round_obj.sparse_verification = False
+    round_obj.proposal_only = False
+    round_obj.generate_proposals = False
+    round_obj.use_compact_target_logits = compact_target
+    round_obj.packed_grammar_mask = False
+    round_obj.selector = None
+    round_obj.shortlisted_selector = None
+    round_obj.markov = None
+    round_obj.draft = None
+    round_obj.context = None
+    round_obj.full_proposal = None
+    round_obj.operations = None
+    round_obj.name = "test.round"
+    round_obj.reported_verification_width = width
+    round_obj.verification_dummy = None
+    round_obj.probabilities = torch.empty((batch, width - 1, vocab), dtype=torch.float32)
+    round_obj.drafts = torch.zeros((batch, width - 1), dtype=torch.int64)
+    round_obj.valid = torch.ones((batch, width - 1), dtype=torch.bool)
+    round_obj.candidates = torch.zeros((batch, width), dtype=torch.int64)
+    round_obj.logits = torch.empty((batch, vocab), dtype=torch.float32)
+    round_obj.seed = torch.zeros((batch,), dtype=torch.int64)
+    round_obj.offset = torch.zeros((batch,), dtype=torch.int64)
+    round_obj.base_offset = torch.zeros((batch,), dtype=torch.int64)
+    round_obj.sampled = torch.zeros((batch,), dtype=torch.int64)
+    round_obj.metadata = SimpleNamespace(
+        requests=torch.zeros((tokens,), dtype=torch.int64),
+        query_start_loc=torch.zeros((batch + 1,), dtype=torch.int32),
+        sample_indices=torch.zeros((batch * width,), dtype=torch.int64),
+        lengths=torch.zeros((batch,), dtype=torch.int32),
+    )
+    round_obj.decoder = SimpleNamespace(
+        compact_logits=compact_target,
+        local_logits=torch.empty((tokens, vocab), dtype=torch.float32) if compact_target else None,
+        scratch=SimpleNamespace(logits=torch.empty((batch * width, vocab), dtype=torch.float32)),
+        prepare=lambda: None,
+        release_outputs=lambda: None,
+    )
+    round_obj.owner = SimpleNamespace(
+        requests=SimpleNamespace(histogram=torch.zeros((1,), dtype=torch.int32), vocab_size=vocab),
+        inputs=SimpleNamespace(
+            row_slot_ids=torch.arange(batch, dtype=torch.int32),
+            row_generations=torch.ones((batch,), dtype=torch.int64),
+            live_rows=torch.tensor([batch], dtype=torch.int32),
+            query_lengths=torch.full((batch,), width, dtype=torch.int32),
+        ),
+        weights=SimpleNamespace(draft=None, shard=SimpleNamespace(rank=0, world_size=1)),
+        rng=SimpleNamespace(),
+        completion=SimpleNamespace(),
+        frame=torch.zeros((1,), dtype=torch.int32),
+        sequence=torch.zeros((1,), dtype=torch.int64),
+        session=None,
+        collectives={"coordinator": None},
+        markov_runtime=None,
+        block_proposal_broadcast=False,
+    )
+    round_obj._release_examples = lambda: None
+
+    round_obj.prepare()
+    assert captured["consume_inputs"] is True
+
+    layout = spec_mod.PreparedStochasticVerification.scratch_layout(
+        batch, width, vocab, consume_inputs=True, compact_target=compact_target
+    )
+    assert "safe_draft_probs" not in layout
+    assert ("safe_target_probs" in layout) is compact_target
