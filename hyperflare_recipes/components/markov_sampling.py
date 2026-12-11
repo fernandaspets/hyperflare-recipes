@@ -913,7 +913,13 @@ def _markov_step_tiled_2d(
     FP8: tl.constexpr,
     ROW_TILE: tl.constexpr,
 ):
-    """Vectorized 2D Markov transition step with row-tile-first grid for L2 Head reuse."""
+    """Vectorized 2D Markov transition step with row-tile-first grid for L2 Head reuse.
+
+    Invariant: rows at ``row >= live_rows`` are skipped and their scratch slots
+    (``lse_max``, ``lse_sum``, ``bad``, ``maximum``, ``arg``) are left untouched;
+    downstream ``_reduce_lse_kernel`` (via ``_row_live``) and ``_normalize_fast``
+    (via its early exit on ``not valid``) never read scratch for inactive rows.
+    """
     row_base = tl.program_id(0) * ROW_TILE
     block = tl.program_id(1)
     live_rows = tl.minimum(tl.maximum(tl.load(LiveRows), 0), BATCH)

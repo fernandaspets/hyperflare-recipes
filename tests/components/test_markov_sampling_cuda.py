@@ -443,3 +443,38 @@ def test_markov_step_tiled_2d_matches_batched8(batch, fp8, rank, live_count):
     assert torch.equal(saved_tok[perm], got_tokens)
     assert torch.equal(saved_val[perm], got_valid)
     assert torch.equal(saved_prob[perm].view(torch.int32), got_probs.view(torch.int32))
+
+
+@pytest.mark.parametrize("batch,fp8", [(16, False), (32, True)])
+def test_markov_step_tiled_2d_padded_base_stride(batch, fp8):
+    """Cover 64-bit base-row stride addressing when base.stride(1) > vocab."""
+    vocab, padded_vocab, depth, rank, live_count = 1091, 1536, 4, 256, batch - 3
+    ref = fixture(batch=batch, depth=depth, vocab=vocab, rank=rank, random=True, fp8=fp8)
+    ref.live_rows.fill_(live_count)
+
+    contig_tok = torch.full_like(ref.tokens, -7)
+    contig_prob = torch.full_like(ref.probabilities, float("nan"))
+    contig_val = torch.zeros_like(ref.valid)
+    contig_op = PreparedMarkovProposals(
+        ref.base, ref.embedding, ref.head, ref.pending, contig_tok, contig_prob, contig_val,
+        ref.state, ref.slots, ref.generations, ref.live_rows, ref.seeds, ref.offsets,
+    )
+    contig_op.prepare()
+
+    padded_storage = torch.full((batch, depth, padded_vocab), float("nan"), device="cuda", dtype=ref.base.dtype)
+    padded_storage[:, :, :vocab].copy_(ref.base)
+    padded_base = padded_storage[:, :, :vocab]
+    assert padded_base.stride(1) == padded_vocab > vocab
+
+    pad_tok = torch.full_like(ref.tokens, -7)
+    pad_prob = torch.full_like(ref.probabilities, float("nan"))
+    pad_val = torch.zeros_like(ref.valid)
+    pad_op = PreparedMarkovProposals(
+        padded_base, ref.embedding, ref.head, ref.pending, pad_tok, pad_prob, pad_val,
+        ref.state, ref.slots, ref.generations, ref.live_rows, ref.seeds, ref.offsets,
+    )
+    pad_op.prepare()
+
+    assert torch.equal(pad_tok, contig_tok)
+    assert torch.equal(pad_val, contig_val)
+    assert torch.equal(pad_prob.view(torch.int32), contig_prob.view(torch.int32))
