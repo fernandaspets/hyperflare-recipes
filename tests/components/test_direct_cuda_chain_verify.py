@@ -5,6 +5,10 @@
 
 from __future__ import annotations
 
+import importlib.util
+import os
+import struct
+
 import pytest
 import torch
 
@@ -17,7 +21,14 @@ from hyperflare_recipes.components.speculation import (
 from ignition.components.sampling import DeviceRequestState, RequestAdmission
 
 _REQUIRES_CUDA = pytest.mark.skipif(
-    not torch.cuda.is_available(), reason="requires CUDA device"
+    os.environ.get("FLARE_RUN_CUDA_TESTS") != "1" or not torch.cuda.is_available(),
+    reason="requires FLARE_RUN_CUDA_TESTS=1 and an assigned CUDA device",
+)
+_REQUIRES_FLASHINFER_ORACLE = pytest.mark.skipif(
+    os.environ.get("FLARE_RUN_CUDA_TESTS") != "1"
+    or not torch.cuda.is_available()
+    or importlib.util.find_spec("tvm_ffi") is None,
+    reason="requires FLARE_RUN_CUDA_TESTS=1, CUDA device, and tvm_ffi for FlashInfer verify_chain",
 )
 
 
@@ -143,7 +154,7 @@ def test_direct_cuda_layout_readonly_and_subclass_opt_out():
 @pytest.mark.parametrize("functional", [False, True])
 @pytest.mark.parametrize("custom_dummy", [False, True])
 @torch.no_grad()
-def test_direct_cuda_compact_matches_dense_and_reference(
+def test_direct_cuda_compact_matches_dense(
     width: int, vocab: int, limited: bool, functional: bool, custom_dummy: bool
 ):
     if functional and custom_dummy:
@@ -402,3 +413,173 @@ def test_direct_cuda_slot_invariance_cudagraph_and_compile():
     graph.replay()
     torch.cuda.synchronize()
     assert torch.equal(out_tok, eager_tokens)
+
+
+def _f32(value: float) -> float:
+    return struct.unpack("<f", struct.pack("<f", float(value)))[0]
+
+
+def _make_sparse_rejection_case(dev: torch.device, width: int, vocab: int = 257):
+    batch = 4
+    seeds = [17, 4099, 2**48 + 31, 999]
+    offsets = [0, 5, 13, 2]
+    state = _make_state(dev, batch, vocab, seeds, gen=7)
+    rng = SpeculativeRngState.allocate(dev, capacity=batch)
+    rng.generation.fill_(7)
+    rng.target_offset.copy_(torch.tensor(offsets, dtype=torch.int64, device=dev))
+    draft = torch.zeros((batch, width - 1, vocab), dtype=torch.float32, device=dev)
+    target = torch.zeros((batch, width, vocab), dtype=torch.float32, device=dev)
+    ids = torch.zeros((batch, width - 1), dtype=torch.int64, device=dev)
+    # Sparse 3-token supports constructed with exact powers of two so rejection
+    # decisions and CDF boundaries stay far from floating-point rounding edges.
+    for c in range(width - 1):
+        ids[0, c] = 3 + c
+        draft[0, c, [3 + c, 40 + c, 120 + c]] = torch.tensor([0.5, 0.25, 0.25], device=dev)
+        if c == 1:
+            # Force rejection at column 1 while column 2 stays strongly accepted to exercise independent_accepted.
+            target[0, c, [40 + c, 120 + c, 200 + c]] = torch.tensor([0.25, 0.25, 0.5], device=dev)
+        else:
+            target[0, c, [3 + c, 40 + c, 120 + c]] = torch.tensor([0.75, 0.125, 0.125], device=dev)
+    target[0, width - 1, [9, 77]] = torch.tensor([0.25, 0.75], device=dev)
+    for b in (1, 2, 3):
+        for c in range(width - 1):
+            ids[b, c] = (b * 19 + c * 7) % vocab
+            a0 = int(ids[b, c].item())
+            a1 = (a0 + 11) % vocab
+            a2 = (a0 + 53) % vocab
+            draft[b, c, [a0, a1, a2]] = torch.tensor([0.5, 0.375, 0.125], device=dev)
+            target[b, c, [a0, a1, a2]] = (
+                torch.tensor([0.25, 0.5, 0.25], device=dev)
+                if (b + c) % 2 == 0
+                else torch.tensor([0.625, 0.25, 0.125], device=dev)
+            )
+        target[b, width - 1, [5, 88, 199]] = torch.tensor([0.125, 0.375, 0.5], device=dev)
+    slots = torch.arange(batch, dtype=torch.int32, device=dev)
+    gens = torch.full((batch,), 7, dtype=torch.int64, device=dev)
+    live = torch.tensor([batch - 1], dtype=torch.int32, device=dev)
+    return batch, seeds, offsets, state, rng, draft, ids, target, slots, gens, live
+
+
+@_REQUIRES_CUDA
+@pytest.mark.parametrize("width", [4, 8])
+@torch.no_grad()
+def test_direct_cuda_sparse_rejection_matches_cpu_philox_reference(width: int):
+    dev = torch.device("cuda:0")
+    vocab = 257
+    batch, seeds, offsets, state, rng, draft, ids, target, slots, gens, live = (
+        _make_sparse_rejection_case(dev, width, vocab)
+    )
+    compact = target.view(batch * width, vocab).contiguous()
+    sample_indices = torch.arange(batch * width, dtype=torch.int64, device=dev)
+    sample_limits = torch.full((batch,), width, dtype=torch.int32, device=dev)
+
+    dense_op = PreparedStochasticVerification(
+        draft.clone(), ids.clone(), target.clone(), state, slots, gens, live, rng=rng,
+    )
+    compact_op = PreparedStochasticVerification(
+        draft.clone(), ids.clone(), compact.clone(), state, slots, gens, live, rng=rng,
+        sample_indices=sample_indices, sample_limits=sample_limits,
+    )
+    dense_op.prepare()
+    compact_op.prepare()
+    dense_out = dense_op()
+    compact_out = compact_op()
+
+    d_cpu = draft.cpu().tolist()
+    t_cpu = target.cpu().tolist()
+    ids_cpu = ids.cpu().tolist()
+    num_spec = width - 1
+    saw_rejection = False
+    saw_post_reject_accept = False
+    for b in range(batch - 1):
+        seed_bits = (seeds[b] ^ TARGET_RNG_DOMAIN) & 0xFFFFFFFFFFFFFFFF
+        draw = 0
+        pos = num_spec
+        rejected = False
+        ind_acc = 0
+        surv = 1.0
+        exp_tokens = [-1] * width
+        exp_surv = []
+        for i in range(num_spec):
+            did = ids_cpu[b][i]
+            p = _f32(d_cpu[b][i][did])
+            q = _f32(t_cpu[b][i][did])
+            ratio = min(_f32(q / p), 1.0) if p > 0.0 else (1.0 if q > 0.0 else 0.0)
+            surv = _f32(surv * ratio)
+            exp_surv.append(surv)
+            u = _philox4x32_10_cpu(seed_bits, offsets[b], draw)
+            draw += 1
+            acc = (p > 0.0 and q >= p) or (_f32(u * p) < q)
+            if acc:
+                ind_acc += 1
+                if not rejected:
+                    exp_tokens[i] = did
+                else:
+                    saw_post_reject_accept = True
+            elif not rejected:
+                pos = i
+                rejected = True
+                saw_rejection = True
+                draw += 1
+        u_corr = _philox4x32_10_cpu(seed_bits, offsets[b], draw)
+        if pos < num_spec:
+            weights = [max(_f32(t_cpu[b][pos][v] - d_cpu[b][pos][v]), 0.0) for v in range(vocab)]
+        else:
+            weights = [t_cpu[b][num_spec][v] for v in range(vocab)]
+        total = sum(weights)
+        threshold = u_corr * total
+        running = 0.0
+        sampled = -1
+        for v, w in enumerate(weights):
+            if w > 0.0:
+                sampled = v
+            running += w
+            if running > threshold and w > 0.0:
+                sampled = v
+                break
+        exp_tokens[pos] = sampled
+        for op, out in ((dense_op, dense_out), (compact_op, compact_out)):
+            assert out.valid[b].item() is True
+            assert out.accepted_drafts[b].item() == pos
+            assert out.proposed_count[b].item() == pos + 1
+            assert op.emitted_drafts[b].item() == pos
+            assert op.independent_accepted[b].item() == ind_acc
+            assert out.token_ids[b].cpu().tolist() == exp_tokens
+            torch.testing.assert_close(
+                out.survival[b].cpu(), torch.tensor(exp_surv, dtype=torch.float32), rtol=1e-6, atol=0.0
+            )
+    assert saw_rejection and saw_post_reject_accept
+
+
+@_REQUIRES_FLASHINFER_ORACLE
+@pytest.mark.parametrize("width", [4, 8])
+@torch.no_grad()
+def test_direct_cuda_sparse_rejection_matches_functional_reference(width: int):
+    from tests.components.probability_mask_reference import FunctionalVerificationReference
+
+    dev = torch.device("cuda:0")
+    batch, _, _, state, rng, draft, ids, target, slots, gens, live = (
+        _make_sparse_rejection_case(dev, width)
+    )
+    compact = target.view(batch * width, target.shape[-1]).contiguous()
+    sample_indices = torch.arange(batch * width, dtype=torch.int64, device=dev)
+    sample_limits = torch.full((batch,), width, dtype=torch.int32, device=dev)
+
+    ref_op = FunctionalVerificationReference(
+        draft.clone(), ids.clone(), target.clone(), state, slots, gens, live, rng=rng,
+    )
+    dense_op = PreparedStochasticVerification(
+        draft.clone(), ids.clone(), target.clone(), state, slots, gens, live, rng=rng,
+    )
+    compact_op = PreparedStochasticVerification(
+        draft.clone(), ids.clone(), compact.clone(), state, slots, gens, live, rng=rng,
+        sample_indices=sample_indices, sample_limits=sample_limits,
+    )
+    for op in (ref_op, dense_op, compact_op):
+        op.prepare()
+    ref_out, dense_out, compact_out = ref_op(), dense_op(), compact_op()
+    for op, out in ((dense_op, dense_out), (compact_op, compact_out)):
+        for field in ("token_ids", "proposed_count", "accepted_drafts", "offered_drafts", "valid", "rng_increment", "survival"):
+            assert torch.equal(getattr(out, field), getattr(ref_out, field)), field
+        for name in ("safe_ids", "independent_accepted", "emitted_drafts"):
+            assert torch.equal(getattr(op, name), getattr(ref_op, name)), name
