@@ -169,9 +169,10 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
     `SplitProposalStorage` (declared in `export_zero_ranges` so the exporter
     omits disposable bridge tensors from the serialized core image and zeroes
     them at load; dominant term `max_split_batch * D * vocab_shard * 4` bytes
-    for FP32 proposal probabilities). With `--speculative-schedule both` and
-    `--packed-grammar-mask` disabled, split verification graphs reuse each fused
-    twin's prepared target forward. Enabling `--packed-grammar-mask` (default
+    for FP32 proposal probabilities). With `--speculative-schedule both`, full
+    split depth, and `--packed-grammar-mask` disabled, split verification graphs
+    reuse each fused twin's prepared target forward; shallow split graphs prepare
+    their own targets. Enabling `--packed-grammar-mask` (default
     off, requires `--speculative-schedule` in `{split, both}`) allocates one
     shared host-mapped `packed_grammar_drafts` output buffer
     (`int32[max_split_batch, D]`, omitted from graph `inputs`) populated by split

@@ -1070,7 +1070,7 @@ def _prepare_speculation_catalog(
             eff_width = eff_drafts + 1
             target = (
                 fused_targets.get((batch, packed_tokens))
-                if grammar_mask is None and not split_draft_tokens
+                if grammar_mask is None and split_drafts == config.draft_tokens
                 else None
             )
             if target is None:

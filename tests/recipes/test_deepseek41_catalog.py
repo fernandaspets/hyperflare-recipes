@@ -373,7 +373,7 @@ def test_split_speculative_schedule_emits_paired_proposal_and_verify_graphs(regi
 
 
 @pytest.mark.parametrize("schedule", ["split", "both"])
-@pytest.mark.parametrize("split_drafts", [0, 3])
+@pytest.mark.parametrize("split_drafts", [0, 3, 7])
 def test_uniform_split_depth_preserves_fused_geometry_and_filters_split_shapes(
     register_catalog, schedule, split_drafts,
 ):
@@ -443,7 +443,7 @@ def test_uniform_split_depth_preserves_fused_geometry_and_filters_split_shapes(
             (s.batch_capacity, s.packed_token_capacity): f.target for _, f, s in fused
         }
         for _, forward, signature in verifiers:
-            if split_drafts:
+            if depth != config.draft_tokens:
                 assert forward.target is not fused_targets[(signature.batch_capacity, signature.packed_token_capacity)]
             else:
                 assert forward.target is fused_targets[(signature.batch_capacity, signature.packed_token_capacity)]
