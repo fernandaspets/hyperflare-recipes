@@ -626,7 +626,11 @@ def test_split_schedule_and_packed_grammar_parameter_contracts(tmp_path):
     from hyperflare_recipes.recipes.deepseek41.sm103 import ExpertPlacement, SM103Config
 
     base = RECIPE.parameters
-    ctx = ParameterContext(world_size=4, gpus=(SimpleNamespace(capability=(12, 0)),) * 4)
+    ctx = ParameterContext(
+        world_size=4,
+        gpus=(SimpleNamespace(capability=(12, 0)),) * 4,
+        defaults=RECIPE.parameters,
+    )
     assert base.speculative_schedule == "fused"
     assert base.split_speculative_drafts == 0
     assert base.packed_grammar_mask is False
