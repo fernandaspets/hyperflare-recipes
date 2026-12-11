@@ -538,9 +538,12 @@ class PreparedContext:
         normalized_all = torch.empty(
             (len(self.stages), auxiliary.shape[0], 512), dtype=torch.bfloat16, device=device
         )
+        from hyperflare_recipes.components.collectives import _materialize_async_input
+
         gather_handles = [-1 if part.single else part.handle for part in self._gather_parts]
+        positions = _materialize_async_input(metadata.positions)
         _start_dspark_context(
-            auxiliary, metadata.positions,
+            auxiliary, positions,
             self._main_weights[0], self._main_weights[1], self._main_gain, self._main_act_scale,
             self._main_scale_kind, self.plans[0],
             self.norm.weight, self.norm.eps, self.plans[1], self.norm.zero_centered,
@@ -550,7 +553,7 @@ class PreparedContext:
             gather_handles, self._gather_starts, self._gather_ends,
             buffers, workspace_buf, normalized_all, self.stream_handle,
         )
-        return auxiliary, metadata.positions, buffers, workspace_buf, normalized_all
+        return auxiliary, positions, buffers, workspace_buf, normalized_all
 
     def start_prepare_main(self, auxiliary):
         """Launch only the local sharded ``main_proj`` GEMM on the auxiliary stream.
