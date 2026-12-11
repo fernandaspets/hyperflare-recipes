@@ -268,15 +268,20 @@ def validate_a4_prefill_terms(a4_prefill_terms: int | None, *, a4_prefill: bool)
 
 
 def _strip_unsupported_ep_local_kwargs(kwargs: dict, backend_label: str) -> dict:
-    """Reject ep_local_world_size != 1 and drop EP-local-only kwargs for backends without support."""
+    """Reject unsupported EP-local or nominal live-token tuning kwargs on alternate backends."""
     ep_local_world_size = kwargs.get("ep_local_world_size", 1)
     if type(ep_local_world_size) is not int or ep_local_world_size != 1:
         raise ValueError(
             f"{backend_label} does not support ep_local_world_size={ep_local_world_size!r}"
         )
+    benchmark_live_tokens = kwargs.get("benchmark_live_tokens")
+    if benchmark_live_tokens is not None:
+        raise ValueError(
+            f"{backend_label} does not support benchmark_live_tokens={benchmark_live_tokens!r}"
+        )
     return {
         k: v for k, v in kwargs.items()
-        if k not in ("ep_local_world_size", "ep_expert_layout")
+        if k not in ("ep_local_world_size", "ep_expert_layout", "benchmark_live_tokens")
     }
 
 
@@ -315,7 +320,8 @@ class PreparedRoutedExperts:
                  workspace: ScratchArena | torch.Tensor | None = None, router_plan=None,
                  a4_prefill=False, a4_prefill_terms: int | None = None, routing=None, router=None,
                  route_output=None, activation_mode=None, a_scales=None, reserve_sms: int = 0,
-                 ep_local_world_size: int = 1, ep_expert_layout: str = "interleaved"):
+                 ep_local_world_size: int = 1, ep_expert_layout: str = "interleaved",
+                 benchmark_live_tokens: int | None = None):
         from b12x.moe.fused_moe import materialize_scale_templates
 
         if isinstance(reserve_sms, bool) or not isinstance(reserve_sms, int) or reserve_sms < 0:
@@ -418,15 +424,29 @@ class PreparedRoutedExperts:
             raise ValueError(
                 f"EP expert layout must be 'interleaved' or 'contiguous', got {ep_expert_layout!r}"
             )
-        integrated_query = router.plan.query if self.route_inputs else None
-        ep_invocation = (
-            {
-                "tuning_ep_local_world_size": ep_local_world_size,
-                "tuning_ep_local_layout": ep_expert_layout,
-            }
-            if ep_local_world_size > 1
-            else {}
+        if benchmark_live_tokens is not None and (
+            isinstance(benchmark_live_tokens, bool)
+            or not isinstance(benchmark_live_tokens, int)
+            or benchmark_live_tokens < 1
+        ):
+            raise ValueError("benchmark_live_tokens must be a positive integer")
+        resolved_bench_live = (
+            benchmark_live_tokens
+            if (benchmark_live_tokens is not None and benchmark_live_tokens < int(source.shape[0]))
+            else None
         )
+        integrated_query = router.plan.query if self.route_inputs else None
+        ep_invocation = {
+            **(
+                {
+                    "tuning_ep_local_world_size": ep_local_world_size,
+                    "tuning_ep_local_layout": ep_expert_layout,
+                }
+                if ep_local_world_size > 1
+                else {}
+            ),
+            **({"tuning_live_tokens": resolved_bench_live} if resolved_bench_live is not None else {}),
+        }
         scale_invocation = FrozenMapping({**precision, "tuning_route_pattern": TUNING_WORKLOAD_VERSION,
             "tuning_route_source": "b12x",
             **({"tuning_execution": "cuda_graph"} if experts.has_csf_blocks else {}),
@@ -489,14 +509,16 @@ class PreparedRoutedExperts:
                 source=source, experts=experts, top_k=ids.shape[1], session=session, name=name,
                 allocate_router=RouterScratch.allocate, router_plan=router_plan,
                 integrated_query=integrated_query, output_template=output, a_scales=a_scales,
-                ep_local_world_size=ep_local_world_size, ep_expert_layout=ep_expert_layout)),)
+                ep_local_world_size=ep_local_world_size, ep_expert_layout=ep_expert_layout,
+                benchmark_live_tokens=resolved_bench_live)),)
         declare(session, (*scale_requests, self.plan.request(name=name, prepare_call=prepare_call,
             dependencies=tuple(request.name for request in scale_requests),
             benchmark_call=partial(moe_fixtures.benchmark_call, source=source, experts=experts,
                 top_k=ids.shape[1], session=session, name=name, workspace=workspace,
                 allocate_router=RouterScratch.allocate, router_plan=router_plan, precision=precision,
                 integrated_query=integrated_query, output_template=output, a_scales=a_scales,
-                ep_local_world_size=ep_local_world_size, ep_expert_layout=ep_expert_layout)),))
+                ep_local_world_size=ep_local_world_size, ep_expert_layout=ep_expert_layout,
+                benchmark_live_tokens=resolved_bench_live)),))
 
         def finalize():
             self.scratch = planned_scratch(self.plan.scratch_specs(), workspace)

@@ -1691,6 +1691,10 @@ class PreparedLayer:
                     source.dtype,
                     source.device,
                 )
+                ep_nom_tokens = self.ep_a2a.world_size * self.ep_a2a.max_local_tokens
+                ep_benchmark_live_tokens = (
+                    ep_nom_tokens if self.ep_a2a.max_ep_tokens > ep_nom_tokens else None
+                )
                 self.experts = PreparedRoutedExperts(
                     ep_source,
                     weights.experts.experts,
@@ -1701,6 +1705,7 @@ class PreparedLayer:
                     name=name + ".experts",
                     workspace=workspace,
                     a_scales=ep_scales,
+                    benchmark_live_tokens=ep_benchmark_live_tokens,
                 )
             else:
                 self.experts = PreparedRoutedExperts(s.ffn_hc.normalized, weights.experts.experts, s.router.ids,
