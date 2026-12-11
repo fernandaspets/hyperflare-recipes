@@ -2275,7 +2275,9 @@ def test_split_mhc_dp_ep_threads_ffn_sinkhorn_dependency_to_ep_dispatch():
     assert sink_multi[0].args[7] in disp_multi[0].args[5]
     assert comb_multi[0].args[4] in disp_multi[1].args[5]
     assert getattr(gm_multi, disp_multi[0].args[3].target) is default_live
-    assert getattr(gm_multi, disp_multi[1].args[3].target) is tail_live
+    tail_live_node = disp_multi[1].args[3]
+    assert tail_live_node.target == torch.ops.flare.snapshot.default
+    assert getattr(gm_multi, tail_live_node.args[0].target) is tail_live
 
 
 def test_ep_dispatch_wait_rejects_broadcastable_shape_mismatch():

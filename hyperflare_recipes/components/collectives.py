@@ -2933,6 +2933,21 @@ def _fake_ep_combine(ep_out, addend, live_local, token, output, handle):
     pass
 
 
+def _materialize_async_input(tensor: torch.Tensor) -> torch.Tensor:
+    """Materialize an ATen expression once before crossing an async start/wait boundary.
+
+    Unrealized slice or pointwise expressions passed to both an auxiliary-stream
+    start custom op and its main-stream wait custom op can be lowered into two
+    separate scratch buffers, allowing the start op's buffer to be recycled
+    before the auxiliary stream consumes it. ``torch.ops.flare.snapshot`` forces
+    one shared realized buffer across both ops when registered.
+    """
+    snapshot = getattr(getattr(torch.ops, "flare", None), "snapshot", None)
+    if snapshot is not None:
+        return snapshot(tensor)
+    return tensor
+
+
 class PreparedEpAllToAll:
     """Graph-capturable EP All-to-All wrapper with async Dispatch/Shared-MLP overlap."""
 
@@ -3048,6 +3063,8 @@ class PreparedEpAllToAll:
         dependencies=(),
     ):
         live = self._default_live if live_local is None else live_local
+        if live_local is not None and self.stream_handle >= 0:
+            live = _materialize_async_input(live)
         _ep_dispatch_start(
             source,
             topk_ids,
