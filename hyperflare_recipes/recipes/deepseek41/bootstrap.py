@@ -1068,6 +1068,11 @@ def _prepare_speculation_catalog(
                 else _packed_proposal_depth(batch, packed_tokens, split_drafts)
             )
             eff_width = eff_drafts + 1
+            if grammar_mask is not None and batch > 1:
+                # Keep the full published SplitProposalStorage.drafts row stride on batched
+                # masked verifiers so PreparedSplitVerifyRound's .contiguous() stays zero-copy
+                # at the same device buffer address used by split proposal graphs.
+                eff_width = logical_width
             target = (
                 fused_targets.get((batch, packed_tokens))
                 if grammar_mask is None and split_drafts == config.draft_tokens
