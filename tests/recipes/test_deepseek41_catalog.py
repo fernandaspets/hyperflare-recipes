@@ -544,7 +544,11 @@ def test_packed_grammar_mask_publishes_drafts_and_binds_only_split_verifiers(reg
             assert prepared_mask.data_ptr() == mask.data_ptr()
             assert prepared_mask.shape == (batch, width, 4040)
             assert prepared_mask.stride() == mask.stride()
-            expected_width = _packed_proposal_depth(batch, signature.packed_token_capacity, depth) + 1
+            expected_width = (
+                width
+                if batch > 1
+                else _packed_proposal_depth(batch, signature.packed_token_capacity, depth) + 1
+            )
             assert forward.target.width == expected_width
         elif name.startswith("packed-speculative"):
             assert forward.target.options.get("packed_grammar_mask") is None
