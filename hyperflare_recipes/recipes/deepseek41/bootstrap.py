@@ -82,6 +82,7 @@ from .attention import HIERARCHICAL_INDEXER_QUERY_ROWS, INDEXER_QUERY_ROWS
 from .config import (
     DFly2Config,
     EP_NUM_BANKS,
+    _split_packed_shapes,
     narrow_batch_capacities,
     narrow_packed_speculative_shapes,
     narrow_pcie_all_reduce_tokens as _narrow_pcie_all_reduce_tokens,
@@ -403,6 +404,8 @@ class PreparationConfig(BasePreparationConfig):
                 f"--split-speculative-drafts ({self.split_speculative_drafts}) cannot exceed"
                 f" configured draft_tokens ({self.draft_tokens})"
             )
+        if self.split_speculative_drafts and self.speculative_schedule == "fused":
+            raise ValueError("--split-speculative-drafts requires --speculative-schedule split or both")
         if type(self.packed_grammar_mask) is not bool:
             raise TypeError("packed_grammar_mask must be a boolean")
         if self.speculative_schedule != "fused" and not drafting:
@@ -702,17 +705,6 @@ def _packed_proposal_depth(batch: int, packed_tokens: int, max_drafts: int) -> i
     if batch < 1 or packed_tokens <= batch or max_drafts < 1:
         raise ValueError("packed proposal depth requires batch >= 1, packed_tokens > batch, and max_drafts >= 1")
     return min(max_drafts, packed_tokens - 1)
-
-
-def _split_packed_shapes(
-    packed_shapes: tuple[tuple[int, int], ...],
-    split_draft_tokens: int,
-) -> tuple[tuple[int, int], ...]:
-    """Filter split verification geometry only for an explicitly shallow draft depth."""
-    if not split_draft_tokens:
-        return tuple(packed_shapes)
-    width = split_draft_tokens + 1
-    return tuple((batch, packed) for batch, packed in packed_shapes if packed <= batch * width)
 
 
 @dataclass(frozen=True)

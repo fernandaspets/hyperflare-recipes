@@ -167,7 +167,7 @@ alongside universal `ignition` flags (`--max-concurrency`,
   `--packed-prefill`; see [DeepSeek V4.1 notes](models/deepseek.md)). Cores
   with `K > 0` require companion Helios dual-catalog contract and dual-mode
   serving support.
-- **`--speculative-schedule`, `--packed-grammar-mask` (`DeepSeek41Parameters`):**
+- **`--speculative-schedule`, `--split-speculative-drafts`, `--packed-grammar-mask` (`DeepSeek41Parameters`):**
   Opt-in split adaptive speculative graph export on `deepseek41`.
   `--speculative-schedule {fused,split,both}` defaults to `fused`; `split`
   emits paired `packed-proposal*` (`packed_token_capacity = batch_capacity`,
@@ -175,7 +175,11 @@ alongside universal `ignition` flags (`--max-concurrency`,
   (`confidence_width = 0`) graphs bridged by persistent per-catalog
   `SplitProposalStorage`, and `both` emits fused and split graphs side by side
   (reusing fused verification target forwards when `--packed-grammar-mask` is
-  off). `--packed-grammar-mask` (requires `--speculative-schedule` set to
+  off). `--split-speculative-drafts N` defaults to `0` (the configured depth);
+  positive values require `split` or `both`, select split `W=N+1` and `D=N`,
+  omit split verifiers with `P > B*W`, and leave fused graphs at full depth.
+  Split storage and grammar buffers use the selected geometry.
+  `--packed-grammar-mask` (requires `--speculative-schedule` set to
   `split` or `both`) adds the shared host-mapped `packed_grammar_drafts` output
   buffer (`int32[max_split_batch, draft_tokens]`, excluded from graph upload
   inputs) and the shared zero-initialized device buffer `packed_grammar_mask`

@@ -630,6 +630,17 @@ def _split_proposal_storage_bytes(
     return total
 
 
+def _split_packed_shapes(
+    packed_shapes: tuple[tuple[int, int], ...],
+    split_draft_tokens: int,
+) -> tuple[tuple[int, int], ...]:
+    """Filter split verification geometry only for an explicitly shallow draft depth."""
+    if not split_draft_tokens:
+        return tuple(packed_shapes)
+    width = split_draft_tokens + 1
+    return tuple((batch, packed) for batch, packed in packed_shapes if packed <= batch * width)
+
+
 def split_speculative_storage_bytes(
     *,
     world_size: int | None,
@@ -660,19 +671,12 @@ def split_speculative_storage_bytes(
     logical_width = split_draft_tokens + 1 if split_draft_tokens else configured_width
     from ignition.components.capacity import packed_speculative_shapes
 
-    def legal_split_shapes(shapes):
-        if not split_draft_tokens:
-            return shapes
-        return tuple(
-            (batch, packed) for batch, packed in shapes
-            if packed <= batch * logical_width
-        )
-
     vocab = text["vocab_size"]
     effective_world = world_size if (world_size is not None and world_size > 0) else 1
-    wide_shapes = legal_split_shapes(packed_speculative_shapes(
-        max_concurrency, configured_width, token_capacity, graph_budget,
-    ))
+    wide_shapes = _split_packed_shapes(
+        packed_speculative_shapes(max_concurrency, configured_width, token_capacity, graph_budget),
+        split_draft_tokens,
+    )
     wide_max_batch = max((batch for batch, _ in wide_shapes), default=0)
     wide_vp = vocabulary_parallel_sampling and not dp_ep and effective_world > 1
     wide_vocab_shard = (
@@ -686,12 +690,15 @@ def split_speculative_storage_bytes(
     ) if wide_shapes or not split_draft_tokens else 0
     narrow_max_batch = 0
     if dp_ep and dp_ep_narrow_max_fleet_concurrency > 0:
-        narrow_shapes = legal_split_shapes(narrow_packed_speculative_shapes(
-            dp_ep_narrow_max_fleet_concurrency,
-            configured_width,
-            token_capacity,
-            graph_budget,
-        ))
+        narrow_shapes = _split_packed_shapes(
+            narrow_packed_speculative_shapes(
+                dp_ep_narrow_max_fleet_concurrency,
+                configured_width,
+                token_capacity,
+                graph_budget,
+            ),
+            split_draft_tokens,
+        )
         narrow_max_batch = max((batch for batch, _ in narrow_shapes), default=0)
         narrow_vp = narrow_vocabulary_parallel_sampling and effective_world > 1
         narrow_vocab_shard = (

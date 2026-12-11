@@ -154,7 +154,6 @@ class DeepSeek41Parameters(RecipeParameters):
         metavar="N",
         value_type=int,
         scope=ParameterScope.COMBINE,
-        repro_always=True,
         requires_speculation=True,
         default_label="full draft depth",
         help="export split packed speculative graphs with a uniform shallow draft depth N"
@@ -363,6 +362,8 @@ class DeepSeek41Parameters(RecipeParameters):
                 f"--split-speculative-drafts ({self.split_speculative_drafts}) cannot exceed"
                 f" configured draft_tokens ({configured})"
             )
+        if self.split_speculative_drafts and self.speculative_schedule == "fused":
+            return "--split-speculative-drafts requires --speculative-schedule split or both"
         return None
 
     def __post_init__(self):

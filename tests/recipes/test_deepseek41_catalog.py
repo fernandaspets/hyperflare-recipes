@@ -639,8 +639,7 @@ def test_split_schedule_and_packed_grammar_parameter_contracts(tmp_path):
     assert "packed_grammar_mask" not in default_manifest
     assert all("split speculative drafts" not in part for part in base.status_parts(ctx))
     default_repro = base.reproduction_args(ctx)
-    split_flag = default_repro.index("--split-speculative-drafts")
-    assert default_repro[split_flag + 1] == "0"
+    assert "--split-speculative-drafts" not in default_repro
 
     enabled = replace(
         base,
@@ -676,10 +675,16 @@ def test_split_schedule_and_packed_grammar_parameter_contracts(tmp_path):
             replace(base, split_speculative_drafts=invalid_depth)
     with pytest.raises(ValueError, match="cannot exceed configured draft_tokens"):
         replace(base, split_speculative_drafts=base.speculation.draft_tokens + 1)
+    with pytest.raises(ValueError, match="requires --speculative-schedule split or both"):
+        replace(base, split_speculative_drafts=3)
     invalid_validate = replace(base)
     object.__setattr__(invalid_validate, "split_speculative_drafts", -1)
     with pytest.raises(UsageError, match="--split-speculative-drafts must be a non-negative integer"):
         invalid_validate.validate(ctx)
+    inert_validate = replace(base)
+    object.__setattr__(inert_validate, "split_speculative_drafts", 3)
+    with pytest.raises(UsageError, match="requires --speculative-schedule split or both"):
+        inert_validate.validate(ctx)
     with pytest.raises(TypeError, match="packed_grammar_mask"):
         replace(base, speculative_schedule="split", packed_grammar_mask=1)
     with pytest.raises(ValueError, match="--packed-grammar-mask requires"):
@@ -702,6 +707,12 @@ def test_split_schedule_and_packed_grammar_parameter_contracts(tmp_path):
     setattr(bad_args, EXPLICIT_FLAGS_ATTR, {"packed_grammar_mask": "--packed-grammar-mask"})
     with pytest.raises(UsageError, match="--packed-grammar-mask requires"):
         base.resolve(bad_args, None, "deepseek-v4.1-flash", ctx)
+
+    plain_args = SimpleNamespace(no_mtp=True)
+    setattr(plain_args, EXPLICIT_FLAGS_ATTR, {"no_mtp": "--no-mtp"})
+    plain = base.resolve(plain_args, None, "deepseek-v4.1-flash", ctx)
+    assert plain.speculation is None
+    assert "--split-speculative-drafts" not in plain.reproduction_args(ctx)
 
     no_mtp_args = SimpleNamespace(no_mtp=True, speculative_schedule="split")
     setattr(no_mtp_args, EXPLICIT_FLAGS_ATTR, {"no_mtp": "--no-mtp", "speculative_schedule": "--speculative-schedule"})
