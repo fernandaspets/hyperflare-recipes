@@ -128,12 +128,47 @@ def test_supports_fused_mxfp8_wo_eligibility_matrix(monkeypatch):
     # Reset to SM120 for negative cases.
     _patch_cuda_arch(monkeypatch, capability=(12, 0))
 
-    # Non-prefill modes remain unfused.
-    for mode in ("decode", "verify", "draft"):
-        assert not ds_attention._supports_fused_mxfp8_wo(
+    # Wide-head (64H) decode and verify execute in single-pass extend mode above 24 tokens
+    # and enable fused MXFP8 WO strictly above 32 tokens.
+    for mode in ("decode", "verify"):
+        assert ds_attention._supports_fused_mxfp8_wo(
             mode=mode, mla_tokens=64, heads=64,
             output_weight=w_h64, angles=split_angles, device=cuda0,
         )
+        assert ds_attention._supports_fused_mxfp8_wo(
+            mode=mode, mla_tokens=33, heads=64,
+            output_weight=w_h64, angles=split_angles, device=cuda0,
+        )
+        for tokens in (1, 16, 24, 32):
+            assert not ds_attention._supports_fused_mxfp8_wo(
+                mode=mode, mla_tokens=tokens, heads=64,
+                output_weight=w_h64, angles=split_angles, device=cuda0,
+            )
+
+    # Narrow-head (16H) decode stays unfused; verify enables fusion starting at 128 tokens.
+    for tokens in (64, 128, 256):
+        assert not ds_attention._supports_fused_mxfp8_wo(
+            mode="decode", mla_tokens=tokens, heads=16,
+            output_weight=w_tp4, angles=split_angles, device=cuda0,
+        )
+    assert not ds_attention._supports_fused_mxfp8_wo(
+        mode="verify", mla_tokens=127, heads=16,
+        output_weight=w_tp4, angles=split_angles, device=cuda0,
+    )
+    assert ds_attention._supports_fused_mxfp8_wo(
+        mode="verify", mla_tokens=128, heads=16,
+        output_weight=w_tp4, angles=split_angles, device=cuda0,
+    )
+
+    # Draft and DFly2-indexed attention stay unfused.
+    assert not ds_attention._supports_fused_mxfp8_wo(
+        mode="draft", mla_tokens=64, heads=64,
+        output_weight=w_h64, angles=split_angles, device=cuda0,
+    )
+    assert not ds_attention._supports_fused_mxfp8_wo(
+        mode="verify", mla_tokens=64, heads=64,
+        output_weight=w_h64, angles=split_angles, device=cuda0, dfly_indexed=True,
+    )
 
     # Small M <= 32 stays on unfused a16_tc_gemv path.
     for tokens in (1, 16, 32):
@@ -183,6 +218,32 @@ def test_supports_fused_mxfp8_wo_eligibility_matrix(monkeypatch):
         mode="prefill", mla_tokens=64, heads=64,
         output_weight=w_h64, angles=split_angles, device=cuda0,
     )
+
+
+def test_compressed_mla_mode_cutoffs():
+    # Prefill always runs single-pass extend.
+    for heads in (16, 24, 64):
+        for tokens in (1, 16, 24, 128, 4096):
+            assert ds_attention._compressed_mla_mode(mode="prefill", mla_tokens=tokens, heads=heads) == "extend"
+
+    # Wide-head (>= 32 local query heads) switches decode and verify to extend at 24 tokens.
+    for mode in ("decode", "verify"):
+        for heads in (32, 64):
+            assert ds_attention._compressed_mla_mode(mode=mode, mla_tokens=23, heads=heads) == "decode"
+            assert ds_attention._compressed_mla_mode(mode=mode, mla_tokens=24, heads=heads) == "extend"
+            assert ds_attention._compressed_mla_mode(mode=mode, mla_tokens=512, heads=heads) == "extend"
+
+    # Narrow-head (< 32 local query heads) keeps decode in decode mode and switches verify at 128 tokens.
+    for heads in (16, 24):
+        for tokens in (1, 24, 64, 128, 512):
+            assert ds_attention._compressed_mla_mode(mode="decode", mla_tokens=tokens, heads=heads) == "decode"
+        assert ds_attention._compressed_mla_mode(mode="verify", mla_tokens=127, heads=heads) == "decode"
+        assert ds_attention._compressed_mla_mode(mode="verify", mla_tokens=128, heads=heads) == "extend"
+
+    # Draft stays in decode mode across widths and head counts.
+    for heads in (16, 64):
+        for tokens in (1, 24, 64, 128, 512):
+            assert ds_attention._compressed_mla_mode(mode="draft", mla_tokens=tokens, heads=heads) == "decode"
 
 
 def test_functional_fused_mxfp8_wo_fx_graph_elides_bf16_attended_buffer(monkeypatch):
