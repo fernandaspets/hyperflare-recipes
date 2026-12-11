@@ -42,13 +42,17 @@ def fixture(cls,alias,limited):
     if alias=='q_shift':workspace['safe_draft_probs']=rawq[32:32+q.numel()].view_as(q)
     if alias=='p_shift':workspace['safe_target_probs']=rawp[32:32+p.numel()].view_as(p)
     op=cls(qview,ids,pview,state,slots,epochs,live,rng=rng,token_limits=lengths,workspace=workspace)
+    has_safe_probs = 'safe_draft_probs' in op.layout and 'safe_target_probs' in op.layout
     def restore():
         rawq.zero_();rawp.zero_();qview.copy_(q);pview.copy_(p)
         if alias=='disjoint':
-            op.safe_draft_probs.fill_(float('nan'));op.safe_target_probs.fill_(float('nan'))
+            targets = (op.safe_draft_probs, op.safe_target_probs) if has_safe_probs else (
+                workspace['safe_draft_probs'], workspace['safe_target_probs'])
+            for buf in targets:
+                buf.fill_(float('nan'))
         for tensor in vars(op.output).values():tensor.fill_(0)
     def snapshot():
-        return [x.cpu().clone()for x in (op.safe_draft_probs,op.safe_target_probs,op.safe_ids,
+        return [x.cpu().clone()for x in (op.safe_ids,
             *vars(op.output).values(),qview,pview,*vars(rng).values(),*vars(state).values())]
     restore();op.prepare();restore();op();torch.cuda.synchronize();eager=snapshot()
     def forward():op()
@@ -65,7 +69,12 @@ def fixture(cls,alias,limited):
             assert torch.cuda.memory_stats()['allocation.all.allocated']==allocated
             results.append(snapshot())
     finally:worker.close();graph.reset()
-    if cls is PreparedStochasticVerification and alias=='disjoint':assert all(m.snapshot is None for m in op.probability_masks)
+    if cls is PreparedStochasticVerification:
+        assert not has_safe_probs
+        assert not hasattr(op, 'safe_draft_probs') and not hasattr(op, 'safe_target_probs')
+        assert op.probability_masks == ()
+        if alias == 'disjoint':
+            assert workspace['safe_draft_probs'].isnan().all() and workspace['safe_target_probs'].isnan().all()
     return eager,results
 
 
@@ -73,7 +82,9 @@ def fixture(cls,alias,limited):
 @pytest.mark.parametrize('alias',['disjoint','q_into_p','p_into_q','cross','q_shift','p_shift'])
 def test_probability_writes_preserve_reference_aliases(alias,limited):
     torch._dynamo.reset()
-    expected=fixture(FunctionalVerificationReference,alias,limited)
+    # Direct CUDA verification reads qview and pview without writing safe probability buffers,
+    # so every aliased workspace input must match the unaliased reference oracle and leave inputs intact.
+    expected=fixture(FunctionalVerificationReference,'disjoint',limited)
     actual=fixture(PreparedStochasticVerification,alias,limited)
     for a,b in zip([expected[0],*expected[1]],[actual[0],*actual[1]],strict=True):
         for x,y in zip(a,b,strict=True):
