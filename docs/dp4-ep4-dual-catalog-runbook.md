@@ -4,7 +4,7 @@ End-to-end runbook to clone, build, export, inspect, serve, and benchmark the **
 
 > **Supersedes `dp4-ep4-dual-catalog-20261211`:** This **`dp4-ep4-dual-catalog-20261211-v2`** snapshot supersedes the earlier unverified `dp4-ep4-dual-catalog-20261211` branches (`hyperflare-inference` `4bc9823c`, `hyperflare-recipes` `ed9932bc`, `flashinfer` `faa53985`). Exporting `C512` on the earlier snapshot stopped during graph-catalog construction at `128` requests/rank because `PreparedCausalPrefixAllocation` was capped at `64`. This snapshot includes the capacity-`512` lift plus the non-TP16 IPC-slab `PCIeDmaAllReduce` counter fix, batched packed-grammar split-verifier draft-stride fix, and DP-EP Wide-cancel fleet-metric flush, and has been exported and served end to end through `C512` on 4× RTX PRO 6000 Blackwell at `240 W`.
 >
-> **Measurement scope & status (11 Dec 2026, ~18:40 UTC):** All numbers below are **Hyperflare (`flare`)** measurements built from the pinned serving commit below (`ddd1ae1f90544c4e96e4c600afa7e36d9a937bcb`). The full `C1–C512 × 0–128k` extended community benchmark sweep (`49/50` cells + `8k–128k` prefill scouts) and the `C512` warm multi-turn replay point (`8,182.0 tok/s`) are complete and recorded in [Section 9](#9-measured-benchmarks-hyperflare-only). The remaining warm multi-turn replay concurrency rungs (`C1`, `C4–C256`) and the unmodified `lil-bench --profile standard` run are currently in progress and will be added in a doc-only update to `hyperflare-recipes` (leaving all pinned code commit and tree SHAs unchanged).
+> **Measurement scope (11 Dec 2026):** All numbers below are **Hyperflare (`flare`)** measurements built from the pinned serving commit below (`ddd1ae1f90544c4e96e4c600afa7e36d9a937bcb`). All three benchmark suites in [Section 9](#9-measured-benchmarks-hyperflare-only) are complete on the verified `C512` core: the extended `C1–C512 × 0–128k` community benchmark sweep (`49/50` cells + `8k–128k` prefill scouts, peaking at `7,442.9 tok/s` at `C512`, `ctx = 0`), the full `9/9`-rung warm multi-turn real-trace replay ladder (`C1–C512`, `0` failed turns, peaking at `8,182.0 tok/s` at `C512`), and the unmodified `lil-bench --profile standard` (`standard/1`) run (`11/11` measurements, `0` failed cells). All pinned code commit and tree SHAs across all three repositories remain unchanged.
 
 ## 1. Snapshot Branches and Pinned SHAs (11 Dec 2026)
 
@@ -14,7 +14,7 @@ Every repository uses the same branch name: **`dp4-ep4-dual-catalog-20261211-v2`
 |---|---|---|---|---|---|
 | [`fernandaspets/hyperflare-inference`](https://github.com/fernandaspets/hyperflare-inference/tree/dp4-ep4-dual-catalog-20261211-v2) | `dp4-ep4-dual-catalog-20261211-v2` | `d0e973feb458e1a9ed61b690a80ba6d47b621cbd` *(`HEAD~1`, exact exporter)* | `7776f485f9b1e30759ef87838b025168e2de9c12` | `ef4b69c780739b9ffdbd83069d5429ee63d8324f` | `8c50651b2687317dedc2231db56ac3cfdcc85016` (+22) |
 | [`fernandaspets/hyperflare-inference`](https://github.com/fernandaspets/hyperflare-inference/tree/dp4-ep4-dual-catalog-20261211-v2) | `dp4-ep4-dual-catalog-20261211-v2` | `ddd1ae1f90544c4e96e4c600afa7e36d9a937bcb` *(`HEAD`, serving runtime)* | `ac23e54f67d3dd7c804338a04dcd7829330a8f8d` | `ef4b69c780739b9ffdbd83069d5429ee63d8324f` | `8c50651b2687317dedc2231db56ac3cfdcc85016` (+22) |
-| [`fernandaspets/hyperflare-recipes`](https://github.com/fernandaspets/hyperflare-recipes/tree/dp4-ep4-dual-catalog-20261211-v2) | `dp4-ep4-dual-catalog-20261211-v2` | `019a0e37b8e2e9a35282b5e269d5c642b0b113b2` *(`HEAD~1`, code; `HEAD` adds only this file)* | `aee4f30b10997398ff9237863172246d2663c8b2` | `736d766dabea54877cd455f96f8af41669177765` | `0cca448a0e119d18f046511374be3aae29caba1d` (+12) |
+| [`fernandaspets/hyperflare-recipes`](https://github.com/fernandaspets/hyperflare-recipes/tree/dp4-ep4-dual-catalog-20261211-v2) | `dp4-ep4-dual-catalog-20261211-v2` | `019a0e37b8e2e9a35282b5e269d5c642b0b113b2` *(`HEAD~2`, code; `HEAD~2..HEAD` touch only this file)* | `aee4f30b10997398ff9237863172246d2663c8b2` | `736d766dabea54877cd455f96f8af41669177765` | `0cca448a0e119d18f046511374be3aae29caba1d` (+12) |
 | [`fernandaspets/flashinfer`](https://github.com/fernandaspets/flashinfer/tree/dp4-ep4-dual-catalog-20261211-v2) | `dp4-ep4-dual-catalog-20261211-v2` | `dd5c0a8c99802df5589e75b8860b4c3d66563310` *(`HEAD`, code)* | `dc38d2288afd45b1d03fa0c1e04bd7ce8620dedb` | `0ac499ae0a026279817e8c25667d22e69c3ed60b` | `4fccc5b6db9ac87e5b1b40e95a4da13b8889e282` (+16) |
 
 *Note on `hyperflare-inference` `HEAD~1` vs. `HEAD`:* The verified `C512` core was exported with the `HEAD~1` tree (`7776f485f9b1e30759ef87838b025168e2de9c12`), and every benchmark number in [Section 9](#9-measured-benchmarks-hyperflare-only) was served with the native `flare` binary compiled from `HEAD` (`ac23e54f67d3dd7c804338a04dcd7829330a8f8d`). The diff `HEAD~1..HEAD` touches only three runtime files (`helios/src/server/runtime.rs`, `helios/src/server/runtime/dp_ep_runtime.rs`, `helios/src/server/split_speculative.rs`, `+522/-24`); `ignition/`, `heliopause/`, `helios/src/core/`, `helios/src/execution/`, `Cargo.toml`, `Cargo.lock`, `pyproject.toml`, and `uv.lock` are byte-for-byte identical. [Section 5](#5-build-the-python-environment-flare_heliopause-and-native-flare) installs the exporter directly from `HEAD~1` (matching the verified export commit-for-commit) and builds `flare` from `HEAD`.
@@ -86,19 +86,20 @@ git clone --branch "$BRANCH" --single-branch https://github.com/fernandaspets/fl
 
 # Verify pinned commits and trees:
 #   rt HEAD~1 = exact exporter commit; rt HEAD = exact serving commit
-#   recipes HEAD~1 = code commit; recipes HEAD adds only this runbook
+#   recipes HEAD~2 = code commit; recipes HEAD~2..HEAD touch only this runbook
 test "$(git -C "$WORK/rt" rev-parse 'HEAD~1')" = "d0e973feb458e1a9ed61b690a80ba6d47b621cbd"
 test "$(git -C "$WORK/rt" rev-parse 'HEAD~1^{tree}')" = "7776f485f9b1e30759ef87838b025168e2de9c12"
 test "$(git -C "$WORK/rt" rev-parse HEAD)" = "ddd1ae1f90544c4e96e4c600afa7e36d9a937bcb"
 test "$(git -C "$WORK/rt" rev-parse 'HEAD^{tree}')" = "ac23e54f67d3dd7c804338a04dcd7829330a8f8d"
-test "$(git -C "$WORK/recipes" rev-parse 'HEAD~1')" = "019a0e37b8e2e9a35282b5e269d5c642b0b113b2"
-test "$(git -C "$WORK/recipes" rev-parse 'HEAD~1^{tree}')" = "aee4f30b10997398ff9237863172246d2663c8b2"
+test "$(git -C "$WORK/recipes" rev-parse 'HEAD~2')" = "019a0e37b8e2e9a35282b5e269d5c642b0b113b2"
+test "$(git -C "$WORK/recipes" rev-parse 'HEAD~2^{tree}')" = "aee4f30b10997398ff9237863172246d2663c8b2"
+test "$(git -C "$WORK/recipes" diff --name-only 'HEAD~2..HEAD')" = "docs/dp4-ep4-dual-catalog-runbook.md"
 test "$(git -C "$WORK/fi" rev-parse HEAD)" = "dd5c0a8c99802df5589e75b8860b4c3d66563310"
 test "$(git -C "$WORK/fi" rev-parse 'HEAD^{tree}')" = "dc38d2288afd45b1d03fa0c1e04bd7ce8620dedb"
 echo "All three snapshot checkouts verified."
 ```
 
-*(Append `--depth 3` to each `git clone` if you want minimal history while keeping `HEAD~1` and the upstream merge-base intact.)*
+*(Append `--depth 4` to each `git clone` if you want minimal history while keeping `HEAD~2` and the upstream merge-base intact across all three repositories.)*
 
 ## 5. Build the Python Environment, `flare_heliopause`, and Native `flare`
 
@@ -278,7 +279,7 @@ PY
 
 ## 8. Serve with Native `flare run`
 
-Ensure `ulimit -n` is at least `8192` when serving up to `512` concurrent streaming connections. Typical cold-process startup (with weights in page cache) on the reference host is `52–56 s`.
+Ensure `ulimit -n` is at least `8192` when serving up to `512` concurrent streaming connections. Typical cold-process startup (with weights in page cache) on the reference host is `52–57 s`.
 
 ```sh
 set -euo pipefail
@@ -423,35 +424,59 @@ python llm_decode_bench.py \
 
 ### 9.2 Warm Multi-Turn Real-Trace Replay Ladder (`C1–C512`)
 
-Measured with a private multi-turn tool-calling trace replay harness (one fresh `flare` boot per rung, `90 s` steady-state measurement window after `2` warm turns per concurrency slot, replicated across slots, seed `0`, strict response validation, `240 W` cap). Because the replay corpus is private, treat this table as complementary real-workload telemetry alongside the reproducible synthetic sweep in [Section 9.1](#91-extended-llm-inference-bench-sweep-c1c512--ctx-0128k).
+Measured with a private multi-turn tool-calling trace replay harness (one fresh `flare` boot per rung, `90 s` steady-state measurement window after `2` warm turns per concurrency slot, replicated across slots, seed `0`, strict response validation, `240 W` cap). All `9/9` rungs exited `0` with `0` failed turns, `0` server errors, and `0` recurrences of the event-duration error. Because the replay corpus is private, treat this table as complementary real-workload telemetry alongside the reproducible synthetic sweeps in [Section 9.1](#91-extended-llm-inference-bench-sweep-c1c512--ctx-0128k) and [Section 9.3](#93-unmodified-lil-bench-standard-profile-standard1).
 
-| Concurrency (`C`) | Window Output (tok/s) | Turns Completed (`90 s`) | Failed Turns | TTFT p50 / p95 (ms) | E2E p50 / p95 (ms) | Lane Decode p50 (tok/s) | Cached Prefix | Status |
-|---:|---:|---:|---:|---|---|---:|---:|---|
-| `1` | *pending* | — | — | — | — | — | — | In progress |
-| `4` | *pending* | — | — | — | — | — | — | In progress |
-| `8` | *pending* | — | — | — | — | — | — | In progress |
-| `16` | *pending* | — | — | — | — | — | — | In progress |
-| `32` | *pending* | — | — | — | — | — | — | In progress |
-| `64` | *pending* | — | — | — | — | — | — | In progress |
-| `128` | *pending* | — | — | — | — | — | — | In progress |
-| `256` | *pending* | — | — | — | — | — | — | In progress |
-| `512` | **`8,182.0`** | `2,754` *(+495 late)* | `0` | `192.3 / 612.6` | `8,538.5 / 32,994.7` | `17.8` | `99.99%` | Complete (rc `0`) |
+| Concurrency (`C`) | Window Output (tok/s) | Turns Completed (`90 s`) | TTFT p50 / p95 (ms) | E2E p50 / p95 (ms) | Lane Decode p50 (tok/s) | KV Free at Window | Cached Prefix | Length Cuts | Schema-Invalid |
+|---:|---:|---:|---|---|---:|---:|---:|---:|---:|
+| `1` | `409.5`* | `66` *(+1 late)* | `105.6 / 291.5` | `640.8 / 4,585.2` | `459.18` | `99.8%` | `94.3%` | `0` | `0` |
+| `4` | `709.5` | `110` *(+4 late)* | `151.4 / 553.5` | `1,416.9 / 10,231.1` | `193.01` | `98.9%` | `93.9%` | `1` | `0` |
+| `8` | `764.7` | `131` *(+8 late)* | `253.9 / 1,576.8` | `2,699.2 / 14,613.6` | `115.29` | `98.0%` | `94.7%` | `1` | `0` |
+| `16` | `937.0` | `191` *(+15 late)* | `345.6 / 1,303.1` | `3,466.5 / 28,112.9` | `66.19` | `98.9%` | `92.7%` | `0` | `0` |
+| `32` | `1,358.3` | `313` *(+30 late)* | `345.1 / 1,981.2` | `3,835.9 / 27,222.4` | `49.62` | `98.3%` | `96.2%` | `0` | `0` |
+| `64` | `1,985.9` | `552` *(+58 late)* | `178.5 / 3,868.9` | `4,773.9 / 27,607.3` | `35.47` | `97.6%` | `97.5%` | `0` | `1` |
+| `128` | `4,717.2` | `1,407` *(+118 late)* | `97.5 / 286.2` | `3,564.0 / 19,649.7` | `41.85` | `79.6%` | `99.99%` | `2` | `0` |
+| `256` | **`6,532.0`** | `2,064` *(+240 late)* | `124.4 / 382.0` | `5,236.5 / 25,265.5` | `27.67` | `67.7%` | `99.97%` | `1` | `0` |
+| `512` | **`8,182.0`** | `2,754` *(+495 late)* | `192.3 / 612.6` | `8,538.5 / 32,994.7` | `17.84` | `23.3%` | `99.99%` | `0` | `1` |
 
-Additional `C = 512` rung details: fresh-boot startup `55 s`; warm-up completed `4,720` turns in `1,161.0 s`; KV pool free immediately before the `90 s` measurement window was `23.3%` (`105,543 / 453,744` pages); `4,339` tool calls in the window (`1` schema-invalid); `0` length cuts.
+*\*At `C = 1`, the `409.5 tok/s` figure (`459.18 tok/s` median lane decode) reflects the active non-length-cut multi-turn trace mix inside a single `90 s` window, so it does not compare directly with the synthetic `C = 1`, `ctx = 0` cell in [Section 9.1](#91-extended-llm-inference-bench-sweep-c1c512--ctx-0128k) (`316.4 tok/s`).*
+
+Additional ladder details (`453,744` total KV pages across the 4 ranks; `0` failed turns across `7,588` completed window turns, `2` schema-invalid out of `11,026` tool calls, and `5` length cuts):
+- Warm-up and KV-pool observations: `C = 1` through `C = 64` executed `2` to `128` warm turns (`1.8`–`52.6 s`, `97.6%`–`99.8%` KV pages free before the window); `C = 128` warmed `1,180` turns in `479.0 s` (`361,307 / 453,744` KV pages free, `1,895` tool calls, `0` schema-invalid); `C = 256` warmed `2,360` turns in `757.3 s` (`307,159 / 453,744` KV pages free, `2,877` tool calls, `0` schema-invalid); and `C = 512` warmed `4,720` turns in `1,161.0 s` (`55 s` cold-process boot, `105,543 / 453,744` KV pages free, `4,339` tool calls, `1` schema-invalid, `0` length cuts).
 
 ### 9.3 Unmodified `lil-bench` Standard Profile (`standard/1`)
 
-To run the unmodified standardized profile (`C = 1, 8, 16` at `0 / 64k / 128k`, plus standalone prefill at `32k / 128k`) locally without uploading results:
+Run on a fresh boot of the same `ddd1ae1f` `flare` binary (`56.5 s` cold-process startup, GPUs `0–3` at `240 W`) using unmodified `lil-bench` `1.7.1` (`standard/1`, expanding to `--concurrency 1,8,16 --contexts 0,65536,131072 --duration 30.0 --max-tokens 2048 --standalone-prefill --prefill-contexts 32768,131072 --prefill-duration 20.0 --dp-size 4`). Completed with status **`complete`**, benchmark exit `0`, **`0` failed cells**, and clean server exit `0` (`--no-upload`, nothing uploaded):
 
 ```sh
 lil-bench --url http://127.0.0.1:8011 --profile standard --no-upload --server-log "$WORK/flare-dual-run.log"
 ```
 
-*Results for unmodified `lil-bench --profile standard` on this snapshot build are pending and will be appended once completed.*
+#### Standalone Prefill (Cold)
+
+| Prompt Length | Throughput (tok/s) | TTFT (s) |
+|---:|---:|---:|
+| `32k` | **`21,151`** *(server Prometheus `flare_gpu_prefill`: `21,456`)* | `1.549` |
+| `128k` | **`20,246`** | `6.474` |
+
+#### Decode (`30 s` Cells, Warmed Prefix)
+
+| Concurrency (`C`) | Context | Aggregate (tok/s) | Per-User (tok/s) | TTFT p50 (ms) | Mean Spec Accept | Status |
+|---:|---:|---:|---:|---:|---:|---|
+| `1` | `0` | **`302.3`** | `302.3` | `2` | `2.30` | `ok` |
+| `1` | `64k` | `295.1` | `295.1` | `5` | `2.24` | `ok` |
+| `1` | `128k` | `288.0` | `288.0` | `8` | `2.20` | `ok` |
+| `8` | `0` | **`965.6`** | `120.7` | `14` | `2.20` | `ok` |
+| `8` | `64k` | `966.0` | `120.8` | `15` | `2.21` | `ok` |
+| `8` | `128k` | `946.6` | `118.3` | `19` | `2.17` | `ok` |
+| `16` | `0` | **`1,382.4`** | `86.4` | `18` | `2.25` | `ok` |
+| `16` | `64k` | `1,326.9` | `82.9` | `42` | `2.19` | `ok` |
+| `16` | `128k` | `1,316.9` | `82.3` | `67` | `2.19` | `ok` |
+
+*Environment notes:* Decode TTFTs at `64k`/`128k` are low because `lil-bench` warms the context prefix before each decode cell. Because `flare` ran as a bare host process (outside Docker) and the benchmark venv had no NVML binding, `lil-bench` skipped `p2pmark`, reported `the Flare image is unknown (no container)` and `the server's GPUs are unknown`, and marked `integrity` unverified; every cell reported throttle verdict `power_capped`, as expected under the `240 W` power limit.
 
 ## 10. Known Issues & Caveats
 
-- **Intermittent `invalid speculative CUDA event duration` worker exit:** `Event::elapsed_ns` (`helios/src/cuda.rs:1460-1472`) returns an error whenever `cuEventElapsedTime` yields a non-finite or `<= 0.0` millisecond interval, and its caller (`helios/src/execution/transport.rs:1797-1803`) stores that error in `self.poison` and terminates the native worker. One boot of `ddd1ae1f` hit this intermittently during the `C = 1`, `64k` cell (exiting with status `1`); the subsequent boot completed the full `49`-cell `C1–C512 × 0–128k` sweep (including `C = 1`, `64k` at `320.8 tok/s`) and the `C = 512` real-trace rung with zero recurrences. A fix to avoid poisoning the worker on a degenerate timing sample is tracked separately.
+- **Intermittent `invalid speculative CUDA event duration` worker exit:** `Event::elapsed_ns` (`helios/src/cuda.rs:1460-1472`) returns an error whenever `cuEventElapsedTime` yields a non-finite or `<= 0.0` millisecond interval, and its caller (`helios/src/execution/transport.rs:1797-1803`) stores that error in `self.poison` and terminates the native worker. One boot of `ddd1ae1f` hit this once during the `C = 1`, `64k` cell (exiting with status `1`); the subsequent `11` consecutive full benchmark boots — the `49`-cell `C1–C512 × 0–128k` sweep (including `C = 1`, `64k` at `320.8 tok/s`), all `9` rungs (`C1–C512`) of the real-trace replay ladder, and the unmodified `lil-bench --profile standard` run — completed with zero recurrences. A fix to avoid poisoning the worker on a degenerate timing sample is in progress.
 - **Benchmark exact-loop guard at `C = 128`, `128k`:** In [Section 9.1](#91-extended-llm-inference-bench-sweep-c1c512--ctx-0128k), stream 7 triggered `llm_decode_bench.py`'s repetition detector (`70` cycles of a `62`-character phrase: `" answers. Provide the questions too. Need answers. Tell me the"`), marking that single cell invalid (`loop_detected_during_measurement`). The server reported no error and proceeded normally through `C = 256` (`128k`) and `C = 512` (`64k`).
 - **Minor non-functional differences on the published snapshot branches vs. the exact build checkout:**
   - `hyperflare-inference` `d0e973fe` (`7776f485f9b1e30759ef87838b025168e2de9c12`) and `ddd1ae1f` (`ac23e54f67d3dd7c804338a04dcd7829330a8f8d`) are byte-for-byte identical to the exporter and serving trees run on the host.
