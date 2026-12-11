@@ -295,16 +295,15 @@ class PreparedParallelDraftRound:
             and o.collectives.get("runtime") is None
             and o.collectives.get("vocabulary_runtime") is None
         )
-        compact_supported = (
-            _supports_compact_logits(forwards.decoder)
-            if self.vocabulary_parallel
-            else _supports_local_compact_logits(forwards.decoder)
-        )
         self.use_compact_target_logits = (
             (self.vocabulary_parallel or local_full_vocab)
             and not proposal_only
             and tokens < b * w
-            and compact_supported
+            and (
+                _supports_compact_logits(forwards.decoder)
+                if self.vocabulary_parallel
+                else _supports_local_compact_logits(forwards.decoder)
+            )
         )
         self.decoder = None if proposal_only else forwards.decoder(
             o.weights,

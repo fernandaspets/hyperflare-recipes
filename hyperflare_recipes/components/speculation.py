@@ -1808,13 +1808,27 @@ class PreparedStochasticVerification:
             else:
                 safe_draft_probs, safe_target_probs = draft_source, target_source
         elif self.compact_target:
-            if disjoint or functional:
-                self.probability_masks[0].run_disjoint(draft_source, scratch["safe_draft_probs"],
-                    out.valid, token_limits, dummy)
+            mask_draft_inplace_cpu = (
+                draft_source.device.type != "cuda"
+                and (self.inplace_mask or (consume_inputs and (disjoint or functional)))
+                and (self.inplace_mask or "safe_draft_probs" not in scratch)
+            )
+            if mask_draft_inplace_cpu:
+                if width > 1:
+                    draft_source.copy_(torch.where(out.valid[:, None, None], draft_probs, cpu_dummy))
+                safe_draft_probs = draft_source
+            elif "safe_draft_probs" in scratch:
+                if disjoint or functional:
+                    self.probability_masks[0].run_disjoint(draft_source, scratch["safe_draft_probs"],
+                        out.valid, token_limits, dummy)
+                else:
+                    self.probability_masks[0].stage()
+                    self.probability_masks[0]()
+                safe_draft_probs = scratch["safe_draft_probs"]
             else:
-                self.probability_masks[0].stage()
-                self.probability_masks[0]()
-            safe_draft_probs = scratch["safe_draft_probs"]
+                raise ValueError(
+                    "compact target verification requires 'safe_draft_probs' in scratch unless masking draft probabilities in place"
+                )
             safe_target_probs = scratch["safe_target_probs"]
             if draft_source.device.type == "cuda":
                 from .probability_mask import _MASK_BLOCK
