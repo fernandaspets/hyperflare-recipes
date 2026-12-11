@@ -45,6 +45,11 @@ def supports_route_topk_ep_local() -> bool:
     return _callable_has_parameter(fused_moe.RouteTopKInvocation, "ep_world_size")
 
 
+def supports_live_tokens_mxfp8() -> bool:
+    """True when installed b12x fused_moe exports prepared_moe_mxfp8_live_out."""
+    return callable(getattr(fused_moe, "prepared_moe_mxfp8_live_out", None))
+
+
 def supports_execution_ep_local() -> bool:
     """True when installed b12x fused_moe.ExecutionCapacity accepts ep_local_world_size."""
     return _callable_has_parameter(fused_moe.ExecutionCapacity, "ep_local_world_size")
@@ -663,7 +668,7 @@ class PreparedRoutedExperts:
 
     def __call__(self, source=None, ids=None, weights=None, *, router_logits=None, selected_logits=None,
                  image_mask=None, num_valid_tokens=None, prequant_a_values=None, prequant_a_scales=None,
-                 a_scales=None):
+                 a_scales=None, live_tokens=None):
         if self.output is None:
             from b12x.moe.fused_moe import (
                 prepared_moe_mxfp8_out, prepared_moe_out, prepared_moe_prequant_out, prepared_routed_moe_out,
@@ -687,9 +692,15 @@ class PreparedRoutedExperts:
             elif getattr(self, "prequantized_input", False):
                 if a_scales is None:
                     raise ValueError("prequantized functional experts require a_scales")
-                prepared_moe_mxfp8_out(source, a_scales, weights, ids, output, scratch, self.scale_inputs, storage,
-                    self.plan.handle, True, None, None, None, None, None, False,
-                    self.precision.get("a4_prefill"))
+                live_op = getattr(fused_moe, "prepared_moe_mxfp8_live_out", None)
+                if live_tokens is not None and callable(live_op):
+                    live_op(source, a_scales, weights, ids, output, scratch, self.scale_inputs, storage,
+                        self.plan.handle, True, None, None, None, None, None, False,
+                        self.precision.get("a4_prefill"), live_tokens)
+                else:
+                    prepared_moe_mxfp8_out(source, a_scales, weights, ids, output, scratch, self.scale_inputs, storage,
+                        self.plan.handle, True, None, None, None, None, None, False,
+                        self.precision.get("a4_prefill"))
             elif a_scales is not None:
                 raise ValueError("a_scales requires prequantized MXFP8 expert preparation")
             elif prequant_a_values is not None and prequant_a_scales is not None:

@@ -3039,7 +3039,9 @@ class PreparedLayer:
             ep_vals, ep_scales, ep_ids, ep_weights = self.ep_a2a.finish_dispatch(
                 ep_pending, dependencies=(shared,)
             )
-            ep_out = self.experts(ep_vals, ep_ids, ep_weights, a_scales=ep_scales)
+            ep_live = getattr(self.ep_a2a, "ep_valid_tokens", None) if ep_scales is not None else None
+            live_kwargs = {"live_tokens": ep_live} if ep_live is not None else {}
+            ep_out = self.experts(ep_vals, ep_ids, ep_weights, a_scales=ep_scales, **live_kwargs)
             return self.ep_a2a.combine(ep_out, addend=shared, live_local=live_local)
 
         s_tok = self.ep_strip_tokens
@@ -3084,7 +3086,9 @@ class PreparedLayer:
             ep_vals, ep_scales, ep_ids, ep_weights = self.ep_a2a.finish_dispatch(
                 ep_pending, dependencies=(shared_s,)
             )
-            ep_out = self.experts(ep_vals, ep_ids, ep_weights, a_scales=ep_scales)
+            ep_live = getattr(self.ep_a2a, "ep_valid_tokens", None) if ep_scales is not None else None
+            live_kwargs = {"live_tokens": ep_live} if ep_live is not None else {}
+            ep_out = self.experts(ep_vals, ep_ids, ep_weights, a_scales=ep_scales, **live_kwargs)
             prev_out = self.ep_a2a.combine(ep_out, addend=shared_s, live_local=live_s)
             outputs.append(prev_out[:strip_len] if strip_len < s_tok else prev_out)
         return torch.cat(outputs, dim=0)
