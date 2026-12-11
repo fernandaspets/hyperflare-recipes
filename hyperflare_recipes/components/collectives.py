@@ -2705,6 +2705,7 @@ class _EpRuntimeState:
     primed_addend: set[bool] = field(default_factory=set)
     channel_token: torch.Tensor | None = None
     dummy_scale: torch.Tensor | None = None
+    dummy_valid_tokens: torch.Tensor | None = None
     live_counts: dict[int, torch.Tensor] = field(default_factory=dict)
 
 
@@ -2858,7 +2859,7 @@ def _copy_ep_dispatch_output(name: str, src: torch.Tensor, dst: torch.Tensor) ->
 
 @torch.library.custom_op(
     "flare::ep_dispatch_wait",
-    mutates_args=("token", "values_out", "scales_out", "ids_out", "weights_out"),
+    mutates_args=("token", "values_out", "scales_out", "ids_out", "weights_out", "valid_tokens_out"),
 )
 def _ep_dispatch_wait(
     live_local: torch.Tensor,
@@ -2868,6 +2869,7 @@ def _ep_dispatch_wait(
     scales_out: torch.Tensor,
     ids_out: torch.Tensor,
     weights_out: torch.Tensor,
+    valid_tokens_out: torch.Tensor,
     handle: int,
     done_ev: int,
 ) -> None:
@@ -2890,11 +2892,18 @@ def _ep_dispatch_wait(
         _copy_ep_dispatch_output("scales", res.scales, scales_out)
     _copy_ep_dispatch_output("topk_ids", res.topk_ids, ids_out)
     _copy_ep_dispatch_output("topk_weights", res.topk_weights, weights_out)
+    if getattr(op, "ep_valid_tokens", None) is not None:
+        res_valid = getattr(res, "num_valid_tokens", None)
+        if res_valid is None:
+            raise RuntimeError(
+                "EpAllToAll dispatch_wait() returned num_valid_tokens=None while ep_valid_tokens is active"
+            )
+        _copy_ep_dispatch_output("num_valid_tokens", res_valid, valid_tokens_out)
 
 
 @_ep_dispatch_wait.register_fake
 def _fake_ep_dispatch_wait(
-    live_local, token, dependencies, values_out, scales_out, ids_out, weights_out, handle, done_ev
+    live_local, token, dependencies, values_out, scales_out, ids_out, weights_out, valid_tokens_out, handle, done_ev
 ):
     pass
 
@@ -2992,6 +3001,25 @@ class PreparedEpAllToAll:
             if self._state.dummy_scale is None:
                 self._state.dummy_scale = persistent_zeros((1,), torch.uint8, self._device)
             self._dummy_scale = self._state.dummy_scale
+        raw_valid = getattr(runtime, "ep_valid_tokens", None)
+        if raw_valid is None:
+            raw_valid = getattr(runtime, "_ep_valid_tokens", None)
+        self.ep_valid_tokens: torch.Tensor | None = (
+            raw_valid
+            if (
+                isinstance(raw_valid, torch.Tensor)
+                and raw_valid.dtype == torch.int32
+                and raw_valid.shape == (1,)
+                and raw_valid.is_contiguous()
+                and raw_valid.device == self._device
+            )
+            else None
+        )
+        self._dummy_valid_tokens: torch.Tensor | None = None
+        if self.ep_valid_tokens is None:
+            if self._state.dummy_valid_tokens is None:
+                self._state.dummy_valid_tokens = persistent_zeros((1,), torch.int32, self._device)
+            self._dummy_valid_tokens = self._state.dummy_valid_tokens
         if self._state.channel_token is None:
             self._state.channel_token = persistent_zeros((1,), torch.uint8, self._device)
         self._token = self._state.channel_token
@@ -3039,6 +3067,12 @@ class PreparedEpAllToAll:
     def finish_dispatch(self, pending, *, dependencies=()):
         source, topk_ids, topk_weights, live, token = pending
         scales_arg = self.ep_scales if self.ep_scales is not None else self._dummy_scale
+        valid_arg = getattr(self, "ep_valid_tokens", None)
+        if valid_arg is None:
+            valid_arg = getattr(self, "_dummy_valid_tokens", None)
+        if valid_arg is None:
+            valid_arg = persistent_zeros((1,), torch.int32, live.device)
+            self._dummy_valid_tokens = valid_arg
         _ep_dispatch_wait(
             live,
             token,
@@ -3047,6 +3081,7 @@ class PreparedEpAllToAll:
             scales_arg,
             self.ep_topk_ids,
             self.ep_topk_weights,
+            valid_arg,
             self.handle,
             self.done_ev.handle if self.done_ev is not None else -1,
         )

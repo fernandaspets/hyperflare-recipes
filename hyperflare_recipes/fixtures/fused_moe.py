@@ -42,6 +42,11 @@ class ExpertBenchmarkInputs:
         tokens, hidden = source.shape
         live_n = benchmark_live_tokens if (benchmark_live_tokens is not None and benchmark_live_tokens < tokens) else None
         self.benchmark_live_tokens = live_n
+        self.live_tokens = (
+            torch.tensor([live_n], dtype=torch.int32, device=source.device)
+            if live_n is not None
+            else None
+        )
         route_tokens = tokens if live_n is None else live_n
         generator = torch.Generator(device="cpu").manual_seed(7919)
         fixture = torch.randn((tokens, hidden), generator=generator)
@@ -130,7 +135,7 @@ class ExpertBenchmarkInputs:
     def nbytes(self):
         tensors = (self.fixture, self.source, self.a_scales_fixture, self.a_scales, self.output, self.routes,
             *(getattr(self.router, field) for field in self.router.__dataclass_fields__),
-            self.route_weights, *self.route_inputs.values(), self.route_scores, *self.long_routes)
+            self.route_weights, self.live_tokens, *self.route_inputs.values(), self.route_scores, *self.long_routes)
         storage = {value.untyped_storage().data_ptr(): value.untyped_storage().nbytes()
                    for value in tensors if value is not None}
         return sum(storage.values())
@@ -153,6 +158,8 @@ def benchmark_call(state, *, source, experts, top_k, session, name, workspace,
                    allocate_router, router_plan, precision=None, integrated_query=None, output_template=None,
                    a_scales=None, ep_local_world_size: int = 1, ep_expert_layout: str = "interleaved",
                    benchmark_live_tokens: int | None = None):
+    from b12x.moe import fused_moe
+
     operands = benchmark_resource(session, ("moe_inputs", name),
         lambda: ExpertBenchmarkInputs(source, experts=experts.num_experts,
             top_k=top_k, allocate_router=allocate_router, router_plan=router_plan,
@@ -161,9 +168,19 @@ def benchmark_call(state, *, source, experts, top_k, session, name, workspace,
             benchmark_live_tokens=benchmark_live_tokens))
     scratch = planned_scratch(state.scratch.scratch_specs(), workspace)
     scale_kwargs = {"a_scales": operands.a_scales} if operands.a_scales is not None else {}
+    live_kwargs = (
+        {"live_tokens": operands.live_tokens}
+        if (
+            operands.live_tokens is not None
+            and operands.a_scales is not None
+            and callable(getattr(fused_moe, "prepared_moe_mxfp8_live_out", None))
+        )
+        else {}
+    )
     binding = state.bind(a=operands.source, topk_ids=operands.router.ids,
         topk_weights=operands.router.weights, output=operands.output,
-        scratch=scratch, input_scales_static=True, **(precision or {}), **operands.route_inputs, **scale_kwargs)
+        scratch=scratch, input_scales_static=True, **(precision or {}), **operands.route_inputs, **scale_kwargs,
+        **live_kwargs)
     producers = operands.producers
     call = PreparedCall(run=lambda: state.run(binding), output=operands.output,
         produce=producers[0], benchmark_producers=producers,
