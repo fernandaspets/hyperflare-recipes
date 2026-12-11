@@ -3095,6 +3095,8 @@ class PreparedLayer:
 
 
 class PreparedDecoder:
+    supports_local_compact_logits = True
+
     def __init__(self, weights, tables, scratch, metadata, pool, *, mode, runtime,
                  vocabulary_runtime, coordinator, session, name, workspace,
                  vision=None, mla_compute_mode="auto", scoring=None, vocabulary_parallel=False, examples=None,
@@ -3722,14 +3724,17 @@ class PreparedDecoder:
         self.compact_head = scratch.hidden.shape[0] > self.output_metadata.token_ids.numel()
         head_rows = self.output_metadata.token_ids.numel() if self.compact_head else scratch.hidden.shape[0]
         self.head_hidden = scratch.hidden[:head_rows]
+        dp_ep = getattr(self, "dp_ep", False)
         self.compact_logits = bool(
-            getattr(self, "_compact_logits_requested", False) and vocabulary_parallel and self.compact_head
+            getattr(self, "_compact_logits_requested", False)
+            and (vocabulary_parallel or dp_ep or (vocabulary_runtime is None and weights.shard.world_size == 1))
+            and self.compact_head
         )
         if self.compact_logits:
             local_slice = scratch.local_logits[:head_rows]
             self.head = PreparedVocabularyProjection(self.head_hidden, weights.head, local_slice,
-                local_slice, runtime=vocabulary_runtime, coordinator=coordinator, session=session,
-                name=name + ".head", row_indices=None, gather=False, workspace=workspace)
+                local_slice, runtime=None if dp_ep else vocabulary_runtime, coordinator=coordinator,
+                session=session, name=name + ".head", row_indices=None, gather=False, workspace=workspace)
             self.local_logits = local_slice
             self.head.functional(session=session, dynamic_indices=False)
             return
@@ -3737,7 +3742,6 @@ class PreparedDecoder:
         if vocabulary_parallel and self.compact_head:
             # Declare expanded local logits independently of the physical projection rows.
             head_output = scratch.logits.view(-1)[:scratch.local_logits.numel()].view_as(scratch.local_logits)
-        dp_ep = getattr(self, "dp_ep", False)
         self.head = PreparedVocabularyProjection(self.head_hidden, weights.head, scratch.local_logits[:head_rows],
             head_output, runtime=None if dp_ep else vocabulary_runtime, coordinator=coordinator,
             session=session, name=name + ".head",
