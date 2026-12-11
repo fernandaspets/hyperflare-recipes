@@ -1062,6 +1062,7 @@ class PreparedLayer:
         elif self.split_mhc:
             incoming = ((s.mlp_output, s.ffn_hc.residual, s.ffn_hc.post, s.ffn_hc.comb) if carry else (source,))
             attn_qkv_encoded = _split_mhc_qkv_encoded(weights, source, tokens, session, examples)
+            fused_attn_kwargs = {"emit_mxfp8": True} if attn_qkv_encoded is not None else {}
             split_attn_kwargs = (
                 {"emit_mxfp8": True, "emit_mxfp8_mma": True} if attn_qkv_encoded is not None else {}
             )
@@ -1075,7 +1076,7 @@ class PreparedLayer:
                 self.attn_fused_mhc = PreparedFusedMhcAllReducePostYNorm(
                     incoming, _mhc_weights(weights, "attn", "attn_norm"),
                     runtime=runtime, session=session, norm_eps=text["rms_norm_eps"],
-                    has_addend=True, release_dependents=True, **split_attn_kwargs,
+                    has_addend=True, release_dependents=True, **fused_attn_kwargs,
                 )
         else:
             incoming = ((s.mlp_output, s.ffn_hc.residual, s.ffn_hc.post, s.ffn_hc.comb) if carry else (source,))

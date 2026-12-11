@@ -636,8 +636,8 @@ class SplitLaggedMHC:
         self.stream = workspace.auxiliary_stream
         self.stream_handle = self.stream.cuda_stream
         self.experts = experts
-        self.emit_mxfp8 = bool(emit_mxfp8 or emit_mxfp8_mma)
         self.emit_mxfp8_mma = bool(emit_mxfp8_mma) and (self.hidden % 128 == 0)
+        self.emit_mxfp8 = bool(emit_mxfp8 or self.emit_mxfp8_mma)
         self._native_mxfp8_mma = False
         self.compile_post_y = bool(compile_post_y)
         register_finalizer(session, self._finalize)

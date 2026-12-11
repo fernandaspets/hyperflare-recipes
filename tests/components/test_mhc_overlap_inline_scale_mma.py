@@ -64,8 +64,12 @@ def test_split_lagged_mhc_hidden_alignment_gates_emit_mxfp8_mma(monkeypatch):
     assert op_aligned.emit_mxfp8_mma is True
 
     op_unaligned, _, _ = _make_split_mhc(monkeypatch, tokens=32, hidden=192, emit_mxfp8=False, emit_mxfp8_mma=True)
-    assert op_unaligned.emit_mxfp8 is True
+    assert op_unaligned.emit_mxfp8 is False
     assert op_unaligned.emit_mxfp8_mma is False
+
+    op_unaligned_row, _, _ = _make_split_mhc(monkeypatch, tokens=32, hidden=192, emit_mxfp8=True, emit_mxfp8_mma=True)
+    assert op_unaligned_row.emit_mxfp8 is True
+    assert op_unaligned_row.emit_mxfp8_mma is False
 
 
 @pytest.mark.parametrize("backend_supports_mma", [True, False])
@@ -142,3 +146,120 @@ def test_split_lagged_mhc_post_y_norm_return_mma_without_mxfp8(monkeypatch):
     assert out.shape == (16, 4, 256)
     assert y.shape == (16, 256)
     assert (a_vals, a_scales, a_scale_mma) == (None, None, None)
+
+
+def test_prepared_layer_fused_mhc_ar_omits_emit_mxfp8_mma(monkeypatch):
+    import inspect
+    import b12x.norm.mhc as b12x_mhc
+    from hyperflare_recipes.recipes.deepseek41 import decoder
+
+    rows = 32
+    hidden = 5120
+    monkeypatch.setattr(
+        b12x_mhc,
+        "supports_split_lagged",
+        lambda device, max_tokens, h, dtype: 1 <= int(max_tokens) <= 128,
+    )
+    monkeypatch.setattr(decoder, "_split_mhc_qkv_encoded", lambda *a, **kw: object())
+
+    split_calls = []
+    fused_calls = []
+    real_fused_sig = inspect.signature(decoder.PreparedFusedMhcAllReducePostYNorm.__init__)
+
+    class _Component:
+        plan = object()
+
+        def __init__(self, runtime=None):
+            self.runtime = runtime
+
+        def functional(self, **kwargs):
+            return self
+
+    def fake_split(*args, **kwargs):
+        split_calls.append(kwargs)
+        return _Component()
+
+    def fake_fused(*args, **kwargs):
+        real_fused_sig.bind(object(), *args, **kwargs)
+        fused_calls.append(kwargs)
+        return _Component(runtime=kwargs.get("runtime"))
+
+    class _FakeArena(decoder.ScratchArena):
+        def __init__(self):
+            self.overlap = True
+
+    for name in (
+        "PreparedMHC",
+        "PreparedAttention",
+        "UnquantizedProjection",
+        "PreparedRouter",
+        "PreparedRoutedExperts",
+        "PreparedMLP",
+        "PreparedMHCPost",
+        "ConcurrentSharedExpert",
+        "PreparedAllReduce",
+    ):
+        monkeypatch.setattr(decoder, name, lambda *a, **kw: _Component(runtime=kw.get("runtime")))
+    monkeypatch.setattr(decoder, "SplitLaggedMHC", fake_split)
+    monkeypatch.setattr(decoder, "PreparedFusedMhcAllReducePostYNorm", type(
+        "_CheckedFusedMhc",
+        (),
+        {
+            "fits": staticmethod(lambda runtime, tokens, h, dtype, device=None: True),
+            "__new__": staticmethod(lambda cls, *a, **kw: fake_fused(*a, **kw)),
+        },
+    ))
+    monkeypatch.setattr(decoder, "register_finalizer", lambda *a, **kw: None)
+
+    text = dict(
+        rms_norm_eps=1e-6,
+        hc_eps=1e-6,
+        hc_sinkhorn_iters=20,
+        scoring_func="sigmoid",
+        norm_topk_prob=True,
+        routed_scaling_factor=1.0,
+        swiglu_limit=10.0,
+    )
+    residual_weights = {
+        "hc_attn_fn": torch.empty((24, 4 * hidden), dtype=torch.float32, device="meta"),
+        "hc_attn_scale": torch.empty((3,), dtype=torch.float32, device="meta"),
+        "hc_attn_base": torch.empty((24,), dtype=torch.float32, device="meta"),
+        "attn_norm.weight": torch.empty((hidden,), dtype=torch.bfloat16, device="meta"),
+        "hc_ffn_fn": torch.empty((24, 4 * hidden), dtype=torch.float32, device="meta"),
+        "hc_ffn_scale": torch.empty((3,), dtype=torch.float32, device="meta"),
+        "hc_ffn_base": torch.empty((24,), dtype=torch.float32, device="meta"),
+        "ffn_norm.weight": torch.empty((hidden,), dtype=torch.bfloat16, device="meta"),
+    }
+    weights = SimpleNamespace(
+        engram=None,
+        attention=None,
+        residual=residual_weights,
+        experts=SimpleNamespace(
+            vision_correction=None, router=None, correction=None, experts=None, shared=None
+        ),
+    )
+    scratch = decoder.Scratch.allocate(rows, 1, 4, "meta")
+    layer = decoder.PreparedLayer(
+        3,
+        weights,
+        None,
+        scratch,
+        SimpleNamespace(token_ids=torch.empty(rows, device="meta")),
+        SimpleNamespace(config=SimpleNamespace(text=text)),
+        None,
+        shard=SimpleNamespace(world_size=4),
+        mode="decode",
+        runtime=SimpleNamespace(world_size=4, rank=0),
+        coordinator=None,
+        session=object(),
+        name="layer3",
+        workspace=_FakeArena(),
+        carry=True,
+        defer_post=True,
+    )
+    assert layer.split_mhc is True
+    assert layer.attn_fused_mhc is not None
+    assert split_calls[0]["emit_mxfp8"] is True
+    assert split_calls[0]["emit_mxfp8_mma"] is True
+    assert fused_calls[0]["emit_mxfp8"] is True
+    assert "emit_mxfp8_mma" not in fused_calls[0]
