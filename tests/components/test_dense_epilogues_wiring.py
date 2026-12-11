@@ -1614,3 +1614,81 @@ def test_prepared_fused_swiglu_down_uses_scratch_arena_and_releases_decl_refs(
         recorded_requests[0].prepare_call(SimpleNamespace(run=lambda *a, **kw: None))
     arena.release_preparation()
     assert arena.nbytes == 0
+
+@pytest.mark.parametrize("rows", [32, 128])
+def test_prepared_fused_swiglu_down_benchmark_call_and_release(monkeypatch, rows):
+    """PreparedFusedSwiGLUDown supplies a lazy shared benchmark_call and clears it on finalization."""
+    from contextlib import nullcontext
+    from ignition.preparation.scratch import ScratchArena
+
+    width, out_features = 576, 64
+    arena = ScratchArena(torch.device("cpu"), overlap=False)
+    recorded_requests = []
+    storage_calls = []
+
+    class _FakeStorage:
+        def transient(self, *, allow_pinned=False):
+            storage_calls.append(allow_pinned)
+            return nullcontext()
+
+    session = SimpleNamespace(benchmark_storage=_FakeStorage())
+    monkeypatch.setattr(
+        dense_epilogues, "declare", lambda sess, reqs: recorded_requests.extend(reqs)
+    )
+    monkeypatch.setattr(
+        dense_epilogues,
+        "register_finalizer",
+        lambda sess, cb, *, workspace=None: (
+            workspace.register_finalizer(cb)
+            if isinstance(workspace, ScratchArena)
+            else None
+        ),
+    )
+
+    gate_up = torch.zeros((rows, 2 * width), dtype=torch.bfloat16)
+    output = torch.zeros((rows, out_features), dtype=torch.bfloat16)
+    down_w = _fake_mxfp8_linear_weight(out_features, width, padded_in_features=width)
+
+    fused = dense_epilogues.PreparedFusedSwiGLUDown(
+        gate_up,
+        down_w,
+        output,
+        session=session,
+        name="prefill4096.layer0.shared.down",
+        workspace=arena,
+    )
+    request = recorded_requests[0]
+    assert callable(request.benchmark_call)
+    # The benchmark fixture factory is deferred until tuning calls benchmark_call.
+    assert fused._decl_refs[4] is None
+    assert storage_calls == []
+
+    seen = []
+    state = SimpleNamespace(run=lambda *args: seen.append(args))
+    first = request.benchmark_call(state)
+    second = request.benchmark_call(state)
+    assert storage_calls == [True]
+    first.run()
+    second.run()
+    assert seen[0][0] is seen[1][0]
+    assert seen[0][6] is seen[1][6]
+    assert seen[0][0].data_ptr() != gate_up.data_ptr()
+    assert seen[0][6].data_ptr() != output.data_ptr()
+    assert first.output is seen[0][6]
+    assert torch.isfinite(seen[0][0]).all()
+    assert arena in first.owners
+
+    original = seen[0][0].clone()
+    seen[0][0].zero_()
+    if rows % 128 != 0:
+        seen[0][3].fill_(255)
+    first.produce()
+    assert torch.equal(seen[0][0], original)
+    if rows % 128 != 0:
+        assert torch.all(seen[0][3] == 127)
+
+    arena.finalize()
+    arena.freeze()
+    assert all(ref is None for ref in fused._decl_refs)
+    with pytest.raises(RuntimeError, match="already released"):
+        request.benchmark_call(state)

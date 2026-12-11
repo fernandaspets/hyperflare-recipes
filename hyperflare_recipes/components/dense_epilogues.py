@@ -26,6 +26,7 @@ from ignition.preparation.tuning import declare, register_finalizer
 
 from hyperflare_recipes.components import sm103_projection
 from hyperflare_recipes.components.rotary import _rotate_grouped
+from hyperflare_recipes.fixtures.projection import input_factory
 
 # Measured SM120 row-count cutoffs for DenseGemmKernel tail-64 Q-RoPE.
 # Beyond these thresholds the epilogue proxy-fence and shared-memory read-modify-write
@@ -753,11 +754,11 @@ class PreparedFusedSwiGLUDown:
         )
         encoded_layout = self.encoded_layout
         rows = self.rows
-        self._decl_refs: list[object] = [gate_up, output, workspace, self.parts]
+        self._decl_refs: list[object] = [gate_up, output, workspace, self.parts, None]
         decl_refs = self._decl_refs
 
         def _prepare_call(state):
-            ref_gate_up, ref_output, ref_workspace, ref_parts = decl_refs
+            ref_gate_up, ref_output, ref_workspace, ref_parts, _ = decl_refs
             if ref_gate_up is None:
                 raise RuntimeError(
                     "fused SwiGLU down declaration examples were already released"
@@ -785,11 +786,69 @@ class PreparedFusedSwiGLUDown:
                 ),
             )
 
-        declare(session, (self.plan.request(name=name, prepare_call=_prepare_call),))
+        def _benchmark_call(state):
+            ref_gate_up, ref_output, ref_workspace, ref_parts, inputs = decl_refs
+            if ref_gate_up is None:
+                raise RuntimeError(
+                    "fused SwiGLU down declaration examples were already released"
+                )
+            if inputs is None:
+                inputs = input_factory(
+                    ref_gate_up,
+                    ref_output,
+                    storage=getattr(session, "benchmark_storage", None),
+                    session=session,
+                )
+                decl_refs[4] = inputs
+            operands = inputs()
+            active_bases = _mxfp8_bases_from_workspace(
+                ref_workspace, encoded_layout, rows, device
+            )
+            if rows % 128 != 0 and device.type != "meta":
+                scale_mma = active_bases[2]
+
+                def produce():
+                    operands.produce()
+                    # Restore UE8M0 1.0 in padded rows so sentinel-primed scratch
+                    # cannot introduce NaN scales when rows is not a multiple of 128.
+                    scale_mma.fill_(127)
+            else:
+                produce = operands.produce
+            return PreparedCall(
+                run=lambda: state.run(
+                    operands.source,
+                    active_bases[0],
+                    active_bases[1],
+                    active_bases[2],
+                    ref_parts[0],
+                    ref_parts[1],
+                    operands.output,
+                ),
+                produce=produce,
+                output=operands.output,
+                owners=(
+                    operands,
+                    *active_bases,
+                    ref_parts[0],
+                    ref_parts[1],
+                    *prime_owners(ref_workspace),
+                ),
+            )
+
+        declare(
+            session,
+            (
+                self.plan.request(
+                    name=name,
+                    prepare_call=_prepare_call,
+                    benchmark_call=_benchmark_call,
+                ),
+            ),
+        )
         self.output_layout = None
 
         def _finalize_preparation() -> None:
-            decl_refs[:] = [None, None, None, None]
+            decl_refs[:] = [None] * len(decl_refs)
             if self.output is None:
                 self.encoded_bases = None
                 self.workspace = None
@@ -819,7 +878,7 @@ class PreparedFusedSwiGLUDown:
         return self
 
     def _finalize_functional(self) -> None:
-        self._decl_refs[:] = [None, None, None, None]
+        self._decl_refs[:] = [None] * len(self._decl_refs)
         self.encoded_bases = None
         self.workspace = None
         self.preparation_arena = None
