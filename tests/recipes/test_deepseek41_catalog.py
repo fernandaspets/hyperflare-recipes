@@ -454,8 +454,9 @@ def test_uniform_split_depth_preserves_fused_geometry_and_filters_split_shapes(
         )
 
 
+@pytest.mark.parametrize("schedule", ["split", "both"])
 @pytest.mark.parametrize("split_drafts", [0, 3])
-def test_dfly2_split_only_prepares_resolved_depth(register_catalog, split_drafts):
+def test_dfly2_split_prepares_resolved_depth(register_catalog, split_drafts, schedule):
     depth = split_drafts or 5
     config = SimpleNamespace(
         dspark=True,
@@ -464,7 +465,7 @@ def test_dfly2_split_only_prepares_resolved_depth(register_catalog, split_drafts
         request_capacity=4,
         draft_tokens=5,
         split_speculative_drafts=split_drafts,
-        speculative_schedule="split",
+        speculative_schedule=schedule,
         packed_grammar_mask=False,
         speculative_widths=(1, 2, 3, 4, 5, 6),
         speculative_shapes=((4, 1),),
@@ -472,7 +473,14 @@ def test_dfly2_split_only_prepares_resolved_depth(register_catalog, split_drafts
     )
     records, _, storage, constructed, _ = register_catalog(config)
     sources = [round_ for round_ in constructed if round_.options.get("proposal_only")]
-    assert {(round_.batch, round_.width) for round_ in sources} == {(4, depth + 1)}
+    expected_source_widths = {depth + 1}
+    if schedule == "both" and split_drafts:
+        expected_source_widths.add(config.draft_tokens + 1)
+    assert {(round_.batch, round_.width) for round_ in sources} == {
+        (4, width) for width in expected_source_widths
+    }
+    fused = [record for record in records if record[0].startswith("packed-speculative")]
+    assert len(fused) == (2 if schedule == "both" else 0)
     proposals = [(n, s) for n, _, s in records if n.startswith("packed-proposal")]
     verifiers = [(n, s) for n, _, s in records if n.startswith("packed-verify")]
     assert len(proposals) == 1

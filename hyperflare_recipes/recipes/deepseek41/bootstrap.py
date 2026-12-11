@@ -959,14 +959,19 @@ def _prepare_speculation_catalog(
         packed_batches = set(plan.proposal_batches)
         proposals = {}
         if config.is_dfly2:
-            for batch, depth in sorted(proposal_shapes(config.max_active, config.draft_tokens), reverse=True):
-                if batch not in packed_batches:
-                    continue
-                if split_draft_tokens:
-                    if depth not in plan.proposal_depths_by_batch.get(batch, ()):
-                        continue
-                elif not plan.emit_fused and depth != config.draft_tokens:
-                    continue
+            if split_draft_tokens:
+                proposal_depths = tuple(
+                    (batch, depth)
+                    for batch in plan.proposal_batches
+                    for depth in plan.proposal_depths_by_batch[batch]
+                )
+            else:
+                proposal_depths = tuple(
+                    (batch, depth)
+                    for batch, depth in proposal_shapes(config.max_active, config.draft_tokens)
+                    if batch in packed_batches and (plan.emit_fused or depth == config.draft_tokens)
+                )
+            for batch, depth in sorted(proposal_depths, reverse=True):
                 name = f"{name_prefix}proposal{batch}x{depth + 1}"
                 source = PreparedParallelDraftRound(speculation, batch, depth + 1, name,
                     proposal_only=True)
