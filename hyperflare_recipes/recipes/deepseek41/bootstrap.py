@@ -82,6 +82,7 @@ from .attention import HIERARCHICAL_INDEXER_QUERY_ROWS, INDEXER_QUERY_ROWS
 from .config import (
     DFly2Config,
     EP_NUM_BANKS,
+    _split_packed_shapes,
     narrow_batch_capacities,
     narrow_packed_speculative_shapes,
     narrow_pcie_all_reduce_tokens as _narrow_pcie_all_reduce_tokens,
@@ -289,6 +290,10 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.speculative_schedule
 
     @property
+    def split_speculative_drafts(self) -> int:
+        return self.parameters.split_speculative_drafts
+
+    @property
     def packed_grammar_mask(self) -> bool:
         return self.parameters.packed_grammar_mask
 
@@ -392,6 +397,15 @@ class PreparationConfig(BasePreparationConfig):
             raise ValueError("tiered_moe_offload cannot accompany row_shard_prefill")
         if self.speculative_schedule not in ("fused", "split", "both"):
             raise ValueError("speculative_schedule must be 'fused', 'split', or 'both'")
+        if type(self.split_speculative_drafts) is not int or self.split_speculative_drafts < 0:
+            raise ValueError("--split-speculative-drafts must be a non-negative integer")
+        if self.split_speculative_drafts > self.draft_tokens:
+            raise ValueError(
+                f"--split-speculative-drafts ({self.split_speculative_drafts}) cannot exceed"
+                f" configured draft_tokens ({self.draft_tokens})"
+            )
+        if self.split_speculative_drafts and self.speculative_schedule == "fused":
+            raise ValueError("--split-speculative-drafts requires --speculative-schedule split or both")
         if type(self.packed_grammar_mask) is not bool:
             raise TypeError("packed_grammar_mask must be a boolean")
         if self.speculative_schedule != "fused" and not drafting:
@@ -700,18 +714,16 @@ class _SpeculativePackedSchedule:
     emit_fused: bool
     emit_split: bool
     sorted_packed: tuple[tuple[int, int], ...]
+    split_packed: tuple[tuple[int, int], ...]
     proposal_batches: tuple[int, ...]
+    split_proposal_batches: tuple[int, ...]
     proposal_depths_by_batch: dict[int, tuple[int, ...]]
 
     @property
     def graph_count(self) -> int:
-        if not self.sorted_packed:
-            return 0
-        count = 0
-        if self.emit_fused:
-            count += len(self.sorted_packed)
+        count = len(self.sorted_packed) if self.emit_fused else 0
         if self.emit_split:
-            count += len(self.proposal_batches) + len(self.sorted_packed)
+            count += len(self.split_proposal_batches) + len(self.split_packed)
         return count
 
 
@@ -721,16 +733,27 @@ def _plan_speculative_packed_schedule(
     *,
     draft_tokens: int = 0,
     is_dfly2: bool = False,
+    split_draft_tokens: int = 0,
+    split_shapes: tuple[tuple[int, int], ...] | None = None,
 ) -> _SpeculativePackedSchedule:
     """Resolve schedule flags, proposal depths, and exact graph count in one place."""
     if schedule not in ("fused", "split", "both"):
         raise ValueError("speculative_schedule must be 'fused', 'split', or 'both'")
     emit_fused = schedule in ("fused", "both")
     emit_split = schedule in ("split", "both")
-    sorted_packed = tuple(sorted(packed_shapes, key=lambda shape: (shape[1], shape[0]), reverse=True))
-    proposal_batches = tuple(sorted({batch for batch, _ in sorted_packed}, reverse=True))
+    def sort_key(shape):
+        return shape[1], shape[0]
+
+    sorted_packed = tuple(sorted(packed_shapes, key=sort_key, reverse=True))
+    if split_shapes is None:
+        split_shapes = _split_packed_shapes(sorted_packed, split_draft_tokens)
+    split_packed = tuple(sorted(split_shapes, key=sort_key, reverse=True)) if emit_split else ()
+    fused_batches = {batch for batch, _ in sorted_packed} if emit_fused else set()
+    split_proposal_batches = tuple(sorted({batch for batch, _ in split_packed}, reverse=True))
+    proposal_batches = tuple(sorted(fused_batches | set(split_proposal_batches), reverse=True))
+    split_drafts = split_draft_tokens or draft_tokens
     depths_by_batch: dict[int, tuple[int, ...]] = {}
-    if draft_tokens > 0 and sorted_packed:
+    if draft_tokens > 0 and proposal_batches:
         for batch in proposal_batches:
             depth_set: set[int] = set()
             if emit_fused:
@@ -742,14 +765,16 @@ def _plan_speculative_packed_schedule(
                         for b, packed_tokens in sorted_packed
                         if b == batch
                     )
-            if emit_split:
-                depth_set.add(draft_tokens)
+            if emit_split and batch in split_proposal_batches:
+                depth_set.add(split_drafts)
             depths_by_batch[batch] = tuple(sorted(depth_set, reverse=True))
     return _SpeculativePackedSchedule(
         emit_fused=emit_fused,
         emit_split=emit_split,
         sorted_packed=sorted_packed,
+        split_packed=split_packed,
         proposal_batches=proposal_batches,
+        split_proposal_batches=split_proposal_batches,
         proposal_depths_by_batch=depths_by_batch,
     )
 
@@ -757,9 +782,10 @@ def _plan_speculative_packed_schedule(
 def _speculative_packed_graph_count(
     packed_shapes: tuple[tuple[int, int], ...],
     schedule: str,
+    split_shapes: tuple[tuple[int, int], ...] | None = None,
 ) -> int:
     """Return the count of fused, proposal, and verification packed speculative graphs."""
-    return _plan_speculative_packed_schedule(packed_shapes, schedule).graph_count
+    return _plan_speculative_packed_schedule(packed_shapes, schedule, split_shapes=split_shapes).graph_count
 
 
 @dataclass
@@ -845,20 +871,26 @@ def _allocate_shared_split_buffers(
         state.prefix_limits = torch.zeros(slots, dtype=torch.int32, device=device)
         buffers["speculative_prefix_limits"] = state.prefix_limits
     schedule = getattr(config, "speculative_schedule", "fused")
+    split_drafts = getattr(config, "split_speculative_drafts", 0) or config.draft_tokens
     if schedule in ("split", "both") and getattr(config, "packed_grammar_mask", False):
-        max_split_batch = max(batch for batch, _ in all_packed)
-        logical_width = max(config.speculative_widths)
+        split_packed = _split_packed_shapes(
+            all_packed, getattr(config, "split_speculative_drafts", 0),
+        )
+        if not split_packed:
+            return state
+        max_split_batch = max(batch for batch, _ in split_packed)
+        logical_width = split_drafts + 1
         mask_words = requests.grammar_mask.shape[1]
         _validate_shared_packed_grammar_buffers(
             state.grammar_drafts,
             state.grammar_mask,
             max_split_batch=max_split_batch,
-            draft_tokens=config.draft_tokens,
+            draft_tokens=split_drafts,
             logical_width=logical_width,
             mask_words=mask_words,
         )
         if state.grammar_drafts is None:
-            drafts_handle = host_allocate("packed_grammar_drafts", (max_split_batch, config.draft_tokens), torch.int32)
+            drafts_handle = host_allocate("packed_grammar_drafts", (max_split_batch, split_drafts), torch.int32)
             state.grammar_drafts = drafts_handle.device_view
             # Zero-initialize to deny all tokens until the runtime stages rows for each verification replay.
             state.grammar_mask = torch.zeros((max_split_batch, logical_width, mask_words), dtype=torch.int32, device=device)
@@ -890,6 +922,8 @@ def _prepare_speculation_catalog(
     from hyperflare_recipes.components.parallel_draft import PreparedParallelDraftRound
 
     schedule = getattr(config, "speculative_schedule", "fused")
+    split_draft_tokens = getattr(config, "split_speculative_drafts", 0)
+    split_drafts = split_draft_tokens or config.draft_tokens
     packed_grammar_mask = getattr(config, "packed_grammar_mask", False)
     raw_width1 = config.speculative_shapes if speculative_shapes is None else speculative_shapes
     raw_packed = config.packed_speculative_shapes if packed_speculative_shapes is None else packed_speculative_shapes
@@ -898,6 +932,7 @@ def _prepare_speculation_catalog(
         schedule,
         draft_tokens=config.draft_tokens,
         is_dfly2=config.is_dfly2,
+        split_draft_tokens=split_draft_tokens,
     )
     shared = _allocate_shared_split_buffers(
         config,
@@ -924,11 +959,19 @@ def _prepare_speculation_catalog(
         packed_batches = set(plan.proposal_batches)
         proposals = {}
         if config.is_dfly2:
-            for batch, depth in sorted(proposal_shapes(config.max_active, config.draft_tokens), reverse=True):
-                if batch not in packed_batches:
-                    continue
-                if not plan.emit_fused and depth != config.draft_tokens:
-                    continue
+            if split_draft_tokens:
+                proposal_depths = tuple(
+                    (batch, depth)
+                    for batch in plan.proposal_batches
+                    for depth in plan.proposal_depths_by_batch[batch]
+                )
+            else:
+                proposal_depths = tuple(
+                    (batch, depth)
+                    for batch, depth in proposal_shapes(config.max_active, config.draft_tokens)
+                    if batch in packed_batches and (plan.emit_fused or depth == config.draft_tokens)
+                )
+            for batch, depth in sorted(proposal_depths, reverse=True):
                 name = f"{name_prefix}proposal{batch}x{depth + 1}"
                 source = PreparedParallelDraftRound(speculation, batch, depth + 1, name,
                     proposal_only=True)
@@ -979,12 +1022,12 @@ def _prepare_speculation_catalog(
             )
             add(name, forward, "speculative", batch, logical_width, packed_inputs,
                 enabled=True, packed_tokens=packed_tokens, draft_tokens=eff_drafts)
-    if plan.emit_split and config.draft_tokens and plan.sorted_packed:
+    if plan.emit_split and config.draft_tokens and plan.split_packed:
         from hyperflare_recipes.components.paged_batch import RotaryBatch
 
-        logical_width = max(config.speculative_widths)
-        max_split_batch = plan.proposal_batches[0]
-        sample_source = proposals[(max_split_batch, config.draft_tokens)]
+        logical_width = split_drafts + 1
+        max_split_batch = plan.split_proposal_batches[0]
+        sample_source = proposals[(max_split_batch, split_drafts)]
         vocab_shard = sample_source.probability_shape[-1]
         mass_blocks = (
             sample_source.draft_mass_shape[-1]
@@ -1005,10 +1048,10 @@ def _prepare_speculation_catalog(
         grammar_drafts = shared.grammar_drafts if packed_grammar_mask else None
         grammar_mask = shared.grammar_mask if packed_grammar_mask else None
         verify_inputs = (*packed_inputs, "packed_grammar_mask") if packed_grammar_mask else packed_inputs
-        for batch in plan.proposal_batches:
-            prop_name = f"{name_prefix}packed-proposal{batch}x{logical_width}-drafts{config.draft_tokens}"
+        for batch in plan.split_proposal_batches:
+            prop_name = f"{name_prefix}packed-proposal{batch}x{logical_width}-drafts{split_drafts}"
             prop_forward = PreparedSplitProposalRound(
-                proposals[(batch, config.draft_tokens)],
+                proposals[(batch, split_drafts)],
                 shared.prefix_limits,
                 shared.confidence.device_view,
                 split_storage,
@@ -1016,16 +1059,20 @@ def _prepare_speculation_catalog(
                 packed_grammar_drafts=None if grammar_drafts is None else grammar_drafts[:batch],
             )
             add(prop_name, prop_forward, "speculative", batch, logical_width, packed_inputs,
-                enabled=True, packed_tokens=batch, draft_tokens=config.draft_tokens,
-                confidence_width=config.draft_tokens)
-        for batch, packed_tokens in plan.sorted_packed:
+                enabled=True, packed_tokens=batch, draft_tokens=split_drafts,
+                confidence_width=split_drafts)
+        for batch, packed_tokens in plan.split_packed:
             eff_drafts = (
-                config.draft_tokens
+                split_drafts
                 if config.is_dfly2
-                else _packed_proposal_depth(batch, packed_tokens, config.draft_tokens)
+                else _packed_proposal_depth(batch, packed_tokens, split_drafts)
             )
             eff_width = eff_drafts + 1
-            target = fused_targets.get((batch, packed_tokens)) if grammar_mask is None else None
+            target = (
+                fused_targets.get((batch, packed_tokens))
+                if grammar_mask is None and split_drafts == config.draft_tokens
+                else None
+            )
             if target is None:
                 target_name = f"{name_prefix}split-verification{batch}x{eff_width}-tokens{packed_tokens}"
                 target = PreparedParallelDraftRound(speculation, batch, eff_width, target_name,
@@ -1033,7 +1080,7 @@ def _prepare_speculation_catalog(
                     reported_verification_width=logical_width,
                     packed_grammar_mask=None if grammar_mask is None else grammar_mask[:batch])
                 target.prepare()
-            verify_name = f"{name_prefix}packed-verify{batch}x{logical_width}-drafts{config.draft_tokens}-tokens{packed_tokens}"
+            verify_name = f"{name_prefix}packed-verify{batch}x{logical_width}-drafts{split_drafts}-tokens{packed_tokens}"
             verify_forward = PreparedSplitVerifyRound(
                 target,
                 shared.prefix_limits,
@@ -1042,7 +1089,7 @@ def _prepare_speculation_catalog(
                 name=verify_name,
             )
             add(verify_name, verify_forward, "speculative", batch, logical_width, verify_inputs,
-                enabled=True, packed_tokens=packed_tokens, draft_tokens=config.draft_tokens,
+                enabled=True, packed_tokens=packed_tokens, draft_tokens=split_drafts,
                 confidence_width=0)
     return shared.confidence
 
@@ -2769,10 +2816,18 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
     wide_packed_graph_count = _speculative_packed_graph_count(
         config.packed_speculative_shapes if config.draft_tokens else (),
         config.speculative_schedule,
+        split_shapes=_split_packed_shapes(
+            config.packed_speculative_shapes if config.draft_tokens else (),
+            config.split_speculative_drafts,
+        ),
     )
     narrow_packed_graph_count = _speculative_packed_graph_count(
         config.narrow_packed_speculative_shapes if config.draft_tokens else (),
         config.speculative_schedule,
+        split_shapes=_split_packed_shapes(
+            config.narrow_packed_speculative_shapes if config.draft_tokens else (),
+            config.split_speculative_drafts,
+        ),
     )
     narrow_count = (
         len(config.narrow_batch_capacities)
@@ -3202,6 +3257,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         memory.update(scoring.memory_report())
     memory["draft_prefix_selection"] = config.draft_prefix_selection
     memory["speculative_schedule"] = config.speculative_schedule
+    memory["split_speculative_drafts"] = config.split_speculative_drafts
     memory["packed_grammar_mask"] = config.packed_grammar_mask
     memory["split_proposal_storage_bytes"] = split_buffers.split_proposal_storage_bytes
     memory["packed_grammar_mask_bytes"] = split_buffers.packed_grammar_mask_bytes

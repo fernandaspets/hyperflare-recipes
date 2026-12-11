@@ -153,20 +153,26 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
     2-GPU/8-GPU/alternate-codec/layout qualification remain open in
     [docs/TODO.txt](../TODO.txt).
   - **Split speculation and packed grammar masks (`--speculative-schedule`,
-    `--packed-grammar-mask`):** `--speculative-schedule {fused,split,both}`
+    `--split-speculative-drafts`, `--packed-grammar-mask`):** `--speculative-schedule {fused,split,both}`
     (default `fused`, requires positive learned draft depth, rejected on
     single-GPU reference SM103) splits adaptive packed speculative rounds into
     paired `packed-proposal{B}x{W}-drafts{D}` (`packed_token_capacity = B`,
     `confidence_width = D`) and
     `packed-verify{B}x{W}-drafts{D}-tokens{P}` (`confidence_width = 0`) graphs
     (plus matching `narrow-` graphs when `--dp-ep-narrow-max-fleet-concurrency`
-    is positive). Wide and narrow catalogs each allocate their own zero-initialized
+    is positive). `--split-speculative-drafts N` (default `0`) preserves the
+    configured depth at zero; positive values require `split` or `both`, set
+    split `W=N+1` and `D=N`, omit split verifiers with `P > B*W`, and size split
+    storage and grammar buffers to the selected geometry. Fused graphs under
+    `both` retain the configured full depth. Wide and narrow catalogs each
+    allocate their own zero-initialized
     `SplitProposalStorage` (declared in `export_zero_ranges` so the exporter
     omits disposable bridge tensors from the serialized core image and zeroes
     them at load; dominant term `max_split_batch * D * vocab_shard * 4` bytes
-    for FP32 proposal probabilities). With `--speculative-schedule both` and
-    `--packed-grammar-mask` disabled, split verification graphs reuse each fused
-    twin's prepared target forward. Enabling `--packed-grammar-mask` (default
+    for FP32 proposal probabilities). With `--speculative-schedule both`, full
+    split depth, and `--packed-grammar-mask` disabled, split verification graphs
+    reuse each fused twin's prepared target forward; shallow split graphs prepare
+    their own targets. Enabling `--packed-grammar-mask` (default
     off, requires `--speculative-schedule` in `{split, both}`) allocates one
     shared host-mapped `packed_grammar_drafts` output buffer
     (`int32[max_split_batch, D]`, omitted from graph `inputs`) populated by split
