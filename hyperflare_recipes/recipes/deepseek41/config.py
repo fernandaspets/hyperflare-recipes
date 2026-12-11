@@ -636,6 +636,7 @@ def split_speculative_storage_bytes(
     max_concurrency: int,
     widths: tuple[int, ...],
     draft_tokens: int,
+    split_draft_tokens: int = 0,
     token_capacity: int | None,
     graph_budget: int,
     speculative_schedule: str,
@@ -653,16 +654,25 @@ def split_speculative_storage_bytes(
     """
     if speculative_schedule not in ("split", "both") or draft_tokens < 1 or not widths:
         return 0
-    logical_width = max(widths)
-    if logical_width < 2:
+    configured_width = max(widths)
+    if configured_width < 2:
         return 0
+    logical_width = split_draft_tokens + 1 if split_draft_tokens else configured_width
     from ignition.components.capacity import packed_speculative_shapes
+
+    def legal_split_shapes(shapes):
+        if not split_draft_tokens:
+            return shapes
+        return tuple(
+            (batch, packed) for batch, packed in shapes
+            if packed <= batch * logical_width
+        )
 
     vocab = text["vocab_size"]
     effective_world = world_size if (world_size is not None and world_size > 0) else 1
-    wide_shapes = packed_speculative_shapes(
-        max_concurrency, logical_width, token_capacity, graph_budget,
-    )
+    wide_shapes = legal_split_shapes(packed_speculative_shapes(
+        max_concurrency, configured_width, token_capacity, graph_budget,
+    ))
     wide_max_batch = max((batch for batch, _ in wide_shapes), default=0)
     wide_vp = vocabulary_parallel_sampling and not dp_ep and effective_world > 1
     wide_vocab_shard = (
@@ -673,15 +683,15 @@ def split_speculative_storage_bytes(
         logical_width,
         wide_vocab_shard,
         vocabulary_parallel_sampling=wide_vp,
-    )
+    ) if wide_shapes or not split_draft_tokens else 0
     narrow_max_batch = 0
     if dp_ep and dp_ep_narrow_max_fleet_concurrency > 0:
-        narrow_shapes = narrow_packed_speculative_shapes(
+        narrow_shapes = legal_split_shapes(narrow_packed_speculative_shapes(
             dp_ep_narrow_max_fleet_concurrency,
-            logical_width,
+            configured_width,
             token_capacity,
             graph_budget,
-        )
+        ))
         narrow_max_batch = max((batch for batch, _ in narrow_shapes), default=0)
         narrow_vp = narrow_vocabulary_parallel_sampling and effective_world > 1
         narrow_vocab_shard = (
@@ -689,12 +699,13 @@ def split_speculative_storage_bytes(
             if narrow_vp
             else vocab
         )
-        total += _split_proposal_storage_bytes(
-            narrow_max_batch,
-            logical_width,
-            narrow_vocab_shard,
-            vocabulary_parallel_sampling=narrow_vp,
-        )
+        if narrow_shapes or not split_draft_tokens:
+            total += _split_proposal_storage_bytes(
+                narrow_max_batch,
+                logical_width,
+                narrow_vocab_shard,
+                vocabulary_parallel_sampling=narrow_vp,
+            )
     if packed_grammar_mask:
         max_split_batch = max(wide_max_batch, narrow_max_batch)
         if max_split_batch > 0:
