@@ -126,7 +126,7 @@ def _default_parameters() -> DeepSeek41Parameters:
             draft_prefix_selection="gpu",
             graph_budget=64,
         ),
-        vision=VisionParameters(),
+        vision=VisionParameters(separable_encoder=True),
         prompt_logprobs=PromptLogprobsParameters(),
     )
 
@@ -296,6 +296,16 @@ class PreparationConfig(BasePreparationConfig):
     @property
     def split_speculative_drafts(self) -> int:
         return self.parameters.split_speculative_drafts
+
+    @property
+    def exported_speculative_widths(self) -> tuple[int, ...]:
+        widths = tuple(self.speculative_widths)
+        if not self.dspark or not self.split_speculative_drafts:
+            return widths
+        split_width = self.split_speculative_drafts + 1
+        if self.speculative_schedule == "split":
+            return tuple(sorted({*(w for w in widths if w <= split_width), 1, split_width}))
+        return tuple(sorted({*widths, split_width}))
 
     @property
     def packed_grammar_mask(self) -> bool:
@@ -534,7 +544,7 @@ class PreparationConfig(BasePreparationConfig):
                 )
             if self.is_dfly2:
                 raise ValueError("--dp-ep-narrow-max-fleet-concurrency does not support --speculative-method dfly2")
-        if self.speculative_fixed_width is not None and self.speculative_fixed_width not in self.speculative_widths:
+        if self.speculative_fixed_width is not None and self.speculative_fixed_width not in self.exported_speculative_widths:
             raise ValueError("fixed verification width must belong to the prepared widths")
         if self.minimum_pages <= 0 or self.snapshot_budget_bytes <= 0 or self.headroom_bytes < 0:
             raise ValueError("page and snapshot budgets must be positive and headroom nonnegative")
@@ -1672,7 +1682,7 @@ def _prepare_reference_rank(snapshot, config, *, rank, group, progress=None, cor
     return _assemble_reference_prepared_model(model, config=config, metadata_path=metadata_path,
         snapshot_name=snapshot.name, identity=identity, session=session, core_storage=core_storage,
         sequence=sequence, frame=frame, weights_bytes=weights_bytes, tier_bytes=tier_bytes,
-        has_vision=model_config.vision is not None, progress=progress,
+        has_vision=model_config.vision is not None and not bool(getattr(config, "language_model_only", False)), progress=progress,
         compute_sm_count=compute_sm_count)
 
 
@@ -2165,9 +2175,10 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
         "tuning": tuning, "compiled_decoder": config.compile_decoder,
         "draft_prefix_selection": config.draft_prefix_selection}
     if config.dspark:
-        server_config.update(speculative_widths=config.speculative_widths,
+        exported_widths = config.exported_speculative_widths
+        server_config.update(speculative_widths=exported_widths,
             speculative_token_capacity=speculative_token_capacity(
-                config.max_active, max(config.speculative_widths), config.speculative_token_capacity),
+                config.max_active, max(exported_widths), config.speculative_token_capacity),
             speculative_fixed_width=config.speculative_fixed_width)
         memory.update(speculative_shapes=config.speculative_shapes,
             packed_speculative_shapes=config.packed_speculative_shapes,
@@ -2471,7 +2482,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                                     dp_ep=config.dp_ep,
                                     ep_expert_layout=config.ep_expert_layout,
                                     dp_ep_narrow=config.dp_ep_narrow_enabled,
-                                    narrow_vocabulary_parallel_sampling=config.narrow_vocabulary_parallel_sampling)
+                                    narrow_vocabulary_parallel_sampling=config.narrow_vocabulary_parallel_sampling,
+                                    language_model_only=bool(getattr(config, "language_model_only", False)))
         if config.is_dfly2:
             dfly_snapshot = Path(config.draft_checkpoint).resolve()
             dfly_manifest = inspect_indexed_checkpoint(dfly_snapshot)
@@ -2605,6 +2617,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         tuning_payload = {"config": json.loads((metadata_path / "config.json").read_text()),
             "headers": [s.header_sha256 for s in manifest.shards], "world_size": shard.world_size,
             "contract": "deepseek41.graph-inputs.v1"}
+        if getattr(config, "language_model_only", False):
+            tuning_payload["language_model_only"] = True
         if tmx_source is not None:
             tuning_payload["trellismx_manifest_sha256"] = tmx_source.manifest_sha256
         if config.dp_ep:
@@ -3344,9 +3358,10 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
     memory["split_proposal_storage_bytes"] = split_buffers.split_proposal_storage_bytes
     memory["packed_grammar_mask_bytes"] = split_buffers.packed_grammar_mask_bytes
     if config.dspark:
-        server_config.update(speculative_widths=config.speculative_widths,
+        exported_widths = config.exported_speculative_widths
+        server_config.update(speculative_widths=exported_widths,
             speculative_token_capacity=speculative_token_capacity(
-                config.max_active, max(config.speculative_widths), config.speculative_token_capacity),
+                config.max_active, max(exported_widths), config.speculative_token_capacity),
             speculative_fixed_width=config.speculative_fixed_width)
         memory.update(speculative_shapes=config.speculative_shapes,
             packed_speculative_shapes=config.packed_speculative_shapes,
@@ -3371,7 +3386,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             forward = forward.forward
         if hasattr(forward, "completion") and hasattr(forward.completion, "scratch_tensors"):
             disposable.append(forward.completion.scratch_tensors)
-    weight_components = ("embedding", "norm", "head", "vision", "draft")
+    weight_components = ("embedding", "norm", "head", *(() if weights.vision is None else ("vision",)), "draft")
     if weights.replicated_attention is not None:
         weight_components += ("replicated_attention",)
     if weights.narrow is not None:

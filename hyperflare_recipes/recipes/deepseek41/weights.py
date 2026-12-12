@@ -369,7 +369,8 @@ class ModelWeights:
              row_shard_attention=False, tiered_packer=None, share_expert_slabs=False,
              steering_sidecar=None, lcm_shards=None, trellismx_source=_UNSET,
              dp_ep: bool = False, ep_expert_layout: str = "interleaved",
-             dp_ep_narrow: bool = False, narrow_vocabulary_parallel_sampling: bool = False):
+             dp_ep_narrow: bool = False, narrow_vocabulary_parallel_sampling: bool = False,
+             language_model_only: bool = False):
         config = ModelConfig.load(manifest.metadata_path)
         if row_shard_attention and shard.world_size > 1:
             config.require_planned_attention_schedule()
@@ -475,7 +476,7 @@ class ModelWeights:
                 )
             vision = ({name: loader.load_tensor(name) for name in loader._sources
                        if name.startswith(("vision.", "aligner.", "image_"))}
-                      if config.vision is not None else None)
+                      if config.vision is not None and not language_model_only else None)
             replicated_attention = (
                 {i: loader.load_replicated_attention(i)
                  for i in row_shard_attention_encoder_layers(config)}

@@ -139,3 +139,43 @@ assert int(out[129]) == 0
     env = {**os.environ, "TRITON_INTERPRET": "1"}
     proc = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True)
     assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+
+
+def test_chunk_batch_and_inplace_compact_layouts_and_dense_chunk_policy(monkeypatch):
+    from hyperflare_recipes.components.parallel_draft import _dense_head_chunk_batch
+
+    monkeypatch.setattr(speculation, "probability_filter_workspace_size", lambda rows, vocab: rows * 16)
+
+    # Dense batch-chunked layout shrinks both probabilities and scores to chunk_batch (and filter_batch <= chunk_batch).
+    chunked = PreparedSpeculativeDistributions.scratch_layout(
+        256, 8, 129280, chunk_batch=64, filter_batch=8,
+    )
+    assert chunked["probabilities"] == ((64, 8, 129280), torch.float32)
+    assert chunked["scores"] == ((8, 8, 129280), torch.float32)
+    assert chunked["valid"] == ((64, 8), torch.bool)
+    assert chunked["top_p_workspace"] == ((8 * 8 * 16,), torch.uint8)
+
+    # Compact in-place layout omits probabilities completely and sizes scores to filter_batch rows.
+    inplace = PreparedSpeculativeDistributions.scratch_layout(
+        256, 8, 129280, compact_rows=1536, inplace_probabilities=True, filter_batch=64,
+    )
+    assert "probabilities" not in inplace
+    assert inplace["scores"] == ((64, 129280), torch.float32)
+    assert inplace["valid"] == ((256, 8), torch.bool)
+    assert inplace["top_p_workspace"] == ((64 * 16,), torch.uint8)
+
+    # Invalid combinations are rejected cleanly.
+    with pytest.raises(ValueError, match="chunk_batch"):
+        PreparedSpeculativeDistributions.scratch_layout(256, 8, 128, chunk_batch=60)
+    with pytest.raises(ValueError, match="compact_rows"):
+        PreparedSpeculativeDistributions.scratch_layout(256, 8, 128, compact_rows=128, chunk_batch=64)
+    with pytest.raises(ValueError, match="inplace_probabilities"):
+        PreparedSpeculativeDistributions.scratch_layout(256, 8, 128, inplace_probabilities=True)
+
+    # Dense head chunk policy stays >= 128 rows (0-ULP bit-exact bf16_gemv.mm threshold).
+    assert _dense_head_chunk_batch(256, 8) == 64   # 512 rows
+    assert _dense_head_chunk_batch(128, 8) == 32   # 256 rows
+    assert _dense_head_chunk_batch(256, 6) == 64   # 384 rows (D=5 / W=6)
+    assert _dense_head_chunk_batch(64, 8) == 32    # 256 rows
+    assert _dense_head_chunk_batch(32, 8) is None  # 256 rows total: no chunking needed
+    assert _dense_head_chunk_batch(1, 8) is None

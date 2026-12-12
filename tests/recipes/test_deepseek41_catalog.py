@@ -923,9 +923,10 @@ def test_adjust_weights_bytes_accounts_for_split_storage_and_packed_grammar_mask
     expected_wide = SplitProposalStorage.allocate(wide_b, 8, 129280, device="cpu")
     expected_narrow_w4 = SplitProposalStorage.allocate(narrow_b, 8, 32320, device="cpu", mass_blocks=127)
     expected_dp_mask = max(wide_b, narrow_b) * 8 * 4040 * 4
+    # Narrow FP32 probabilities alias onto wide probabilities whenever wide.numel >= narrow.numel.
     assert (
         dp_split.adjust_weights_bytes(seed_bytes, ctx4) - dp_fused.adjust_weights_bytes(seed_bytes, ctx4)
-        == expected_wide.nbytes + expected_narrow_w4.nbytes + expected_dp_mask
+        == expected_wide.nbytes + (expected_narrow_w4.nbytes - expected_narrow_w4.probabilities.nbytes) + expected_dp_mask
     )
 
     dp_shallow = replace(dp_split, split_speculative_drafts=3)
@@ -946,10 +947,12 @@ def test_adjust_weights_bytes_accounts_for_split_storage_and_packed_grammar_mask
     expected_shallow_mask = max(shallow_wide_b, shallow_narrow_b) * 4 * 4040 * 4
     assert (
         dp_shallow.adjust_weights_bytes(seed_bytes, ctx4) - dp_fused.adjust_weights_bytes(seed_bytes, ctx4)
-        == expected_shallow_wide.nbytes + expected_shallow_narrow.nbytes + expected_shallow_mask
+        == expected_shallow_wide.nbytes
+        + (expected_shallow_narrow.nbytes - expected_shallow_narrow.probabilities.nbytes)
+        + expected_shallow_mask
     )
 
-    # Dual-catalog DP-EP W=8 uses full-vocab narrow storage (no tile_masses).
+    # Dual-catalog DP-EP W=8 uses full-vocab narrow storage (no tile_masses), also aliased onto wide.
     ctx8 = ParameterContext(world_size=8, gpus=(SimpleNamespace(capability=(12, 0)),) * 8)
     dp8_fused = replace(base, dp_ep=True, max_concurrency_per_rank=32, dp_ep_narrow_max_fleet_concurrency=16)
     dp8_split = replace(dp8_fused, speculative_schedule="split", packed_grammar_mask=True)
@@ -958,5 +961,145 @@ def test_adjust_weights_bytes_accounts_for_split_storage_and_packed_grammar_mask
     expected_w8_mask = 32 * 8 * 4040 * 4
     assert (
         dp8_split.adjust_weights_bytes(seed_bytes, ctx8) - dp8_fused.adjust_weights_bytes(seed_bytes, ctx8)
-        == expected_w8_wide.nbytes + expected_w8_narrow.nbytes + expected_w8_mask
+        == expected_w8_wide.nbytes
+        + (expected_w8_narrow.nbytes - expected_w8_narrow.probabilities.nbytes)
+        + expected_w8_mask
     )
+
+
+def test_language_model_only_parameter_validation_and_weights_skip(monkeypatch):
+    from ignition.errors import UsageError
+    from ignition.parameters import ParameterContext, ParameterScope, VisionParameters
+    from hyperflare_recipes.recipes.deepseek41 import weights as ds_weights
+    from hyperflare_recipes.recipes.deepseek41.bootstrap import _default_parameters
+    from hyperflare_recipes.recipes.deepseek41.recipe import RECIPE
+
+    assert RECIPE.parameters.vision.separable_encoder is True
+    assert _default_parameters().vision.separable_encoder is True
+
+    ctx = ParameterContext(world_size=4, recipe=RECIPE)
+    lm_only = replace(
+        RECIPE.parameters,
+        vision=VisionParameters(separable_encoder=True, language_model_only=True),
+    )
+    lm_only.validate(ctx)
+    cfg = PreparationConfig(parameters=lm_only, devices=(0, 1, 2, 3))
+    assert cfg.language_model_only is True
+    assert cfg.image_concurrency == 0
+    manifest_keys = {(k, s): v for k, s, v in lm_only.manifest_parameters(ctx)}
+    assert manifest_keys[("language_model_only", ParameterScope.COMBINE)] is True
+    assert manifest_keys[("image_concurrency", ParameterScope.DEPLOYMENT)] == 0
+
+    bad = replace(
+        RECIPE.parameters,
+        vision=VisionParameters(separable_encoder=True, language_model_only=True, image_concurrency=2),
+    )
+    with pytest.raises(UsageError, match="--image-concurrency"):
+        bad.validate(ctx)
+
+    # Verify ModelWeights.load honors language_model_only=True by skipping vision tensor loads completely.
+    loaded_vision_names = []
+
+    class DummyLoader:
+        _sources = {
+            "embed.weight": None,
+            "norm.weight": None,
+            "head.weight": None,
+            "vision.encoder.weight": None,
+            "aligner.proj.weight": None,
+            "image_start": None,
+        }
+
+        def __init__(self, *args, **kwargs):
+            self.dp_ep_narrow = False
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def load_tensors(self, names):
+            return tuple(torch.zeros((1, 1), dtype=torch.bfloat16) for _ in names)
+
+        def load_padded_tensor(self, name, *, rows):
+            return torch.zeros((1, 1), dtype=torch.bfloat16)
+
+        def load_tensor(self, name, *args, **kwargs):
+            if name.startswith(("vision.", "aligner.", "image_")):
+                loaded_vision_names.append(name)
+            return torch.zeros(1, dtype=torch.bfloat16)
+
+    monkeypatch.setattr(ds_weights, "ModelConfig", SimpleNamespace(load=lambda *a, **k: SimpleNamespace(
+        vision={"hidden_size": 1152},
+        layers=0,
+        text={"num_hidden_layers": 0, "hidden_size": 5120, "vocab_size": 129280},
+        draft=None,
+        quantization=None,
+    )))
+    monkeypatch.setattr(ds_weights, "DeepSeekWeightLoader", DummyLoader)
+    dummy_manifest = SimpleNamespace(metadata_path="unused")
+
+    from hyperflare_recipes.components.parallel import TensorParallelShard
+
+    shard = TensorParallelShard(0, 1)
+    loaded_lm = ds_weights.ModelWeights.load(
+        dummy_manifest, torch.device("cpu"), shard=shard, dspark=False, language_model_only=True,
+    )
+    assert loaded_lm.vision is None
+    assert loaded_vision_names == []
+
+    loaded_vlm = ds_weights.ModelWeights.load(
+        dummy_manifest, torch.device("cpu"), shard=shard, dspark=False, language_model_only=False,
+    )
+    assert loaded_vlm.vision is not None
+    assert sorted(loaded_vision_names) == ["aligner.proj.weight", "image_start", "vision.encoder.weight"]
+
+
+def test_exported_speculative_widths_for_split_speculative_drafts():
+    from hyperflare_recipes.recipes.deepseek41.recipe import DeepSeek41Parameters, SpeculationParameters
+
+    base = DeepSeek41Parameters(
+        max_concurrency=64,
+        speculation=SpeculationParameters(
+            draft_tokens=7,
+            max_draft_tokens=7,
+            packed_verification=True,
+            draft_prefix_selection="gpu",
+        ),
+    )
+    # Default fused packed schedule exports full integer range (1..=8).
+    assert PreparationConfig(parameters=base, devices=(0, 1, 2, 3)).exported_speculative_widths == (1, 2, 3, 4, 5, 6, 7, 8)
+
+    # --speculative-schedule split --split-speculative-drafts 5 trims exported widths to (1..=6)
+    # so Helios/Ember accept width-6 split graphs and reserve exact 6-token KV headroom.
+    split5 = PreparationConfig(
+        parameters=replace(base, speculative_schedule="split", split_speculative_drafts=5),
+        devices=(0, 1, 2, 3),
+    )
+    assert split5.exported_speculative_widths == (1, 2, 3, 4, 5, 6)
+
+    # --speculative-schedule both --split-speculative-drafts 5 exports (1..=8), covering both 6 and 8.
+    both5 = PreparationConfig(
+        parameters=replace(base, speculative_schedule="both", split_speculative_drafts=5),
+        devices=(0, 1, 2, 3),
+    )
+    assert both5.exported_speculative_widths == (1, 2, 3, 4, 5, 6, 7, 8)
+
+    # --speculative-schedule split --split-speculative-drafts 3 trims exported widths to (1..=4).
+    split3 = PreparationConfig(
+        parameters=replace(base, speculative_schedule="split", split_speculative_drafts=3),
+        devices=(0, 1, 2, 3),
+    )
+    assert split3.exported_speculative_widths == (1, 2, 3, 4)
+
+    # Verify non-packed (geometric) speculative_widths also inject split_width cleanly.
+    fake_geom = SimpleNamespace(
+        speculative_widths=(1, 2, 4, 8),
+        dspark=True,
+        split_speculative_drafts=5,
+        speculative_schedule="split",
+    )
+    assert PreparationConfig.exported_speculative_widths.fget(fake_geom) == (1, 2, 4, 6)
+    fake_geom.speculative_schedule = "both"
+    assert PreparationConfig.exported_speculative_widths.fget(fake_geom) == (1, 2, 4, 6, 8)

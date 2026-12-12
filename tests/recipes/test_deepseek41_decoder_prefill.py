@@ -431,3 +431,34 @@ def test_prepared_generation_record_only_skips_sampling_and_context(monkeypatch)
         "sampling_prepare", "sampling_functional", "release_outputs", "batch_functional",
         "batch_validate", "validate_reduce", "batch_begin", "decoder", "batch_finish", "record_completion",
     ]
+
+
+def test_decoder_suffix_clamps_sample_indices_per_request_and_validates_bounds():
+    """#159 Note 5: remapped sample_indices stay within each request's window and reject out-of-range inputs."""
+    source = Metadata.allocate(512, 2, 4, "cpu", max_query_tokens=256)
+    packing = PreparedDecoderSuffix(source, window=128).functional()
+    source.starts.copy_(torch.tensor([0, 100], dtype=torch.int64))
+    source.lengths.copy_(torch.tensor([200, 150], dtype=torch.int32))
+    source.query_start_loc.copy_(torch.tensor([0, 200, 350], dtype=torch.int32))
+    source.state_rows.copy_(torch.tensor([1, 2], dtype=torch.int64))
+    source.live_counts.copy_(torch.tensor([350, 2], dtype=torch.int32))
+    source.positions.fill_(-1)
+    source.positions[:200] = torch.arange(0, 200)
+    source.positions[200:350] = torch.arange(100, 250)
+    source.token_ids[:350] = torch.arange(350)
+
+    # Case 1: Valid in-window sample_indices remap cleanly within each request's trailing window
+    # (Req 0: src_begins=72..199 -> out 0..127; Req 1: src_begins=222..349 -> out 128..255).
+    source.sample_indices.copy_(torch.tensor([72, 349], dtype=torch.int64))
+    packed = packing.begin(source)
+    assert packed.metadata.sample_indices.tolist() == [0, 255]
+
+    source.sample_indices.copy_(torch.tensor([199, 222], dtype=torch.int64))
+    packed = packing.begin(source)
+    assert packed.metadata.sample_indices.tolist() == [127, 128]
+
+    # Case 2: Out-of-window sample_indices (pruned prefix, negative, or >= src_ends) raise ValueError on CPU.
+    for bad in ([199, 205], [10, 349], [-1, 349], [199, 512]):
+        source.sample_indices.copy_(torch.tensor(bad, dtype=torch.int64))
+        with pytest.raises(ValueError, match="sample_indices"):
+            packing.begin(source)
