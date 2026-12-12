@@ -6,6 +6,7 @@
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+import functools
 import inspect
 
 import torch
@@ -37,6 +38,15 @@ def _supports_compact_logits(decoder_factory) -> bool:
         return "compact_logits" in inspect.signature(decoder_factory).parameters
     except (TypeError, ValueError):
         return False
+
+
+def _supports_local_compact_logits(decoder_factory) -> bool:
+    target = decoder_factory
+    while isinstance(target, functools.partial):
+        target = target.func
+    return _supports_compact_logits(decoder_factory) and bool(
+        getattr(target, "supports_local_compact_logits", False)
+    )
 
 
 def _draft_accepts_param(draft_factory, param_name: str) -> bool:
@@ -214,7 +224,7 @@ class PreparedParallelDraftRound:
 
     def __init__(self, owner, batch, width, name, *, generate_proposals=True, proposal_only=False,
                  target_token_capacity=None, forwards=None, verification_dummy=None, draft_backbone=None,
-                 reported_verification_width=None):
+                 reported_verification_width=None, packed_grammar_mask=None):
         self.owner, self.batch, self.width = owner, batch, width
         self.vocabulary_parallel = getattr(owner, "vocabulary_parallel_sampling", False)
         vocabulary_top_k = getattr(owner, "vocabulary_top_k", None)
@@ -225,6 +235,11 @@ class PreparedParallelDraftRound:
                 raise ValueError("vocabulary_top_k must be an integer in [1, 64]")
         self.vocabulary_top_k = vocabulary_top_k
         self.sparse_verification = vocabulary_top_k is not None
+        if packed_grammar_mask is not None and (self.sparse_verification or generate_proposals or proposal_only):
+            raise ValueError(
+                "packed grammar masks require a full-vocabulary or vocabulary-parallel verification-only round"
+            )
+        self.packed_grammar_mask = packed_grammar_mask
         self.name = name
         self.verification_dummy = verification_dummy
         tokens = batch * width if target_token_capacity is None else target_token_capacity
@@ -246,16 +261,21 @@ class PreparedParallelDraftRound:
         forwards = o.forwards if forwards is None else forwards
         self.rows = torch.arange(b, device=device)
         self.draft_positions = torch.arange(w - 1, device=device) if self.vocabulary_parallel else None
+        meta_examples = getattr(o, "metadata_examples", None)
         self.metadata = Metadata.allocate(
             tokens, b, blocks, device, samples=b * w, max_query_tokens=w,
             steering=getattr(o.inputs, "steering_scales", None) is not None,
+            examples=meta_examples,
         )
+        from .parallel import TensorParallelShard
+
+        batch_shard = TensorParallelShard(0, 1) if o.collectives["runtime"] is None else o.weights.shard
         self.validator = prepare_batch(
             o.inputs,
             o.requests,
-            Metadata.allocate(b, b, blocks, device),
+            Metadata.allocate(b, b, blocks, device, examples=meta_examples),
             mode="decode",
-            shard=o.weights.shard,
+            shard=batch_shard,
             pool=o.pool,
             verification_width=w,
             target_token_capacity=tokens,
@@ -269,11 +289,21 @@ class PreparedParallelDraftRound:
             session=o.session,
             name=name + ".validation",
         )
+        local_full_vocab = (
+            not self.vocabulary_parallel
+            and not self.sparse_verification
+            and o.collectives.get("runtime") is None
+            and o.collectives.get("vocabulary_runtime") is None
+        )
         self.use_compact_target_logits = (
-            self.vocabulary_parallel
+            (self.vocabulary_parallel or local_full_vocab)
             and not proposal_only
             and tokens < b * w
-            and _supports_compact_logits(forwards.decoder)
+            and (
+                _supports_compact_logits(forwards.decoder)
+                if self.vocabulary_parallel
+                else _supports_local_compact_logits(forwards.decoder)
+            )
         )
         self.decoder = None if proposal_only else forwards.decoder(
             o.weights,
@@ -299,7 +329,11 @@ class PreparedParallelDraftRound:
             workspace=o.workspace,
         )
         block = o.block_size
-        self.draft_metadata = Metadata.allocate(b * block, b, blocks, device, samples=b * block)
+        self.draft_metadata = (
+            None
+            if w == 1 or not generate_proposals
+            else Metadata.allocate(b * block, b, blocks, device, samples=b * block, examples=meta_examples)
+        )
         if w == 1 or not generate_proposals:
             self.draft = None
         else:
@@ -392,6 +426,8 @@ class PreparedParallelDraftRound:
         args = (o.requests, o.inputs.row_slot_ids[:b], o.inputs.row_generations[:b], o.inputs.live_rows)
         device = o.requests.histogram.device
         sparse_verification = self.sparse_verification
+        compact_target = False
+        compact_target_logits = None
         if self.proposal_only:
             target = None
         elif sparse_verification:
@@ -417,11 +453,40 @@ class PreparedParallelDraftRound:
                 workspace=None,
             )
         else:
-            target = PreparedSpeculativeDistributions(
-                self.decoder.scratch.logits.view(b, w, -1), *args, self.drafts,
-                token_limits=o.inputs.query_lengths[:b],
-                workspace=None
+            local_logits = getattr(self.decoder, "local_logits", None)
+            compact_target = bool(
+                self.use_compact_target_logits
+                and getattr(self.decoder, "compact_logits", False)
+                and local_logits is not None
+                and local_logits.ndim == 2
+                and tuple(local_logits.shape) == (self.target_token_capacity, o.requests.vocab_size)
             )
+            self.use_compact_target_logits = compact_target
+            if compact_target:
+                compact_target_logits = local_logits
+                filter_batch = 256 if self.target_token_capacity > 256 else None
+                target = PreparedSpeculativeDistributions(
+                    compact_target_logits, *args, self.drafts,
+                    packed_grammar_mask=self.packed_grammar_mask,
+                    token_limits=o.inputs.query_lengths[:b],
+                    workspace=None,
+                    filter_batch=filter_batch,
+                    compact_batch=b,
+                    compact_width=w,
+                    token_requests=self.metadata.requests,
+                    query_start_loc=self.metadata.query_start_loc,
+                    sample_indices=self.metadata.sample_indices,
+                    sample_limits=self.metadata.lengths,
+                )
+            else:
+                filter_batch = max(1, 256 // w) if b * w > 256 else None
+                target = PreparedSpeculativeDistributions(
+                    self.decoder.scratch.logits.view(b, w, -1), *args, self.drafts,
+                    packed_grammar_mask=self.packed_grammar_mask,
+                    token_limits=o.inputs.query_lengths[:b],
+                    workspace=None,
+                    filter_batch=filter_batch,
+                )
         head = getattr(getattr(o.weights, "draft", None), "markov_head", None)
         from .markov_sampling import RowScaledFP8MarkovWeight
 
@@ -588,6 +653,10 @@ class PreparedParallelDraftRound:
             commit_logits = None
             commit_logprobs = logprobs
         else:
+            verify_index_kwargs = (
+                dict(sample_indices=self.metadata.sample_indices, sample_limits=self.metadata.lengths)
+                if compact_target else {}
+            )
             verify = PreparedStochasticVerification(
                 self.probabilities,
                 self.drafts,
@@ -599,12 +668,39 @@ class PreparedParallelDraftRound:
                 token_limits=o.inputs.query_lengths[:b],
                 workspace=None,
                 dummy=self.verification_dummy,
+                consume_inputs=True,
+                **verify_index_kwargs,
             )
             verify.prepare()
             prepare_sampling_broadcasts(broadcast_proposals, verify, collectives=o.collectives, session=o.session,
                 name=self.name, result_runtime=getattr(o, "result_runtime", None))
-            commit_logits = None if private else self.decoder.scratch.logits.view(b, w, -1)
-            commit_logprobs = None
+            if private:
+                commit_logits = None
+                commit_logprobs = None
+            elif compact_target:
+                from .vocabulary_logprobs import PreparedVocabularyParallelLogprobs
+
+                commit_logits = None
+                commit_logprobs = PreparedVocabularyParallelLogprobs(
+                    compact_target_logits,
+                    o.completion,
+                    o.inputs.row_slot_ids[:b],
+                    o.inputs.row_generations[:b],
+                    o.inputs.live_rows,
+                    o.frame,
+                    vocabulary=o.requests.vocab_size,
+                    offset=0,
+                    runtime=None,
+                    session=o.session,
+                    coordinator=o.collectives["coordinator"],
+                    name=self.name + ".logprobs",
+                    sample_indices=self.metadata.sample_indices,
+                    batch=b,
+                    width=w,
+                )
+            else:
+                commit_logits = self.decoder.scratch.logits.view(b, w, -1)
+                commit_logprobs = None
         commit = commit_type(
             o.requests,
             verify.output,
@@ -623,7 +719,7 @@ class PreparedParallelDraftRound:
             verification_width=None if private else self.reported_verification_width,
         )
         commit.prepare()
-        if not sparse_verification and commit.logprobs is not None:
+        if not sparse_verification and not compact_target and commit.logprobs is not None:
             commit.logprobs.release_logits()
         self.decoder.release_outputs()
         self.operations = target, proposals, verify, commit
@@ -711,6 +807,7 @@ class PreparedParallelDraftRound:
         )
         target = PreparedVocabularySoftmax(logits, retained["probabilities"], retained["valid"], *args,
             self.drafts, **options, name=self.name + ".target", workspace=None,
+            packed_grammar_mask=self.packed_grammar_mask,
             tile_masses=retained["tile_masses"], token_limits=o.inputs.query_lengths[:b], **index_kwargs)
         target.prepare()
         verify = PreparedVocabularyBlockVerification(self.probabilities, self.drafts, target.probabilities, *args,
@@ -1279,10 +1376,12 @@ class PreparedParallelDraftRound:
             if use_compact:
                 target_probabilities, target_valid, _ = target.run(logits, proposal.drafts,
                     tile_masses=target_tile_masses, token_limits=query_limits,
+                    packed_grammar_mask=self.packed_grammar_mask,
                     sample_indices=metadata.sample_indices, sample_limits=metadata.lengths)
             else:
                 target_probabilities, target_valid, _ = target.run(logits.view(b, w, -1), proposal.drafts,
-                    tile_masses=target_tile_masses, token_limits=query_limits)
+                    tile_masses=target_tile_masses, token_limits=query_limits,
+                    packed_grammar_mask=self.packed_grammar_mask)
             if proposal.tile_masses is None:
                 if w > 1:
                     raise ValueError(
@@ -1319,10 +1418,23 @@ class PreparedParallelDraftRound:
             verify_scratch = {
                 name: torch.empty(shape, dtype=dtype, device=logits.device)
                 for name, (shape, dtype) in verify.layout.items()
-                if not (consume_inputs and name in ("safe_draft_probs", "safe_target_probs"))
+                if not (consume_inputs and (name == "safe_draft_probs" or (name == "safe_target_probs" and not use_compact)))
             }
-            target.run(target_scratch, logits.view(b, w, -1), candidates=proposal.drafts, **limit_kwargs)
-            verify_kwargs = {"consume_inputs": True} if consume_inputs else {}
+            if use_compact:
+                target.run(
+                    target_scratch, logits, candidates=proposal.drafts,
+                    token_requests=metadata.requests, query_start_loc=metadata.query_start_loc,
+                    sample_indices=metadata.sample_indices, sample_limits=metadata.lengths,
+                    **limit_kwargs,
+                )
+                verify_kwargs = {
+                    "sample_indices": metadata.sample_indices,
+                    "sample_limits": metadata.lengths,
+                    **({"consume_inputs": True} if consume_inputs else {}),
+                }
+            else:
+                target.run(target_scratch, logits.view(b, w, -1), candidates=proposal.drafts, **limit_kwargs)
+                verify_kwargs = {"consume_inputs": True} if consume_inputs else {}
             acceptance = verify.run(verify_scratch, probabilities, target_scratch["probabilities"],
                 target_scratch["valid"], disjoint=True, drafts=proposal.drafts, draft_valid=proposal.valid,
                 **verify_kwargs, **limit_kwargs)
