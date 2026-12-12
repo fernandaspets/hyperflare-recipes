@@ -861,6 +861,10 @@ class DeepSeek41Parameters(RecipeParameters):
                 dp_ep=self.dp_ep,
                 dp_ep_narrow_max_fleet_concurrency=self.dp_ep_narrow_max_fleet_concurrency,
                 narrow_vocabulary_parallel_sampling=narrow_vp,
+                block_scaled_probabilities=(
+                    self.speculation.method != "dfly2"
+                    and self.draft_quantization.markov_head_quantization != "nvfp4"
+                ),
             )
         return weights_bytes
 
