@@ -226,6 +226,19 @@ class DeepSeek41Parameters(RecipeParameters):
              " prefill shapes using per-request bounded decoder suffix replay; requires --packed-prefill",
         status_label=lambda v: "wide packed prefill" if v else None,
     )
+    interleaved_kv_pages: bool = param(
+        False,
+        flag="--interleaved-kv-pages",
+        boolean_optional=True,
+        group="advanced options",
+        scope=ParameterScope.COMBINE,
+        default_label="off",
+        help="pack all eight compressed latent and MXFP4 index KV planes into one"
+             " 256B-aligned [pages, 113920] KV slab so host/NVMe page transfers"
+             " and partial-page snapshots issue one contiguous copy per page",
+        status_label=lambda v: "interleaved KV slab" if v else None,
+        in_dict=False,
+    )
     dp_ep: bool = param(
         False,
         flag="--dp-ep",
@@ -391,6 +404,8 @@ class DeepSeek41Parameters(RecipeParameters):
             raise TypeError("wide_packed_prefill must be a boolean")
         if self.wide_packed_prefill and not self.packed_prefill:
             raise ValueError("--wide-packed-prefill requires --packed-prefill")
+        if type(self.interleaved_kv_pages) is not bool:
+            raise TypeError("interleaved_kv_pages must be a boolean")
         if type(self.dp_ep) is not bool:
             raise TypeError("dp_ep must be a boolean")
         if self.speculative_schedule not in ("fused", "split", "both"):
@@ -651,6 +666,8 @@ class DeepSeek41Parameters(RecipeParameters):
                 raise UsageError("reference SM103 preparation does not support --speculative-schedule")
         if self.packed_grammar_mask and self.speculative_schedule == "fused":
             raise UsageError("--packed-grammar-mask requires --speculative-schedule split or both")
+        if self.interleaved_kv_pages and any(gpu.capability == (10, 3) for gpu in context.gpus):
+            raise UsageError("reference SM103 preparation does not support --interleaved-kv-pages")
         if self.speculation is not None and self.speculation.method == "dfly2":
             if self.speculation.draft_tokens < 1:
                 raise UsageError("DeepSeek V4.1 DFly2 requires positive draft depth")
@@ -954,6 +971,8 @@ class DeepSeek41Parameters(RecipeParameters):
             entries = [item for item in entries if item[0] != "split_speculative_drafts"]
         if not self.packed_grammar_mask:
             entries = [item for item in entries if item[0] != "packed_grammar_mask"]
+        if not self.interleaved_kv_pages:
+            entries = [item for item in entries if item[0] != "interleaved_kv_pages"]
         entries.extend(self._active_dp_ep_parameters(context))
         return entries
 
@@ -1005,6 +1024,8 @@ class DeepSeek41Parameters(RecipeParameters):
             result["split_speculative_drafts"] = self.split_speculative_drafts
         if self.packed_grammar_mask:
             result["packed_grammar_mask"] = True
+        if self.interleaved_kv_pages:
+            result["interleaved_kv_pages"] = True
         for key, _, value in self._active_dp_ep_parameters(context):
             result[key] = value
         return result

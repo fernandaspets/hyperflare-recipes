@@ -47,6 +47,7 @@ DRAFT_RNG_DOMAIN = 0x4D54505F44524146
 # them over many programs instead of one serial program per row.
 VOCABULARY_SLICES = 128
 _SCORE_BLOCK = 4096
+MARKOV_SCALE_BLOCK = 128
 
 
 @torch.compiler.allow_in_graph
@@ -359,7 +360,7 @@ def _validate_probabilities_blocks(
     LIMITED: tl.constexpr, LIMIT_OFFSET: tl.constexpr,
     BLOCK: tl.constexpr, BLOCKS: tl.constexpr,
     HAS_BLOCK_SCALES: tl.constexpr = False,
-    SCALE_BLOCK: tl.constexpr = 128,
+    SCALE_BLOCK: tl.constexpr = MARKOV_SCALE_BLOCK,
     SCALE_BLOCKS: tl.constexpr = 1,
 ):
     pid0 = tl.program_id(0)
@@ -560,7 +561,7 @@ def _verify_chain_prefix_kernel(
     COMPACT_ROWS: tl.constexpr, WIDTH: tl.constexpr, VOCAB: tl.constexpr, DRAW_RES: tl.constexpr,
     COMPACT_TARGET: tl.constexpr, LIMITED: tl.constexpr, HAS_DUMMY: tl.constexpr,
     HAS_DRAFT_SCALES: tl.constexpr = False,
-    DRAFT_SCALE_BLOCK: tl.constexpr = 128,
+    DRAFT_SCALE_BLOCK: tl.constexpr = MARKOV_SCALE_BLOCK,
     DRAFT_SCALE_BLOCKS: tl.constexpr = 1,
 ):
     b = tl.program_id(0).to(tl.int64)
@@ -667,7 +668,7 @@ def _verify_chain_residual_sum_kernel(
     CHUNKS: tl.constexpr, BLOCK: tl.constexpr,
     COMPACT_TARGET: tl.constexpr, LIMITED: tl.constexpr, HAS_DUMMY: tl.constexpr,
     HAS_DRAFT_SCALES: tl.constexpr = False,
-    DRAFT_SCALE_BLOCK: tl.constexpr = 128,
+    DRAFT_SCALE_BLOCK: tl.constexpr = MARKOV_SCALE_BLOCK,
     DRAFT_SCALE_BLOCKS: tl.constexpr = 1,
 ):
     b = tl.program_id(0).to(tl.int64)
@@ -725,7 +726,7 @@ def _verify_chain_residual_sample_kernel(
     CHUNKS: tl.constexpr, CHUNKS_PAD: tl.constexpr, BLOCK: tl.constexpr,
     COMPACT_TARGET: tl.constexpr, LIMITED: tl.constexpr, HAS_DUMMY: tl.constexpr,
     HAS_DRAFT_SCALES: tl.constexpr = False,
-    DRAFT_SCALE_BLOCK: tl.constexpr = 128,
+    DRAFT_SCALE_BLOCK: tl.constexpr = MARKOV_SCALE_BLOCK,
     DRAFT_SCALE_BLOCKS: tl.constexpr = 1,
 ):
     b = tl.program_id(0).to(tl.int64)
@@ -1933,7 +1934,17 @@ class PreparedStochasticVerification:
                  live_rows, *, rng, draft_valid=None, target_valid=None, output=None, token_limits=None,
                  workspace=None, dummy=None, consume_inputs=False, inplace_mask=False,
                  sample_indices=None, sample_limits=None, chunk_batch=None,
-                 draft_block_scales=None, draft_scale_block=128):
+                 draft_block_scales=None, draft_scale_block=MARKOV_SCALE_BLOCK):
+        """Prepare chain rejection verification over full or block-scaled draft probabilities.
+
+        When ``draft_block_scales`` is provided, ``draft_probs`` holds BF16 block-normalized
+        mantissas paired with FP32 per-block scales of width ``draft_scale_block``:
+        - On CUDA, block-scaled verification requires direct ``PreparedStochasticVerification``
+          (``type(self) is PreparedStochasticVerification``); subclasses fail closed because the
+          FlashInfer fallback path expects dense FP32 draft probabilities.
+        - On CPU, ``run()`` reconstructs FP32 draft probabilities in place across scale blocks
+          and bypasses ``PreparedProbabilityMask`` (which only wraps dense FP32 buffers).
+        """
         if (sample_indices is None) != (sample_limits is None):
             raise ValueError("compact target verification requires sample_indices and sample_limits together")
         self.compact_target = sample_indices is not None
@@ -2412,8 +2423,21 @@ class PreparedStochasticVerification:
                     valid &= ((raw_ok & scale_ok) | ~draft_used).all(-1)
                 else:
                     valid &= (raw_ok & scale_ok).all(-1)
-                expanded_scales = draft_block_scales.repeat_interleave(self.draft_scale_block, dim=-1)[..., :vocab]
-                draft_probs = draft_probs.float() * expanded_scales
+                # Reconstruct FP32 draft probabilities in place across scale blocks without
+                # materializing a second full [B, W-1, V] scale tensor via repeat_interleave.
+                reconstructed = draft_probs.to(torch.float32)
+                block = self.draft_scale_block
+                full_blocks = vocab // block
+                if full_blocks:
+                    full_vocab = full_blocks * block
+                    reconstructed[..., :full_vocab].view(batch, width - 1, full_blocks, block).mul_(
+                        draft_block_scales[..., :full_blocks, None]
+                    )
+                if full_blocks * block < vocab:
+                    reconstructed[..., full_blocks * block :].mul_(
+                        draft_block_scales[..., full_blocks : full_blocks + 1]
+                    )
+                draft_probs = reconstructed
                 draft_source = draft_probs
             if self.compact_target:
                 active_target = (
