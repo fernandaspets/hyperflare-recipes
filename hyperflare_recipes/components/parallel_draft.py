@@ -475,19 +475,7 @@ class PreparedParallelDraftRound:
         from .markov_sampling import MARKOV_SCALE_BLOCK
 
         local_vocab = o.scratch.local_logits.shape[-1] if self.vocabulary_parallel else o.requests.vocab_size
-        can_fuse_markov = _can_fuse_markov_proposals(
-            o,
-            b,
-            w,
-            sparse_verification=self.sparse_verification,
-            vocabulary_parallel=self.vocabulary_parallel,
-            selector=self.selector if self.generate_proposals else None,
-            has_markov=(
-                self.markov is not None
-                if self.generate_proposals
-                else getattr(getattr(o, "forwards", None), "markov", None) is not None
-            ),
-        )
+        can_fuse_markov = self._can_fuse_markov()
         self.block_scaled_probabilities = bool(
             getattr(o, "block_scaled_probabilities", False) and can_fuse_markov
         )
@@ -522,6 +510,22 @@ class PreparedParallelDraftRound:
         self.operations = None
         self.proposal_block = None
         self.full_proposal = None
+
+    def _can_fuse_markov(self) -> bool:
+        """Return whether this round (or its paired proposal round) fuses Markov proposals."""
+        return _can_fuse_markov_proposals(
+            self.owner,
+            self.batch,
+            self.width,
+            sparse_verification=self.sparse_verification,
+            vocabulary_parallel=self.vocabulary_parallel,
+            selector=self.selector if self.generate_proposals else None,
+            has_markov=(
+                self.markov is not None
+                if self.generate_proposals
+                else getattr(getattr(self.owner, "forwards", None), "markov", None) is not None
+            ),
+        )
 
     def prepare(self):
         if self.operations is not None:
@@ -637,15 +641,7 @@ class PreparedParallelDraftRound:
         head = getattr(getattr(o.weights, "draft", None), "markov_head", None)
 
         # Full-vocabulary transition fusion shares transition weight loads across b=1 and even batches.
-        fuse_markov = self.generate_proposals and _can_fuse_markov_proposals(
-            o,
-            b,
-            w,
-            sparse_verification=sparse_verification,
-            vocabulary_parallel=self.vocabulary_parallel,
-            selector=self.selector,
-            has_markov=self.markov is not None,
-        )
+        fuse_markov = self.generate_proposals and self._can_fuse_markov()
         use_block_scaled = bool(getattr(self, "block_scaled_probabilities", False))
         use_compact_walk = (
             sparse_verification and not self.proposal_only and w > 1 and self.generate_proposals

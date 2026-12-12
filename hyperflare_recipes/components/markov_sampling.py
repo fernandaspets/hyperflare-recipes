@@ -28,11 +28,10 @@ from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.triton import launch_triton, prepare_triton
 from ignition.preparation.tuning import register_finalizer
 from .draft_sampling import _selected_row
-from .speculation import _geometry, _metadata, _tensor
+from .speculation import MARKOV_SCALE_BLOCK, _geometry, _metadata, _tensor
 
 # Counter word three separates token-wise noise from scalar proposal draws.
 GUMBEL_COUNTER_DOMAIN = tl.constexpr(0x47554D42)
-MARKOV_SCALE_BLOCK = 128
 
 
 @dataclass(frozen=True)

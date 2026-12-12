@@ -3,10 +3,26 @@
 
 """Heterogeneous physical records behind a shared logical page identity."""
 
+from dataclasses import replace
+
+import pytest
 import torch
 
+from ignition.errors import UsageError
+from ignition.parameters import ParameterContext, ParameterScope
+from ignition.preparation import contract as c
 from hyperflare_recipes.recipes.deepseek41.config import ModelConfig
-from hyperflare_recipes.recipes.deepseek41.pool import ContinuationPool, PAGE_TOKENS, page_bytes
+from hyperflare_recipes.recipes.deepseek41.pool import (
+    ContinuationPool,
+    INTERLEAVED_KV_PLANE_ALIGNMENT,
+    INTERLEAVED_KV_SLAB_NAME,
+    PAGE_TOKENS,
+    continuation_layout,
+    interleaved_page_layout,
+    page_bytes,
+    page_specs,
+)
+from hyperflare_recipes.recipes.deepseek41.recipe import DeepSeek41Parameters, RECIPE
 
 
 def config():
@@ -65,3 +81,173 @@ def test_continuation_copies_window_compressor_and_hidden_state():
     pool.clear_for_preparation()
     assert not pool.backing.count_nonzero()
     assert all(not value.count_nonzero() for value in pool.pages.values())
+
+
+def test_interleaved_kv_slab_layout_views_and_zero_padding():
+    model = config()
+    planes, slab_bytes = interleaved_page_layout(model)
+    assert slab_bytes == 113_920
+    assert slab_bytes == page_bytes(model) == page_bytes(model, interleaved_kv_pages=True)
+    assert slab_bytes % INTERLEAVED_KV_PLANE_ALIGNMENT == 0
+    assert [(p.name, p.offset, p.nbytes) for p in planes] == [
+        ("layer2.latent_page", 0, 18_432),
+        ("layer2.index_page", 18_432, 4_352),
+        ("layer8.latent_page", 22_784, 18_432),
+        ("layer8.index_page", 41_216, 4_352),
+        ("layer14.latent_page", 45_568, 18_432),
+        ("layer14.index_page", 64_000, 4_352),
+        ("layer20.latent_page", 68_352, 36_864),
+        ("layer20.index_page", 105_216, 8_704),
+    ]
+    assert all(p.offset % INTERLEAVED_KV_PLANE_ALIGNMENT == 0 for p in planes)
+
+    # Continuation row_bytes is identical for plain, DSpark, and DFly2 (exact RECIPE costs).
+    from hyperflare_recipes.recipes.deepseek41.config import DFly2Config, DRAFT_DEFAULT_TOP_K
+
+    dspark_model = ModelConfig({
+        **model.text,
+        "vocab_size": 129_280,
+        "compress_ratios": list(model.text["compress_ratios"]) + [0, 0, 0],
+        "num_nextn_predict_layers": 3,
+        "dspark_block_size": 8,
+        "dspark_noise_token_id": 129279,
+        "dspark_target_layer_ids": [14, 24, 38],
+        "dspark_markov_rank": 256,
+        "dspark_n_routed_experts": 128,
+        "dspark_num_experts_per_tok": DRAFT_DEFAULT_TOP_K,
+    }, {})
+    dfly2_model = ModelConfig(
+        model.text,
+        {},
+        draft_override=DFly2Config(
+            layers=3, block_size=6, noise_token=129279,
+            target_kv_layers=(28, 32, 36), target_index_layers=(28, 32, 36),
+            index_topk=512, experts=64, top_k=4, correction_intermediate=2048,
+            mtp_fusion="gate", max_block_slots=6,
+        ),
+    )
+    for m, kwargs, expected_row_bytes in (
+        (model, {}, 2_841_088),
+        (dspark_model, {"dspark": True}, 3_043_840),
+        (dfly2_model, {"dfly2": True}, 2_847_232),
+    ):
+        baseline = continuation_layout(m, **kwargs)
+        interleaved = continuation_layout(m, interleaved_kv_pages=True, **kwargs)
+        assert baseline.row_bytes == expected_row_bytes
+        assert interleaved.row_bytes == baseline.row_bytes
+        assert interleaved.region(INTERLEAVED_KV_SLAB_NAME).nbytes == slab_bytes
+
+    pool = ContinuationPool.allocate(model, 3, 4, "cpu", interleaved_kv_pages=True)
+    assert pool.kv_slab is not None
+    assert pool.kv_slab.shape == (4, slab_bytes)
+    assert pool.kv_slab.dtype == torch.uint8 and pool.kv_slab.is_contiguous()
+    assert pool.page_planes == planes
+    assert list(pool.pages.keys()) == [name for name, _ in page_specs(model)]
+
+    # Every plane is a disjoint strided view into the single slab.
+    base_ptr = pool.kv_slab.data_ptr()
+    for idx, plane in enumerate(planes, start=1):
+        view = pool.pages[plane.name]
+        assert view.shape == (4, plane.nbytes)
+        assert view.stride() == (slab_bytes, 1)
+        assert view.data_ptr() == base_ptr + plane.offset
+        assert view.untyped_storage().data_ptr() == base_ptr
+        view.fill_(idx)
+    for idx, plane in enumerate(planes, start=1):
+        assert (pool.pages[plane.name] == idx).all()
+        assert (pool.kv_slab[:, plane.offset : plane.offset + plane.nbytes] == idx).all()
+
+    partial = tuple(pool.partial_pages())
+    assert len(partial) == 1
+    assert partial[0][0] == INTERLEAVED_KV_SLAB_NAME
+    assert partial[0][1] is pool.kv_slab
+    assert partial[0][1].shape == (4, pool.layout.region(INTERLEAVED_KV_SLAB_NAME).nbytes)
+
+    pool.clear_for_preparation()
+    assert not pool.backing.count_nonzero()
+    assert not pool.kv_slab.count_nonzero()
+    assert all(not value.count_nonzero() for value in pool.pages.values())
+
+
+def test_interleaved_contract_registers_single_plane_and_preserves_selene_codec_layout():
+    from hyperflare_recipes.recipes.deepseek41.contract import prepare
+
+    model = config()
+    baseline_pool = ContinuationPool.allocate(model, 2, 3, "cpu")
+    interleaved_pool = ContinuationPool.allocate(model, 2, 3, "cpu", interleaved_kv_pages=True)
+
+    base_buffers, inter_buffers = {}, {}
+    base_contract = prepare({}, base_buffers, baseline_pool, page_tokens=PAGE_TOKENS, draft_lag=None)
+    inter_contract = prepare({}, inter_buffers, interleaved_pool, page_tokens=PAGE_TOKENS, draft_lag=None)
+
+    # Single paged history region ("cache.kv_pages") instead of 8 separate regions.
+    inter_regions = {r["storage"]["buffer"]: r for r in inter_contract["cache"]["regions"]}
+    assert set(inter_regions.keys()) == {"state_pool", "cache." + INTERLEAVED_KV_SLAB_NAME}
+    slab_region = inter_regions["cache." + INTERLEAVED_KV_SLAB_NAME]
+    assert inter_buffers["cache." + INTERLEAVED_KV_SLAB_NAME] is interleaved_pool.kv_slab
+    assert slab_region["storage"]["offset"] == 0
+    assert slab_region["storage"]["stride"] == 113_920
+    assert slab_region["storage"]["nbytes"] == 113_920
+    assert slab_region["tokens_per_record"] == 1
+
+    # State-pool codec fields are bit-for-bit identical between 8-plane and interleaved layouts.
+    base_state_fields = [f for f in base_contract["cache"]["codec_layout"]["fields"] if f["buffer"] == "state_pool"]
+    inter_state_fields = [f for f in inter_contract["cache"]["codec_layout"]["fields"] if f["buffer"] == "state_pool"]
+    assert inter_state_fields == base_state_fields
+
+    # Cache-slab codec fields preserve LATENT_FP4 on all 4 latent planes and BYTES on all 4 index planes.
+    slab_fields = [
+        f for f in inter_contract["cache"]["codec_layout"]["fields"]
+        if f["buffer"] == "cache." + INTERLEAVED_KV_SLAB_NAME
+    ]
+    assert len(slab_fields) == 8
+    assert [(f["offset"], f["length"], f["encoding"]) for f in slab_fields] == [
+        (0, 18_432, int(c.CodecEncoding.LATENT_FP4)),
+        (18_432, 4_352, int(c.CodecEncoding.BYTES)),
+        (22_784, 18_432, int(c.CodecEncoding.LATENT_FP4)),
+        (41_216, 4_352, int(c.CodecEncoding.BYTES)),
+        (45_568, 18_432, int(c.CodecEncoding.LATENT_FP4)),
+        (64_000, 4_352, int(c.CodecEncoding.BYTES)),
+        (68_352, 36_864, int(c.CodecEncoding.LATENT_FP4)),
+        (105_216, 8_704, int(c.CodecEncoding.BYTES)),
+    ]
+
+
+def test_interleaved_kv_pages_parameter_manifest_and_validation():
+    from types import SimpleNamespace
+    from hyperflare_recipes.recipes.deepseek41.bootstrap import PreparationConfig, _default_parameters
+    from hyperflare_recipes.recipes.deepseek41.sm103 import ExpertPlacement, SM103Config
+
+    base = RECIPE.parameters
+    ctx = ParameterContext(recipe=RECIPE, world_size=4)
+    assert base.interleaved_kv_pages is False
+    assert "interleaved_kv_pages" not in base.to_dict(ctx)
+    assert "interleaved_kv_pages" not in {k for k, _, _ in base.manifest_parameters(ctx)}
+
+    enabled = replace(base, interleaved_kv_pages=True)
+    assert enabled.to_dict(ctx)["interleaved_kv_pages"] is True
+    manifest = {k: (scope, val) for k, scope, val in enabled.manifest_parameters(ctx)}
+    assert manifest["interleaved_kv_pages"] == (ParameterScope.COMBINE, True)
+    assert "interleaved KV slab" in enabled.status_parts(ctx)
+    enabled.validate(ctx)
+
+    with pytest.raises(TypeError, match="interleaved_kv_pages"):
+        replace(base, interleaved_kv_pages=1)
+    with pytest.raises(TypeError, match="interleaved_kv_pages"):
+        continuation_layout(config(), interleaved_kv_pages=1)
+    with pytest.raises(TypeError, match="interleaved_kv_pages"):
+        ContinuationPool.allocate(config(), 2, 2, "cpu", interleaved_kv_pages=1)
+
+    sm103_gpu = SimpleNamespace(capability=(10, 3), total_bytes=96 << 30, integrated=False)
+    sm103_ctx = ParameterContext(recipe=RECIPE, world_size=1, gpus=(sm103_gpu,))
+    with pytest.raises(UsageError, match="SM103"):
+        enabled.validate(sm103_ctx)
+
+    sm103_cfg = SM103Config(placements=(("layer0", ExpertPlacement(experts=1, host=(), hbm=(0,))),))
+    with pytest.raises(ValueError, match="SM103"):
+        PreparationConfig(
+            parameters=replace(_default_parameters(), interleaved_kv_pages=True),
+            devices=(0,),
+            kernel_cache="/tmp/sm103-cache",
+            sm103=sm103_cfg,
+        )

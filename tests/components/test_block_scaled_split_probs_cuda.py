@@ -19,7 +19,10 @@ from hyperflare_recipes.components.markov_sampling import (
     PreparedMarkovProposals,
     fp8_markov_head,
 )
-from hyperflare_recipes.components.parallel_draft import DraftProposalState
+from hyperflare_recipes.components.parallel_draft import (
+    DraftProposalState,
+    _can_fuse_markov_proposals,
+)
 from hyperflare_recipes.components.speculation import (
     DRAFT_RNG_DOMAIN,
     PreparedStochasticVerification,
@@ -619,11 +622,17 @@ def test_cuda_graph_end_to_end_block_scaled_verify_bit_exact_vs_fp32_materialize
         bs_out = bs_verify.output
     else:
         chunk_batch = 4
-        target_chunk = target_dense[:chunk_batch].contiguous()
-        target_valid_chunk = target_valid[:chunk_batch].contiguous()
+        target_chunks = [
+            target_dense[b0:b0 + chunk_batch].contiguous()
+            for b0 in range(0, batch, chunk_batch)
+        ]
+        valid_chunks = [
+            target_valid[b0:b0 + chunk_batch].contiguous()
+            for b0 in range(0, batch, chunk_batch)
+        ]
         bs_verify = PreparedStochasticVerification(
-            probs_bf16, tokens, target_chunk, state, slots, gens, live,
-            rng=rng_bs, draft_valid=draft_valid, target_valid=target_valid_chunk,
+            probs_bf16, tokens, target_chunks[0], state, slots, gens, live,
+            rng=rng_bs, draft_valid=draft_valid, target_valid=valid_chunks[0],
             token_limits=limits, consume_inputs=True, chunk_batch=chunk_batch,
             draft_block_scales=scales,
         )
@@ -631,13 +640,27 @@ def test_cuda_graph_end_to_end_block_scaled_verify_bit_exact_vs_fp32_materialize
         bs_verify_fn = bs_verify.functional()
         scratch = {n: torch.empty(sh, dtype=dt, device=device) for n, (sh, dt) in bs_verify_fn.layout.items()}
         bs_out = SpeculativeAcceptance.allocate(batch, width, device)
-        for b0 in range(0, batch, chunk_batch):
-            bs_verify_fn.run_chunk(
-                scratch, probs_bf16, target_dense[b0:b0 + chunk_batch].contiguous(),
-                target_valid[b0:b0 + chunk_batch].contiguous(),
-                row_offset=b0, out=bs_out, drafts=tokens, draft_valid=draft_valid,
-                token_limits=limits, draft_block_scales=scales,
-            )
+
+        def _run_chunked():
+            prop_op()
+            for chunk_idx, b0 in enumerate(range(0, batch, chunk_batch)):
+                bs_verify_fn.run_chunk(
+                    scratch, probs_bf16, target_chunks[chunk_idx], valid_chunks[chunk_idx],
+                    row_offset=b0, out=bs_out, drafts=tokens, draft_valid=draft_valid,
+                    token_limits=limits, draft_block_scales=scales,
+                )
+
+        # Warm up, capture the full proposal + chunked verification loop in a CUDA graph,
+        # poison outputs, and replay to prove graph-captured bit-exactness.
+        _run_chunked()
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            _run_chunked()
+        bs_out.token_ids.fill_(-99)
+        bs_out.valid.zero_()
+        graph.replay()
+        torch.cuda.synchronize()
 
     assert torch.equal(bs_out.valid, ref_out.valid)
     assert bs_out.valid.all()
@@ -664,3 +687,121 @@ def test_cuda_graph_end_to_end_block_scaled_verify_bit_exact_vs_fp32_materialize
         bad_out = bad_verify()
         assert bad_out.valid[:3].tolist() == [False, False, False]
         assert bad_out.valid[3:].all()
+
+
+def test_can_fuse_markov_b6_second_recipe_and_split_storage_default():
+    from hyperflare_recipes.recipes.deepseek41.config import (
+        _split_proposal_storage_bytes,
+        split_speculative_storage_bytes,
+    )
+
+    # Second-recipe BF16 Markov head geometry (non-129280 vocab, rank 64) fuses at b=6 (even)
+    # and rejects odd batches > 1 or non-contiguous heads.
+    second_recipe_head = torch.empty((152_064, 64), dtype=torch.bfloat16)
+    owner = SimpleNamespace(
+        block_proposal_broadcast=True,
+        markov_runtime=None,
+        weights=SimpleNamespace(draft=SimpleNamespace(markov_head=second_recipe_head)),
+    )
+    assert _can_fuse_markov_proposals(
+        owner, 6, 5, sparse_verification=False, vocabulary_parallel=False, has_markov=True,
+    )
+    assert not _can_fuse_markov_proposals(
+        owner, 5, 5, sparse_verification=False, vocabulary_parallel=False, has_markov=True,
+    )
+    noncontig_owner = SimpleNamespace(
+        block_proposal_broadcast=True,
+        markov_runtime=None,
+        weights=SimpleNamespace(draft=SimpleNamespace(markov_head=second_recipe_head.t())),
+    )
+    assert not _can_fuse_markov_proposals(
+        noncontig_owner, 6, 5, sparse_verification=False, vocabulary_parallel=False, has_markov=True,
+    )
+
+    # Default split_speculative_storage_bytes matches _split_proposal_storage_bytes(block_scaled=False).
+    kwargs = dict(
+        world_size=4,
+        max_concurrency=32,
+        widths=(1, 6),
+        draft_tokens=5,
+        token_capacity=128,
+        graph_budget=64,
+        speculative_schedule="split",
+        dp_ep=True,
+    )
+    default_bytes = split_speculative_storage_bytes(**kwargs)
+    fp32_bytes = split_speculative_storage_bytes(**kwargs, block_scaled_probabilities=False)
+    bf16_bytes = split_speculative_storage_bytes(**kwargs, block_scaled_probabilities=True)
+    assert default_bytes == fp32_bytes
+    assert bf16_bytes < fp32_bytes
+    assert _split_proposal_storage_bytes(32, 6, 129_280) == _split_proposal_storage_bytes(
+        32, 6, 129_280, block_scaled_probabilities=False,
+    )
+
+
+@requires_cuda
+def test_b6_second_recipe_bf16_markov_fused_vs_unfused_smoke():
+    """Verify b=6 fused Markov proposals on a second-recipe BF16 geometry (vocab=152064, rank=64)."""
+    device = torch.device("cuda")
+    batch, width, vocab, rank = 6, 5, 152_064, 64
+    depth = width - 1
+    scale_blocks = triton.cdiv(vocab, MARKOV_SCALE_BLOCK)
+    torch.manual_seed(6152064)
+
+    state = DeviceRequestState.allocate(device, vocab_size=vocab, capacity=batch)
+    state.generation.fill_(1)
+    state.status.fill_(RUNNING)
+    state.parameters[:, 0] = 1.0
+    state.parameters[:, 1] = 1.0
+    state.parameters[:, 3] = 1.0
+    state.seed.copy_(torch.arange(900, 900 + batch, dtype=torch.int64, device=device))
+    slots = torch.arange(batch, dtype=torch.int32, device=device)
+    gens = torch.ones(batch, dtype=torch.int64, device=device)
+    live = torch.tensor([batch], dtype=torch.int32, device=device)
+    seeds = state.seed.view(torch.int64) ^ DRAFT_RNG_DOMAIN
+    offsets = torch.zeros(batch, dtype=torch.int64, device=device)
+
+    base = torch.randn((batch, depth, vocab), dtype=torch.bfloat16, device=device) * 1.6
+    embed = torch.randn((vocab, rank), dtype=torch.bfloat16, device=device) * 0.15
+    head = torch.randn((vocab, rank), dtype=torch.bfloat16, device=device) * 0.15
+    pending = torch.randint(0, vocab, (batch,), dtype=torch.int64, device=device)
+
+    # Fused FP32 probabilities at b=6.
+    tok_fp32 = torch.empty((batch, depth), dtype=torch.int64, device=device)
+    probs_fp32 = torch.empty((batch, depth, vocab), dtype=torch.float32, device=device)
+    valid_fp32 = torch.empty((batch, depth), dtype=torch.bool, device=device)
+    op_fp32 = PreparedMarkovProposals(
+        base, embed, head, pending, tok_fp32, probs_fp32, valid_fp32,
+        state, slots, gens, live, seeds, offsets,
+    )
+    op_fp32.prepare()
+    op_fp32()
+
+    # Fused block-scaled BF16 probabilities at b=6.
+    tok_bs = torch.empty((batch, depth), dtype=torch.int64, device=device)
+    probs_bf16 = torch.empty((batch, depth, vocab), dtype=torch.bfloat16, device=device)
+    scales = torch.empty((batch, depth, scale_blocks), dtype=torch.float32, device=device)
+    valid_bs = torch.empty((batch, depth), dtype=torch.bool, device=device)
+    op_bs = PreparedMarkovProposals(
+        base, embed, head, pending, tok_bs, probs_bf16, valid_bs,
+        state, slots, gens, live, seeds, offsets, block_scales=scales,
+    )
+    op_bs.prepare()
+    op_bs()
+    torch.cuda.synchronize()
+
+    assert valid_fp32.all() and valid_bs.all()
+    assert torch.equal(tok_fp32, tok_bs)
+
+    # Unfused reference: sequentially compute base + embed[prev] @ head.T and softmax in FP32.
+    prev = pending
+    head_f32 = head.float()
+    embed_f32 = embed.float()
+    for step in range(depth):
+        transition = embed_f32[prev] @ head_f32.T
+        ref_probs = torch.softmax(base[:, step].float() + transition, dim=-1)
+        assert (probs_fp32[:, step] - ref_probs).abs().max().item() < 2e-5
+        mat_bs = _materialize_block_scaled(probs_bf16[:, step : step + 1], scales[:, step : step + 1]).squeeze(1)
+        tv_distance = 0.5 * (mat_bs - ref_probs).abs().sum(dim=-1).max().item()
+        assert tv_distance < 2e-3
+        prev = tok_fp32[:, step]

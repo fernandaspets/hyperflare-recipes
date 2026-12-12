@@ -704,7 +704,7 @@ def split_speculative_storage_bytes(
     dp_ep: bool = False,
     dp_ep_narrow_max_fleet_concurrency: int = 0,
     narrow_vocabulary_parallel_sampling: bool = False,
-    block_scaled_probabilities: bool = True,
+    block_scaled_probabilities: bool = False,
     text=TEXT_GEOMETRY,
 ) -> int:
     """Persistent per-rank device bytes for split proposal bridge storage and shared packed grammar masks.
