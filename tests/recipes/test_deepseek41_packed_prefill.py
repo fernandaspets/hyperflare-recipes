@@ -324,3 +324,84 @@ def test_feedback_capture_retains_all_rows_for_packed_prefill():
     )
     assert packed.compact is False
     assert packed.shape == (512, 5120)
+
+
+def test_wide_packed_prefill_included_in_to_dict():
+    default_params = DeepSeek41Parameters()
+    assert default_params.to_dict()["wide_packed_prefill"] is False
+    enabled_params = replace(default_params, packed_prefill=True, wide_packed_prefill=True)
+    assert enabled_params.to_dict()["wide_packed_prefill"] is True
+
+
+@pytest.mark.parametrize("suffix_cap", [128, 256, 512])
+def test_decoder_boundary_row_shard_dma_handles_variable_suffix_capacity(suffix_cap):
+    from hyperflare_recipes.recipes.deepseek41.decoder import PreparedDecoderBoundary
+
+    world_size = 2
+    half_tokens = 512
+    shard_tokens = half_tokens // world_size  # 256
+    boundary = PreparedDecoderBoundary.__new__(PreparedDecoderBoundary)
+    boundary.row_shard_dma = True
+    boundary.shard_csa1 = False
+    boundary.world_size = world_size
+    boundary.half_tokens = half_tokens
+    boundary.shard_tokens = shard_tokens
+    boundary.shard_offset_a_i64 = torch.tensor(0, dtype=torch.int64)
+    boundary.shard_offset_b_i64 = torch.tensor(half_tokens, dtype=torch.int64)
+
+    def fake_mhc(res_in, *, pre_mix, pre_out):
+        s = res_in.shape[0]
+        pre_out.fill_(1.5)
+        r = torch.arange(s * 4 * 5120, dtype=torch.bfloat16).view(s, 4, 5120) % 17
+        p = torch.full((s, 4), 0.25, dtype=torch.float32)
+        c = torch.full((s, 4, 4), 0.125, dtype=torch.float32)
+        n = torch.full((s, 5120), 2.0, dtype=torch.bfloat16)
+        return r, p, c, n
+
+    boundary.mhc = fake_mhc
+    boundary.norm_gather_0 = lambda x: torch.cat((x, x), dim=0)
+    boundary.norm_gather_1 = lambda x, dependencies=(): torch.cat((x, x), dim=0)
+    boundary.global_kv = SimpleNamespace(ratio=1)
+    boundary.global_kv.__call__ = lambda *args, **kwargs: None
+
+    class FakeGlobalKV:
+        ratio = 1
+
+        def __call__(self, *args, **kwargs):
+            return None
+
+    boundary.global_kv = FakeGlobalKV()
+    # Suffix gather returns [world_size * suffix_cap, 25648] by repeating rank-0 local slice.
+    boundary.suffix_gather = lambda x, dependencies=(): torch.cat((x, x), dim=0)
+
+    indices_vec = torch.arange(suffix_cap, dtype=torch.int64) % (2 * half_tokens)
+    live_vec = torch.ones(suffix_cap, dtype=torch.bool)
+    live_vec[-1] = False
+
+    class FakePacking:
+        capacity = suffix_cap
+
+        def begin(self, metadata):
+            return SimpleNamespace(indices=indices_vec, live=live_vec, metadata=metadata)
+
+    boundary.packing = FakePacking()
+    incoming = (
+        torch.zeros((shard_tokens, 4, 5120), dtype=torch.bfloat16),
+        torch.zeros((shard_tokens, 4, 5120), dtype=torch.bfloat16),
+    )
+    pre_mix = (
+        torch.zeros((shard_tokens, 4), dtype=torch.float32),
+        torch.zeros((shard_tokens, 4), dtype=torch.float32),
+    )
+    indices = SimpleNamespace(compressed=lambda ratio: None, angles=None)
+    suffix_out, carry_out, attn_mix_suffix = boundary(incoming, pre_mix, SimpleNamespace(), indices)
+    residual_suffix, post_suffix, comb_suffix, norm_out = carry_out
+    assert residual_suffix.shape == (suffix_cap, 4, 5120)
+    assert norm_out.shape == (suffix_cap, 5120)
+    assert post_suffix.shape == (suffix_cap, 4)
+    assert comb_suffix.shape == (suffix_cap, 4, 4)
+    assert attn_mix_suffix.shape == (suffix_cap, 4)
+    assert suffix_out.indices.shape == (suffix_cap,)
+    # Inactive trailing row must be cleanly zeroed.
+    assert torch.all(norm_out[-1] == 0)
+    assert torch.all(attn_mix_suffix[-1] == 0)

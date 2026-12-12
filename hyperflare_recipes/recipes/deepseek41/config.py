@@ -682,12 +682,16 @@ def split_speculative_storage_bytes(
     wide_vocab_shard = (
         _padded_partition_width(vocab, effective_world, alignment=64) if wide_vp else vocab
     )
+    wide_has_storage = bool(wide_shapes or not split_draft_tokens) and wide_max_batch > 0
     total = _split_proposal_storage_bytes(
         wide_max_batch,
         logical_width,
         wide_vocab_shard,
         vocabulary_parallel_sampling=wide_vp,
-    ) if wide_shapes or not split_draft_tokens else 0
+    ) if wide_has_storage else 0
+    wide_probs_numel = (
+        wide_max_batch * (logical_width - 1) * wide_vocab_shard if wide_has_storage else 0
+    )
     narrow_max_batch = 0
     if dp_ep and dp_ep_narrow_max_fleet_concurrency > 0:
         narrow_shapes = _split_packed_shapes(
@@ -706,13 +710,18 @@ def split_speculative_storage_bytes(
             if narrow_vp
             else vocab
         )
-        if narrow_shapes or not split_draft_tokens:
-            total += _split_proposal_storage_bytes(
+        if (narrow_shapes or not split_draft_tokens) and narrow_max_batch > 0:
+            narrow_bytes = _split_proposal_storage_bytes(
                 narrow_max_batch,
                 logical_width,
                 narrow_vocab_shard,
                 vocabulary_parallel_sampling=narrow_vp,
             )
+            narrow_probs_numel = narrow_max_batch * (logical_width - 1) * narrow_vocab_shard
+            if wide_probs_numel >= narrow_probs_numel:
+                # Matches _allocate_split_proposal_storage aliasing narrow FP32 probabilities onto wide.
+                narrow_bytes -= narrow_probs_numel * 4
+            total += narrow_bytes
     if packed_grammar_mask:
         max_split_batch = max(wide_max_batch, narrow_max_batch)
         if max_split_batch > 0:

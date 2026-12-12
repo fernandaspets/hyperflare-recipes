@@ -104,18 +104,41 @@ class PreparedDecoderSuffix:
         starts = source.starts + skipped
         pages = source.page_table
         sample_count = source.sample_indices.numel()
+        src_ends = source.query_start_loc[1:].long()
+        out_last = (out_ends - 1).clamp_min(out_begins).clamp(0, cap - 1)
+        out_first = out_begins.clamp(0, cap - 1)
         if sample_count == batch:
+            if device.type == "cpu":
+                live_req = kept > 0
+                if bool(((source.sample_indices < src_begins) | (source.sample_indices >= src_ends))[live_req].any()):
+                    raise ValueError(
+                        "multi-request decoder suffix requires sample_indices within each live request's trailing window"
+                    )
             sample_delta = out_begins - src_begins
-            sample_indices = (source.sample_indices + sample_delta).clamp(0, cap - 1)
+            sample_indices = (source.sample_indices + sample_delta).clamp(min=out_first, max=out_last)
         elif sample_count > 0 and sample_count % batch == 0:
             per_req = sample_count // batch
+            if device.type == "cpu":
+                s_mat = source.sample_indices.view(batch, per_req)
+                live_req = kept > 0
+                if bool(((s_mat < src_begins[:, None]) | (s_mat >= src_ends[:, None]))[live_req].any()):
+                    raise ValueError(
+                        "multi-request decoder suffix requires sample_indices within each live request's trailing window"
+                    )
             sample_delta = (out_begins - src_begins)[:, None].expand(batch, per_req).reshape(-1)
-            sample_indices = (source.sample_indices + sample_delta).clamp(0, cap - 1)
+            lo = out_first[:, None].expand(batch, per_req).reshape(-1)
+            hi = out_last[:, None].expand(batch, per_req).reshape(-1)
+            sample_indices = (source.sample_indices + sample_delta).clamp(min=lo, max=hi)
         else:
-            src_ends = source.query_start_loc[1:].long()
             s_req = (source.sample_indices.long()[:, None] >= src_ends[None, :]).sum(1).clamp(max=batch - 1)
+            if device.type == "cpu":
+                live_s = kept[s_req] > 0
+                if bool(((source.sample_indices < src_begins[s_req]) | (source.sample_indices >= src_ends[s_req]))[live_s].any()):
+                    raise ValueError(
+                        "multi-request decoder suffix requires sample_indices within each live request's trailing window"
+                    )
             sample_delta = out_begins[s_req] - src_begins[s_req]
-            sample_indices = (source.sample_indices + sample_delta).clamp(0, cap - 1)
+            sample_indices = (source.sample_indices + sample_delta).clamp(min=out_first[s_req], max=out_last[s_req])
         metadata = Metadata(
             token_ids=torch.where(live, source.token_ids[indices], 0),
             sample_indices=sample_indices,

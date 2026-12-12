@@ -225,7 +225,6 @@ class DeepSeek41Parameters(RecipeParameters):
         help="also prepare wide per-request (w > 128, p <= 2048) packed multi-request terminal"
              " prefill shapes using per-request bounded decoder suffix replay; requires --packed-prefill",
         status_label=lambda v: "wide packed prefill" if v else None,
-        in_dict=False,
     )
     dp_ep: bool = param(
         False,
@@ -1133,7 +1132,7 @@ RECIPE = Recipe(
             draft_prefix_selection="gpu",
             graph_budget=64,
         ),
-        vision=VisionParameters(),
+        vision=VisionParameters(separable_encoder=True),
         prompt_logprobs=PromptLogprobsParameters(),
     ),
     max_images=4,

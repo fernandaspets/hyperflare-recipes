@@ -656,23 +656,24 @@ class PreparedDecoderBoundary:
 
             st_a = torch.cat((p_a, c_a.view(s, 16), attn_mix_a), dim=1)
             st_b = torch.cat((p_b, c_b.view(s, 16), attn_mix_b), dim=1)
-            local_128 = torch.cat(
+            cap = idx.shape[0]
+            local_suffix = torch.cat(
                 (_select_local_i16(r_a, r_b), _select_local_i16(norm_a_sh, norm_b_sh), _select_local_i16(st_a, st_b)),
                 dim=1,
             ).view(torch.bfloat16)
-            gathered_i16 = self.suffix_gather(local_128, dependencies=(kv_dep,)).view(
-                self.world_size, 128, 25648).view(torch.int16)
+            gathered_i16 = self.suffix_gather(local_suffix, dependencies=(kv_dep,)).view(
+                self.world_size, cap, 25648).view(torch.int16)
             owner = torch.where(idx < h, idx // s, (idx - h) // s).clamp(0, self.world_size - 1)
-            selected_i16 = gathered_i16[owner, torch.arange(128, device=idx.device)]
+            selected_i16 = gathered_i16[owner, torch.arange(cap, device=idx.device)]
             selected_i16 = torch.where(suffix.live[:, None], selected_i16, 0)
-            selected_128 = selected_i16.view(torch.bfloat16)
-            residual_128 = selected_128[:, :20480].contiguous().view(128, 4, 5120)
-            norm_128 = selected_128[:, 20480:25600].contiguous()
+            selected_suffix = selected_i16.view(torch.bfloat16)
+            residual_suffix = selected_suffix[:, :20480].contiguous().view(cap, 4, 5120)
+            norm_suffix = selected_suffix[:, 20480:25600].contiguous()
             state_f32 = selected_i16[:, 25600:].contiguous().view(torch.float32)
-            post_128 = state_f32[:, :4].contiguous()
-            comb_128 = state_f32[:, 4:20].contiguous().view(128, 4, 4)
-            attn_mix_128 = state_f32[:, 20:24].contiguous()
-            return suffix, (residual_128, post_128, comb_128, norm_128), attn_mix_128
+            post_suffix = state_f32[:, :4].contiguous()
+            comb_suffix = state_f32[:, 4:20].contiguous().view(cap, 4, 4)
+            attn_mix_suffix = state_f32[:, 20:24].contiguous()
+            return suffix, (residual_suffix, post_suffix, comb_suffix, norm_suffix), attn_mix_suffix
         if getattr(self, "row_shard_roce", False):
             attn_mix_sh = torch.empty_like(pre_mix)
             r_sh, p_sh, c_sh, norm_sh = self.mhc(*incoming, pre_mix=pre_mix, pre_out=attn_mix_sh)
@@ -3107,12 +3108,14 @@ class PreparedLayer:
 
 class PreparedDecoder:
     supports_local_compact_logits = True
+    supports_chunked_head = True
 
     def __init__(self, weights, tables, scratch, metadata, pool, *, mode, runtime,
                  vocabulary_runtime, coordinator, session, name, workspace,
                  vision=None, mla_compute_mode="auto", scoring=None, vocabulary_parallel=False, examples=None,
                  suffix_runtime=None, kv_runtime=None, encoder_only=False, row_shard_prefill=False,
                  row_shard_attention=False, lookahead_inputs=None, compact_logits=False,
+                 head_chunk_rows: int | None = None,
                  dp_ep: bool = False, ep_runtime=None,
                  ep_dispatch_codec: str = "mxfp8",
                  ep_hetero_recv_tokens: int = 0,
@@ -3150,6 +3153,8 @@ class PreparedDecoder:
         self.encoder_only = bool(encoder_only)
         self._compact_logits_requested = bool(compact_logits)
         self.compact_logits = False
+        self._head_chunk_rows_requested = None if head_chunk_rows is None else int(head_chunk_rows)
+        self.head_chunk_rows = None
         self.vision = vision if mode == "prefill" and metadata.starts.numel() == 1 else None
         self.table_requests = PreparedTableRequests(
             tables, metadata, pool, session=session, name=name + ".table_requests",
@@ -3751,6 +3756,26 @@ class PreparedDecoder:
             self.local_logits = local_slice
             self.head.functional(session=session, dynamic_indices=False)
             return
+        chunk_rows = getattr(self, "_head_chunk_rows_requested", None)
+        if (
+            chunk_rows is not None
+            and chunk_rows >= 128
+            and not self.compact_head
+            and not vocabulary_parallel
+            and (dp_ep or (vocabulary_runtime is None and weights.shard.world_size == 1))
+            and head_rows > chunk_rows
+            and head_rows % chunk_rows == 0
+            and isinstance(weights.head, torch.Tensor)
+        ):
+            self.head_chunk_rows = chunk_rows
+            self.head_hidden = scratch.hidden[:chunk_rows]
+            local_slice = scratch.local_logits[:chunk_rows]
+            self.head = PreparedVocabularyProjection(self.head_hidden, weights.head, local_slice,
+                local_slice, runtime=None, coordinator=coordinator,
+                session=session, name=name + ".head", row_indices=None, gather=False, workspace=workspace)
+            self.local_logits = local_slice
+            self.head.functional(session=session, dynamic_indices=False)
+            return
         head_output = scratch.logits
         if vocabulary_parallel and self.compact_head:
             # Declare expanded local logits independently of the physical projection rows.
@@ -3815,6 +3840,14 @@ class PreparedDecoder:
             )
         )
 
+    @property
+    def head_weight(self) -> torch.Tensor | None:
+        head = getattr(self.weights, "head", None)
+        return head if isinstance(head, torch.Tensor) else None
+
+    def project_head(self, hidden_chunk: torch.Tensor, *, output: torch.Tensor | None = None) -> torch.Tensor:
+        return self.head.projection(hidden_chunk, output=output)
+
     def __call__(
         self,
         metadata,
@@ -3822,6 +3855,7 @@ class PreparedDecoder:
         draft_ctx: torch.Tensor | None = None,
         draft_surv: torch.Tensor | None = None,
         skip_embed_prefetch: bool = False,
+        defer_head: bool = False,
     ):
         source_metadata = metadata
         if getattr(self.weights, "steering", None) is not None and getattr(metadata, "steering_scale", None) is None:
@@ -4033,8 +4067,16 @@ class PreparedDecoder:
         else:
             hidden = torch.empty_like(collapsed)
             normalize(collapsed, self.weights.norm, hidden, self.weights.config.text["rms_norm_eps"])
-        logits = self.head(hidden, row_indices=samples if (self.compact_head and not self.compact_logits) else None)
-        if self.compact_head and not self.compact_logits:
+        if defer_head:
+            logits = None
+        elif getattr(self, "head_chunk_rows", None) is not None:
+            chunk = self.head_chunk_rows
+            logits = torch.empty((hidden.shape[0], self.weights.head.shape[0]), dtype=torch.float32, device=hidden.device)
+            for r0 in range(0, hidden.shape[0], chunk):
+                self.project_head(hidden[r0:r0 + chunk], output=logits[r0:r0 + chunk])
+        else:
+            logits = self.head(hidden, row_indices=samples if (self.compact_head and not self.compact_logits) else None)
+        if not defer_head and self.compact_head and not self.compact_logits:
             hidden = hidden[samples]
         if aux_inputs is not None:
             parts = [_mean_four_streams_bf16(residual_in) for residual_in in aux_inputs]
