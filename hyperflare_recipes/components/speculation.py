@@ -2432,8 +2432,11 @@ class PreparedSpeculativeStateCommit:
         batch, width = inputs.shape
         block_w = 1 if width == 1 else max(8, triton.next_power_of_2(width))
         return (
-            inputs.is_cuda and batch <= 128 and state.capacity <= 128
-            and triton.next_power_of_2(batch) * block_w <= 1024
+            inputs.is_cuda and batch <= 256 and state.capacity <= 512
+            and (
+                triton.next_power_of_2(batch) * block_w <= 1024
+                or (block_w <= 8 and triton.next_power_of_2(batch) * block_w <= 2048)
+            )
             and state.consumed_tokens.ndim == 1 and state.consumed_tokens.shape == (state.capacity,)
             and state.consumed_tokens.dtype == torch.int64
             and state.rng_counter.ndim == 1 and state.rng_counter.numel() == state.capacity
@@ -2575,7 +2578,9 @@ class PreparedSpeculativeStateCommit:
                 num_warps = 4
             else:
                 num_warps = 8
-            if max(block_b, block_c) > 64:
+            if max(block_b, block_c) > 128:
+                num_warps = max(num_warps, 8)
+            elif max(block_b, block_c) > 64:
                 num_warps = max(num_warps, 4)
             torch.library.wrap_triton(_fused_speculative_commit_kernel)[(1,)](
                 state.generation, state.status, state.error_code, state.consumed_tokens,
@@ -2610,7 +2615,7 @@ class PreparedSpeculativeStateCommit:
                 RUNNING_STATE=RUNNING, FINISHED_STATE=FINISHED, ERROR_STATE=ERROR,
                 ERR_INVALID_DIST=INVALID_DISTRIBUTION, ERR_DUP_SLOT=DUPLICATE_SLOT,
                 ERR_INVALID_SPEC=INVALID_SPECULATION,
-                num_warps=num_warps, num_stages=1,
+                num_warps=num_warps, num_stages=1, maxnreg=255,
             )
             if stage_pool:
                 state.consumed_tokens.copy_(consumed_stage)

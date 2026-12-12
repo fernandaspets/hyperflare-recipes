@@ -59,9 +59,19 @@ def _fake_cuda_tensor(shape, dtype=torch.int64, *, stride=None):
         (128, 128, 8, True),
         (128, 128, 1, True),
         (128, 64, 8, True),
-        (128, 256, 8, False),
-        (256, 128, 8, False),
+        (128, 256, 8, True),
+        (256, 128, 8, True),
+        (256, 256, 8, True),
+        (256, 256, 1, True),
+        (256, 512, 8, True),
+        (64, 256, 16, True),
+        (32, 256, 32, True),
+        (64, 64, 32, False),
         (128, 128, 16, False),
+        (256, 256, 16, False),
+        (512, 512, 8, False),
+        (257, 256, 8, False),
+        (256, 513, 8, False),
     ],
 )
 def test_can_fuse_triton_c128_gate(batch, capacity, width, expected):
@@ -141,6 +151,12 @@ def _build_commit_fixture(batch: int, capacity: int, width: int, vocab: int, *, 
         slots[80] = 5
         slots[65] = 1
         slots[115] = 1
+        if batch >= 256:
+            # Also exercise duplicate rows and unowned slots crossing the 128-row boundary.
+            slots[200] = 5
+            slots[190] = 10
+            if capacity >= 256:
+                slots[150] = 155
     else:
         slots[3] = 90
         slots[7] = 110
@@ -204,7 +220,10 @@ def _build_commit_fixture(batch: int, capacity: int, width: int, vocab: int, *, 
 
 
 @pytest.mark.parametrize("stage_pool", [False, True])
-@pytest.mark.parametrize(("batch", "capacity", "width"), [(128, 128, 8), (64, 128, 8), (16, 128, 8)])
+@pytest.mark.parametrize(
+    ("batch", "capacity", "width"),
+    [(128, 128, 8), (64, 128, 8), (16, 128, 8), (128, 256, 8), (256, 256, 8), (256, 512, 8)],
+)
 def test_fused_speculative_commit_c128_interpret_parity(batch, capacity, width, stage_pool):
     if os.environ.get("TRITON_INTERPRET") != "1":
         pytest.skip("run with TRITON_INTERPRET=1 to interpret _fused_speculative_commit_kernel on CPU")
@@ -293,7 +312,14 @@ def test_fused_speculative_commit_c128_interpret_parity(batch, capacity, width, 
         assert int(t_state.error_code[83].item()) == INVALID_SPECULATION
         assert int(t_state.status[84].item()) == FINISHED
         assert int(t_state.status[85].item()) == FINISHED
-        assert int(t_rec[1, 125, 4].item()) == -1
-        assert float(t_surv[1, 125, 0].item()) == -1.0
+        assert int(t_rec[1, batch - 3, 4].item()) == -1
+        assert float(t_surv[1, batch - 3, 0].item()) == -1.0
         assert int(t_rec[1, 65, 4].item()) == -1  # vacated by moving row 65 to slot 1
         assert int(t_rec[1, 71, 4].item()) == -1  # vacated by moving row 71 to slot 10
+        if batch >= 256:
+            assert int(t_rec[1, 190, 4].item()) == -1  # vacated by moving row 190 to slot 10
+            assert int(t_rec[1, 200, 4].item()) == -1  # vacated by moving row 200 to slot 5
+            if capacity >= 256:
+                assert int(t_rec[1, 150, 4].item()) == -1
+            if capacity > batch:
+                assert int(t_rec[1, capacity - 1, 4].item()) == -1
