@@ -83,6 +83,7 @@ from .config import (
     DFly2Config,
     EP_NUM_BANKS,
     _split_packed_shapes,
+    can_alias_draft_ep_collective,
     narrow_batch_capacities,
     narrow_packed_speculative_shapes,
     narrow_pcie_all_reduce_tokens as _narrow_pcie_all_reduce_tokens,
@@ -607,8 +608,17 @@ class PreparationConfig(BasePreparationConfig):
 
     @property
     def packed_speculative_depth_shapes(self):
-        return _packed_speculative_depth_shapes(self.max_active, self.speculative_widths,
-            self.speculative_token_capacity, self.speculative_graph_budget) if self.draft_tokens else ()
+        if not self.draft_tokens:
+            return ()
+        widths = self.exported_speculative_widths
+        capacity = (
+            self.exported_speculative_token_capacity
+            if self.speculative_schedule == "split" and self.split_speculative_drafts
+            else self.speculative_token_capacity
+        )
+        return _packed_speculative_depth_shapes(
+            self.max_active, widths, capacity, self.speculative_graph_budget
+        )
 
     @property
     def decode_tokens(self):
@@ -2618,10 +2628,20 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             max(1, config.request_capacity * config.draft_block_size),
             EP_MAX_LOCAL_TOKENS,
         )
+        # Aliasing shares ep_collective's IPC slab, epoch bank ring, and scratch views
+        # (alias_scratch=True). Target and draft EP rounds MUST remain strictly serialized
+        # (no concurrent dispatch/combine overlap on separate streams) and EpDispatchResult
+        # views must be consumed before the next owner/sibling round starts. Captured-graph
+        # replay on the single execution stream guarantees this ordering (reinforced by
+        # b12x's concurrent-round guard on aliased EpAllToAll instances).
         alias_draft_ep = (
             ep_collective is not None
-            and draft_ep_max_local <= ep_max_local
-            and weights.config.draft.top_k <= weights.config.text["num_experts_per_tok"]
+            and can_alias_draft_ep_collective(
+                max_local_tokens=ep_max_local,
+                draft_max_local_tokens=draft_ep_max_local,
+                target_topk=weights.config.text["num_experts_per_tok"],
+                draft_topk=weights.config.draft.top_k,
+            )
         )
         draft_ep_collective = (
             create_ep_all_to_all_runtime(

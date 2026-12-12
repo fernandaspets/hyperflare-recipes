@@ -611,19 +611,27 @@ def test_inplace_compact_logprobs_chosen_fallback_h5120_precision():
     )
     torch.cuda.synchronize(device)
 
-    # Compare the fallback chosen-token logprob against exact bf16_gemv.mm log_softmax at H=5120.
+    # Compare the fallback chosen-token logprob against both the FP32 chosen-token dot
+    # minus logsumexp (direct mathematical target of the tiled fallback kernel) and the
+    # bf16_gemv.mm log_softmax reference at real H=5120.
     ref_log_probs = torch.log_softmax(logits_base, dim=-1)
-    max_diff = 0.0
+    ref_lse = torch.logsumexp(logits_base, dim=-1)
+    max_diff_gemm = 0.0
+    max_diff_fp32_dot = 0.0
     for b in range(batch):
         row_idx = int(qstarts[b].item()) + 4
         tok = int(fallback_toks[b].item())
         got_tok = int(comp.logprobs[0, b, 4, 0].item())
         got_lp = comp.logprobs[0, b, 4, 1].view(torch.float32).item()
-        ref_lp = ref_log_probs[row_idx, tok].item()
+        ref_lp_gemm = ref_log_probs[row_idx, tok].item()
+        ref_dot_fp32 = torch.dot(hidden[row_idx].float(), head_weight[tok].float()).item()
+        ref_lp_fp32 = ref_dot_fp32 - ref_lse[row_idx].item()
         assert got_tok == tok
-        max_diff = max(max_diff, abs(got_lp - ref_lp))
-    # BF16 tensor-core GEMM vs tiled FP32 dot product matches closely at H=5120 (within BF16 rounding).
-    assert max_diff < 5e-3, f"H=5120 chosen fallback max_diff={max_diff:.6e}"
+        max_diff_gemm = max(max_diff_gemm, abs(got_lp - ref_lp_gemm))
+        max_diff_fp32_dot = max(max_diff_fp32_dot, abs(got_lp - ref_lp_fp32))
+    # Tight precision gates defending the measured ~1e-6 FP32 tiled fallback dot accuracy at H=5120.
+    assert max_diff_fp32_dot < 5e-5, f"H=5120 chosen fallback vs FP32 dot max_diff={max_diff_fp32_dot:.6e}"
+    assert max_diff_gemm < 5e-5, f"H=5120 chosen fallback vs GEMM log_softmax max_diff={max_diff_gemm:.6e}"
 
     del hidden, head_weight, logits_base
     gc.collect()
@@ -646,7 +654,8 @@ def test_inplace_compact_prepare_no_clone_spike_and_prepare_scores_cuda():
     qstarts[1:] = lengths.cumsum(0, dtype=torch.int32)
     token_requests = torch.arange(batch, dtype=torch.int64, device=device).repeat_interleave(width)
     sample_indices = torch.arange(tokens, dtype=torch.int64, device=device)
-    logits = torch.randn((tokens, vocab), dtype=torch.float32, device=device)
+    logits_orig = torch.randn((tokens, vocab), dtype=torch.float32, device=device)
+    logits = logits_orig.clone()
 
     op = PreparedSpeculativeDistributions(
         logits, req, slots, gens, live_rows, drafts,
@@ -667,10 +676,40 @@ def test_inplace_compact_prepare_no_clone_spike_and_prepare_scores_cuda():
     assert peak_delta < logits.nbytes, (
         f"prepare() allocated {peak_delta} B >= logits.nbytes ({logits.nbytes} B)"
     )
-    # Note 6: prepare_scores() must succeed cleanly on inplace_probabilities=True.
-    safe, params = op.prepare_scores()
-    assert safe.shape == (batch,) and params.shape == (batch, req.parameters.shape[1])
 
-    del op, logits
+    # #161 rev=8497 Note 4: verify prepare_scores() values (safe, params, and in-place
+    # scored logits) match a fresh out-of-place prepare_scores() on identical fresh logits
+    # (both filter_batch < compact_rows chunked path and filter_batch == compact_rows).
+    for fb in (16, tokens):
+        inplace_logits = logits_orig.clone()
+        ref_logits = logits_orig.clone()
+        op_in = PreparedSpeculativeDistributions(
+            inplace_logits, req, slots, gens, live_rows, drafts,
+            token_limits=lengths, filter_batch=fb,
+            compact_batch=batch, compact_width=width,
+            token_requests=token_requests, query_start_loc=qstarts,
+            sample_indices=sample_indices, sample_limits=lengths,
+            inplace_probabilities=True,
+        )
+        op_ref = PreparedSpeculativeDistributions(
+            ref_logits, req, slots, gens, live_rows, drafts,
+            token_limits=lengths, filter_batch=fb,
+            compact_batch=batch, compact_width=width,
+            token_requests=token_requests, query_start_loc=qstarts,
+            sample_indices=sample_indices, sample_limits=lengths,
+            inplace_probabilities=False,
+        )
+        safe_in, params_in = op_in.prepare_scores()
+        safe_ref, params_ref = op_ref.prepare_scores()
+        torch.cuda.synchronize(device)
+        assert torch.equal(safe_in, safe_ref)
+        torch.testing.assert_close(params_in, params_ref, atol=0, rtol=0)
+        if fb < tokens:
+            torch.testing.assert_close(op_in.probabilities, op_ref.probabilities, atol=0, rtol=0)
+        else:
+            torch.testing.assert_close(op_in.scores, op_ref.scores, atol=0, rtol=0)
+        del op_in, op_ref, inplace_logits, ref_logits
+
+    del op, logits, logits_orig
     gc.collect()
     torch.cuda.empty_cache()

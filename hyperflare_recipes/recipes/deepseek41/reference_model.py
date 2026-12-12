@@ -459,13 +459,17 @@ def prepare_target_head_projection(model, rows: int, *, device, session, workspa
     target_head = getattr(model, "target_head", None)
     if target_head is None:
         return None, torch.float32
-    from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
+    from hyperflare_recipes.components.vocabulary import (
+        PreparedVocabularyProjection,
+        draft_head_activation_mode,
+    )
 
     source = torch.empty((rows, model.cfg.hidden_size), dtype=torch.bfloat16, device=device)
     output = torch.empty((rows, model.cfg.vocab_size), dtype=torch.bfloat16, device=device)
     projection = PreparedVocabularyProjection(
         source, target_head, output, output, runtime=None, session=session,
-        coordinator=None, name=name, workspace=workspace, gather=False,
+        coordinator=None, name=name, activation_mode=draft_head_activation_mode(target_head),
+        workspace=workspace, gather=False,
     ).functional(session=session)
     return projection, torch.bfloat16
 

@@ -1156,3 +1156,36 @@ def test_exported_speculative_widths_for_split_speculative_drafts():
         devices=(0, 1, 2, 3),
     )
     assert c1024_both.exported_speculative_token_capacity == 2048
+
+    # #161 rev=8497 Note 6: packed_speculative_depth_shapes (used by --speculative-reference-graphs)
+    # stays strictly within exported_speculative_widths and exported_speculative_token_capacity.
+    for cfg_base in (c1_split5, c1024_split5, c1024_tight, c1024_both):
+        cfg = PreparationConfig(
+            parameters=replace(
+                cfg_base.parameters,
+                speculation=replace(cfg_base.parameters.speculation, graph_budget=128),
+            ),
+            devices=cfg_base.devices,
+        )
+        shapes = cfg.packed_speculative_depth_shapes
+        assert shapes, "expected non-empty packed_speculative_depth_shapes"
+        assert all(w in cfg.exported_speculative_widths for _, w, _ in shapes)
+        assert max(t for _, _, t in shapes) <= cfg.exported_speculative_token_capacity
+    c1024_split5_ref = PreparationConfig(
+        parameters=replace(
+            c1024_split5.parameters,
+            speculation=replace(c1024_split5.parameters.speculation, graph_budget=128),
+        ),
+        devices=(0, 1, 2, 3),
+    )
+    c1024_both_ref = PreparationConfig(
+        parameters=replace(
+            c1024_both.parameters,
+            speculation=replace(c1024_both.parameters.speculation, graph_budget=128),
+        ),
+        devices=(0, 1, 2, 3),
+    )
+    assert max(w for _, w, _ in c1024_split5_ref.packed_speculative_depth_shapes) == 6
+    assert max(t for _, _, t in c1024_split5_ref.packed_speculative_depth_shapes) == 1536
+    assert max(w for _, w, _ in c1024_both_ref.packed_speculative_depth_shapes) == 8
+    assert max(t for _, _, t in c1024_both_ref.packed_speculative_depth_shapes) == 2048

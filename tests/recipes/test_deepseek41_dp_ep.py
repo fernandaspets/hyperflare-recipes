@@ -1218,6 +1218,91 @@ def test_create_ep_all_to_all_runtime_forwards_alias_from_when_supported(monkeyp
     assert legacy_calls == [(1792, 3)]
 
 
+def test_can_alias_draft_ep_collective_and_recipe_planning_parity(monkeypatch):
+    """#161 rev=8497 Notes 1 & 2: planner and bootstrap share one alias gate and honor installed b12x alias support."""
+    from ignition.parameters import ParameterContext, SpeculationParameters
+    from hyperflare_recipes.recipes.deepseek41.config import (
+        DRAFT_DEFAULT_TOP_K,
+        TEXT_GEOMETRY,
+        can_alias_draft_ep_collective,
+    )
+    from hyperflare_recipes.recipes.deepseek41.recipe import DeepSeek41Parameters
+
+    assert can_alias_draft_ep_collective(max_local_tokens=2048, draft_max_local_tokens=1792) is True
+    assert can_alias_draft_ep_collective(max_local_tokens=2048, draft_max_local_tokens=0) is False
+    assert can_alias_draft_ep_collective(max_local_tokens=1024, draft_max_local_tokens=1792) is False
+    assert (
+        can_alias_draft_ep_collective(
+            max_local_tokens=2048,
+            draft_max_local_tokens=1792,
+            target_topk=TEXT_GEOMETRY["num_experts_per_tok"],
+            draft_topk=TEXT_GEOMETRY["num_experts_per_tok"] + 1,
+        )
+        is False
+    )
+    assert (
+        can_alias_draft_ep_collective(
+            max_local_tokens=2048,
+            draft_max_local_tokens=1792,
+            alias_supported=False,
+        )
+        is False
+    )
+    # dp_ep_collective_bytes respects custom draft_topk through the shared helper.
+    aliased = dp_ep_collective_bytes(
+        4, max_local_tokens=2048, draft_max_local_tokens=1792, draft_topk=DRAFT_DEFAULT_TOP_K, alias_draft=True,
+    )
+    unaliased_topk = dp_ep_collective_bytes(
+        4, max_local_tokens=2048, draft_max_local_tokens=1792, draft_topk=8, alias_draft=True,
+    )
+    assert unaliased_topk > aliased
+
+    # Note 1: recipe.adjust_weights_bytes queries ep_all_to_all_supports_alias() so planner
+    # weights_bytes matches runtime when b12x predates alias_from.
+    params = DeepSeek41Parameters(
+        dp_ep=True,
+        max_concurrency=256,
+        speculation=SpeculationParameters(
+            draft_tokens=7,
+            max_draft_tokens=7,
+            packed_verification=True,
+            token_capacity=2048,
+            draft_prefix_selection="gpu",
+        ),
+    )
+    ctx = ParameterContext(world_size=4)
+    base_weights = 1 << 30
+    monkeypatch.setattr(
+        "hyperflare_recipes.components.collectives.ep_all_to_all_supports_alias",
+        lambda: True,
+    )
+    bytes_aliased = params.adjust_weights_bytes(base_weights, ctx)
+    monkeypatch.setattr(
+        "hyperflare_recipes.components.collectives.ep_all_to_all_supports_alias",
+        lambda: False,
+    )
+    bytes_unaliased = params.adjust_weights_bytes(base_weights, ctx)
+    expected_draft_channel = (
+        dp_ep_collective_bytes(
+            4,
+            max_local_tokens=params.effective_ep_max_local_tokens(4),
+            draft_max_local_tokens=256 * 7,
+            dispatch_codec=params.ep_dispatch_codec,
+            combine_codec=params.ep_combine_codec,
+            alias_draft=False,
+        )
+        - dp_ep_collective_bytes(
+            4,
+            max_local_tokens=params.effective_ep_max_local_tokens(4),
+            draft_max_local_tokens=256 * 7,
+            dispatch_codec=params.ep_dispatch_codec,
+            combine_codec=params.ep_combine_codec,
+            alias_draft=True,
+        )
+    )
+    assert bytes_unaliased - bytes_aliased == expected_draft_channel > 0
+
+
 def test_prepared_ep_all_to_all_persistent_caching_priming_and_public_buffers():
     class _CountingRuntime:
         def __init__(self):

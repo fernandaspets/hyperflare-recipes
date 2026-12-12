@@ -800,12 +800,15 @@ class DeepSeek41Parameters(RecipeParameters):
                     max(1, request_capacity(self.max_concurrency) * self.speculation.draft_tokens),
                     EP_MAX_LOCAL_TOKENS,
                 )
+            from hyperflare_recipes.components.collectives import ep_all_to_all_supports_alias
+
             ep_buffers = dp_ep_collective_bytes(
                 context.world_size,
                 max_local_tokens=ep_max_local,
                 draft_max_local_tokens=draft_max_local,
                 dispatch_codec=self.ep_dispatch_codec,
                 combine_codec=self.ep_combine_codec,
+                alias_draft=ep_all_to_all_supports_alias(),
             )
             narrow_bytes = 0
             if self.dp_ep_narrow_max_fleet_concurrency > 0:
