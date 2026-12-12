@@ -205,6 +205,18 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
     project-owner approval prior to upstream merge. Exported `--packed-prefill`
     graphs follow the text-only `terminal_prefill` contract with
     `token_capacity = max_query_tokens` (`128`) and no vision metadata bindings.
+  - **`--interleaved-kv-pages`:** Opt-in (default off) KV pool layout that packs
+    all eight DeepSeek V4.1 compressed KV planes
+    (`layer{2,8,14,20}.{latent_page,index_page}`) into a single 256 B-aligned
+    `[pages, 113_920]` slab (`cache.kv_pages`, zero internal padding) instead of
+    eight separate GPU plane allocations. Preserves `continuation_layout`
+    `row_bytes`, `page_bytes`, and Selene `codec_layout` field encodings
+    (`LATENT_FP4` on all four latent planes and `BYTES` on all four index planes)
+    while collapsing eight per-plane host/NVMe offload DMAs and four snapshot
+    partial-page copy launches into one contiguous slab transfer (reducing the
+    4 KiB-padded offload record from `135,168` B to `114,688` B, `-15.15%`).
+    Emitted as a `COMBINE` parameter in `PreparationManifest` when enabled and
+    omitted at default; rejected on single-GPU reference SM103 preparation.
 - **DGX Spark TP3 note:** On GB10, TP3 with concurrency 32, 4 image slots, 7
   DSpark drafts, BF16 MLA, and CSF scales uses ~104.7 GiB/rank before cache
   backing; serve with `--memory-limit=-1G` (a 4 GiB reserve leaves insufficient

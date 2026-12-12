@@ -22,7 +22,7 @@ from hyperflare_recipes.recipes.deepseek41.pool import (
     page_bytes,
     page_specs,
 )
-from hyperflare_recipes.recipes.deepseek41.recipe import DeepSeek41Parameters, RECIPE
+from hyperflare_recipes.recipes.deepseek41.recipe import RECIPE
 
 
 def config():
@@ -162,6 +162,10 @@ def test_interleaved_kv_slab_layout_views_and_zero_padding():
     assert partial[0][0] == INTERLEAVED_KV_SLAB_NAME
     assert partial[0][1] is pool.kv_slab
     assert partial[0][1].shape == (4, pool.layout.region(INTERLEAVED_KV_SLAB_NAME).nbytes)
+    # In interleaved mode pool.pages stays keyed by logical plane names while
+    # pool.layout tracks only the physical slab region ("kv_pages").
+    with pytest.raises(KeyError):
+        pool.layout.region("layer2.latent_page")
 
     pool.clear_for_preparation()
     assert not pool.backing.count_nonzero()

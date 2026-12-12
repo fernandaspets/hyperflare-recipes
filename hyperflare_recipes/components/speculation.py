@@ -2425,7 +2425,17 @@ class PreparedStochasticVerification:
                     valid &= (raw_ok & scale_ok).all(-1)
                 # Reconstruct FP32 draft probabilities in place across scale blocks without
                 # materializing a second full [B, W-1, V] scale tensor via repeat_interleave.
-                reconstructed = draft_probs.to(torch.float32)
+                # Always allocate a fresh contiguous FP32 buffer so in-place `.mul_` cannot
+                # alias caller storage even if `draft_probs` is already FP32 or non-contiguous.
+                reconstructed = draft_probs.to(
+                    dtype=torch.float32,
+                    copy=True,
+                    memory_format=torch.contiguous_format,
+                )
+                assert reconstructed.is_contiguous() and (
+                    reconstructed.numel() == 0
+                    or reconstructed.data_ptr() != draft_probs.data_ptr()
+                )
                 block = self.draft_scale_block
                 full_blocks = vocab // block
                 if full_blocks:
