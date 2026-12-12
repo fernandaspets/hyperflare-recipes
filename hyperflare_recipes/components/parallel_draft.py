@@ -339,6 +339,7 @@ class PreparedParallelDraftRound:
             _dense_head_chunk_batch(b, w)
             if (
                 local_full_vocab
+                and getattr(o, "result_runtime", None) is None
                 and not proposal_only
                 and not self.use_compact_target_logits
                 and tokens == b * w

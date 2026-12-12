@@ -1140,7 +1140,82 @@ def test_dp_ep_planning_world_sizes_and_vram_accounting(monkeypatch):
                     dispatch_codec=d_codec,
                     combine_codec=c_codec,
                 )
-                assert planned_ep > target_layout.total_slab_bytes + draft_layout.total_slab_bytes
+                planned_ep_unaliased = dp_ep_collective_bytes(
+                    world,
+                    max_local_tokens=4096,
+                    draft_max_local_tokens=224,
+                    dispatch_codec=d_codec,
+                    combine_codec=c_codec,
+                    alias_draft=False,
+                )
+                assert planned_ep > target_layout.total_slab_bytes
+                assert planned_ep_unaliased > target_layout.total_slab_bytes + draft_layout.total_slab_bytes
+                assert planned_ep < planned_ep_unaliased
+                # Draft capacity exceeding target falls back to unaliased accounting automatically.
+                oversized_draft = dp_ep_collective_bytes(
+                    world,
+                    max_local_tokens=256,
+                    draft_max_local_tokens=512,
+                    dispatch_codec=d_codec,
+                    combine_codec=c_codec,
+                    alias_draft=True,
+                )
+                oversized_unaliased = dp_ep_collective_bytes(
+                    world,
+                    max_local_tokens=256,
+                    draft_max_local_tokens=512,
+                    dispatch_codec=d_codec,
+                    combine_codec=c_codec,
+                    alias_draft=False,
+                )
+                assert oversized_draft == oversized_unaliased
+
+
+def test_create_ep_all_to_all_runtime_forwards_alias_from_when_supported(monkeypatch):
+    from b12x.comm import pcie
+    from hyperflare_recipes.components.collectives import (
+        create_ep_all_to_all_runtime,
+        ep_all_to_all_supports_alias,
+    )
+
+    calls = []
+
+    class _AliasedEp:
+        def __init__(
+            self, group, device, *, max_local_tokens, hidden_size, local_experts,
+            topk, dispatch_codec, combine_codec, expert_layout, num_banks, ipc=None,
+            alias_from=None, alias_scratch=True,
+        ):
+            calls.append((alias_from, alias_scratch, max_local_tokens, topk))
+
+    monkeypatch.setattr(pcie, "EpAllToAll", _AliasedEp)
+    assert ep_all_to_all_supports_alias() is True
+    owner = create_ep_all_to_all_runtime(
+        None, "cuda:0", max_local_tokens=2048, hidden_size=5120, local_experts=96,
+        topk=6, num_banks=4,
+    )
+    create_ep_all_to_all_runtime(
+        None, "cuda:0", max_local_tokens=1792, hidden_size=5120, local_experts=16,
+        topk=3, num_banks=4, alias_from=owner,
+    )
+    assert calls == [(None, True, 2048, 6), (owner, True, 1792, 3)]
+
+    legacy_calls = []
+
+    class _LegacyEp:
+        def __init__(
+            self, group, device, *, max_local_tokens, hidden_size, local_experts,
+            topk, dispatch_codec, combine_codec, expert_layout, num_banks, ipc=None,
+        ):
+            legacy_calls.append((max_local_tokens, topk))
+
+    monkeypatch.setattr(pcie, "EpAllToAll", _LegacyEp)
+    assert ep_all_to_all_supports_alias() is False
+    create_ep_all_to_all_runtime(
+        None, "cuda:0", max_local_tokens=1792, hidden_size=5120, local_experts=16,
+        topk=3, num_banks=4, alias_from=owner,
+    )
+    assert legacy_calls == [(1792, 3)]
 
 
 def test_prepared_ep_all_to_all_persistent_caching_priming_and_public_buffers():

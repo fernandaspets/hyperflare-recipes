@@ -1103,3 +1103,56 @@ def test_exported_speculative_widths_for_split_speculative_drafts():
     assert PreparationConfig.exported_speculative_widths.fget(fake_geom) == (1, 2, 4, 6)
     fake_geom.speculative_schedule = "both"
     assert PreparationConfig.exported_speculative_widths.fget(fake_geom) == (1, 2, 4, 6, 8)
+
+    # #160 rev=8482 Note 1: exported_speculative_token_capacity actually shrinks to match
+    # the trimmed split width (both at C1 with default capacity=None and at C1024 with explicit 2048).
+    c1_split5 = PreparationConfig(
+        parameters=replace(
+            base,
+            max_concurrency=1,
+            speculative_schedule="split",
+            split_speculative_drafts=5,
+            speculation=SpeculationParameters(
+                draft_tokens=7,
+                max_draft_tokens=7,
+                packed_verification=True,
+                token_capacity=None,
+                draft_prefix_selection="gpu",
+            ),
+        ),
+        devices=(0, 1, 2, 3),
+    )
+    assert c1_split5.exported_speculative_widths == (1, 2, 3, 4, 5, 6)
+    assert c1_split5.exported_speculative_token_capacity == 6
+
+    c1024_base = DeepSeek41Parameters(
+        max_concurrency=256,
+        speculative_schedule="split",
+        split_speculative_drafts=5,
+        speculation=SpeculationParameters(
+            draft_tokens=7,
+            max_draft_tokens=7,
+            packed_verification=True,
+            token_capacity=2048,
+            draft_prefix_selection="gpu",
+        ),
+    )
+    c1024_split5 = PreparationConfig(parameters=c1024_base, devices=(0, 1, 2, 3))
+    assert c1024_split5.exported_speculative_token_capacity == 1536  # 256 * 6 < 2048
+
+    # Tighter explicit --speculative-token-capacity is preserved.
+    c1024_tight = PreparationConfig(
+        parameters=replace(
+            c1024_base,
+            speculation=replace(c1024_base.speculation, token_capacity=1024),
+        ),
+        devices=(0, 1, 2, 3),
+    )
+    assert c1024_tight.exported_speculative_token_capacity == 1024
+
+    # Both/fused schedules preserve full 2048 capacity for width-8 graphs.
+    c1024_both = PreparationConfig(
+        parameters=replace(c1024_base, speculative_schedule="both"),
+        devices=(0, 1, 2, 3),
+    )
+    assert c1024_both.exported_speculative_token_capacity == 2048

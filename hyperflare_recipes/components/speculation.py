@@ -1357,7 +1357,10 @@ class PreparedSpeculativeDistributions:
     def prepare_scores(self):
         scratch = {name: getattr(self, name) for name in self.layout}
         if self.compact_rows is not None:
-            scores_out = scratch["probabilities"] if self.filter_batch < self.compact_rows else None
+            if self.inplace_probabilities:
+                scores_out = self.logits if self.filter_batch < self.compact_rows else None
+            else:
+                scores_out = scratch["probabilities"] if self.filter_batch < self.compact_rows else None
             return self._prepare_scores_compact(scratch, self.logits, scores_out=scores_out)
         scores_out = scratch["probabilities"] if self.filter_batch < self.logits.shape[0] else None
         return self._prepare_scores(scratch, self.logits, scores_out=scores_out)
@@ -1633,7 +1636,7 @@ class PreparedSpeculativeDistributions:
     def __call__(self):
         scratch = {name: getattr(self, name) for name in self.layout}
         if self.inplace_probabilities:
-            return self.run(scratch, self.logits, probabilities_out=self.logits.clone())
+            return self.run(scratch, self.logits, probabilities_out=self.logits)
         if self.chunk_batch is not None:
             return self.run_chunk(scratch, self.logits, 0)
         return self.run(scratch, self.logits)
@@ -2088,6 +2091,8 @@ class PreparedStochasticVerification:
     ):
         if not self._prepared:
             raise RuntimeError("chain verification requires prepare() before capture")
+        if self.broadcast is not None:
+            raise ValueError("PreparedStochasticVerification.run_chunk does not support non-local result broadcast")
         if self.chunk_batch is None or not self._direct_cuda:
             raise RuntimeError("run_chunk requires chunk_batch direct-CUDA verification")
         cb, width, vocab = self.batch_size, self.verify_width, self.vocab_size

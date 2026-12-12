@@ -308,6 +308,25 @@ class PreparationConfig(BasePreparationConfig):
         return tuple(sorted({*widths, split_width}))
 
     @property
+    def exported_speculative_token_capacity(self) -> int:
+        widths = self.exported_speculative_widths
+        max_width = max(widths)
+        base = speculative_token_capacity(
+            self.max_active, max_width, self.speculative_token_capacity
+        )
+        if self.dspark and self.split_speculative_drafts and self.speculative_schedule == "split":
+            raw_cap = (
+                self.parameters.speculation.token_capacity
+                if self.parameters.speculation is not None
+                else None
+            )
+            if raw_cap is None:
+                return speculative_token_capacity(self.max_active, max_width, None)
+            split_cap = max(max_width, self.request_capacity * max_width)
+            return min(base, split_cap)
+        return base
+
+    @property
     def packed_grammar_mask(self) -> bool:
         return self.parameters.packed_grammar_mask
 
@@ -2177,8 +2196,7 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
     if config.dspark:
         exported_widths = config.exported_speculative_widths
         server_config.update(speculative_widths=exported_widths,
-            speculative_token_capacity=speculative_token_capacity(
-                config.max_active, max(exported_widths), config.speculative_token_capacity),
+            speculative_token_capacity=config.exported_speculative_token_capacity,
             speculative_fixed_width=config.speculative_fixed_width)
         memory.update(speculative_shapes=config.speculative_shapes,
             packed_speculative_shapes=config.packed_speculative_shapes,
@@ -2596,11 +2614,20 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             if (config.dp_ep and shard.world_size > 1)
             else None
         )
+        draft_ep_max_local = min(
+            max(1, config.request_capacity * config.draft_block_size),
+            EP_MAX_LOCAL_TOKENS,
+        )
+        alias_draft_ep = (
+            ep_collective is not None
+            and draft_ep_max_local <= ep_max_local
+            and weights.config.draft.top_k <= weights.config.text["num_experts_per_tok"]
+        )
         draft_ep_collective = (
             create_ep_all_to_all_runtime(
                 group,
                 device,
-                max_local_tokens=min(max(1, config.request_capacity * config.draft_block_size), EP_MAX_LOCAL_TOKENS),
+                max_local_tokens=draft_ep_max_local,
                 hidden_size=weights.config.text["hidden_size"],
                 local_experts=weights.config.draft.experts // shard.world_size,
                 topk=weights.config.draft.top_k,
@@ -2609,6 +2636,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                 expert_layout=config.ep_expert_layout,
                 num_banks=EP_NUM_BANKS,
                 ipc=core_storage.peer_storage,
+                alias_from=ep_collective if alias_draft_ep else None,
             )
             if (config.dp_ep and config.dspark and not config.is_dfly2 and shard.world_size > 1)
             else None
@@ -3292,9 +3320,10 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
     if group is not None:
         torch.distributed.barrier(group=group)
     ep_runtimes = tuple(c for c in (ep_collective, draft_ep_collective) if c is not None)
+    close_ep_runtimes = tuple(c for c in (draft_ep_collective, ep_collective) if c is not None)
     if ep_runtimes:
         for runtime in ep_runtimes:
-            if hasattr(runtime, "reset_state"):
+            if hasattr(runtime, "reset_state") and not getattr(runtime, "is_aliased", False):
                 runtime.reset_state()
         torch.cuda.synchronize(device)
         if group is not None:
@@ -3360,8 +3389,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
     if config.dspark:
         exported_widths = config.exported_speculative_widths
         server_config.update(speculative_widths=exported_widths,
-            speculative_token_capacity=speculative_token_capacity(
-                config.max_active, max(exported_widths), config.speculative_token_capacity),
+            speculative_token_capacity=config.exported_speculative_token_capacity,
             speculative_fixed_width=config.speculative_fixed_width)
         memory.update(speculative_shapes=config.speculative_shapes,
             packed_speculative_shapes=config.packed_speculative_shapes,
@@ -3411,7 +3439,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         close_resources=tuple(dict.fromkeys(c for c in
             (scoring, sampling_collective, logprob_collective, result_collective, prefill_collective, kv_collective, context_collective, vocabulary_collective, draft_vocabulary_collective,
              *narrow_collectives.close_resources(),
-             collective, *ep_runtimes, *tiered.close_resources()) if c is not None)))
+             collective, *close_ep_runtimes, *tiered.close_resources()) if c is not None)))
     if confidence is not None:
         model.proposal_confidence = confidence.host_view
     return model
