@@ -477,9 +477,11 @@ class PreparedDecoderBoundary:
                     runtime=runtime, session=session, coordinator=coordinator,
                     name=name + ".boundary_norm_gather.1").functional(session=session)
             if packing is not None:
-                suffix_in = declaration_tensor(examples, "row_shard.boundary_suffix_in", (128, 25648), torch.bfloat16, dev)
-                suffix_out = declaration_tensor(examples, "row_shard.boundary_suffix_out",
-                                                (shard.world_size * 128, 25648), torch.bfloat16, dev)
+                suffix_rows = getattr(packing, "capacity", 128)
+                suffix_key = "" if suffix_rows == 128 else f".{suffix_rows}"
+                suffix_in = declaration_tensor(examples, f"row_shard.boundary_suffix_in{suffix_key}", (suffix_rows, 25648), torch.bfloat16, dev)
+                suffix_out = declaration_tensor(examples, f"row_shard.boundary_suffix_out{suffix_key}",
+                                                (shard.world_size * suffix_rows, 25648), torch.bfloat16, dev)
                 self.suffix_gather = PreparedChunkedGatherShards(
                     suffix_in, suffix_out, runtime=runtime, session=session, coordinator=coordinator,
                     name=name + ".boundary_suffix_gather", examples=examples).functional(session=session)
@@ -1695,8 +1697,17 @@ class PreparedLayer:
                     source.device,
                 )
                 ep_nom_tokens = self.ep_a2a.world_size * self.ep_a2a.max_local_tokens
+                # Under HeteroSplit (max_ep_tokens >= 2048 > ep_nom_tokens), benchmarking
+                # small decode/verify graphs at uniform ep_nom_tokens (256..512) locks
+                # dynamic_tile_m=64, losing 4.1..9.2% per layer on skewed routing and every
+                # hetero wave; floor the benchmark live count at 1024 (M128 crossover).
+                ep_bench_target = (
+                    min(self.ep_a2a.max_ep_tokens, max(ep_nom_tokens, 1024))
+                    if self.ep_a2a.max_ep_tokens >= 2048
+                    else ep_nom_tokens
+                )
                 ep_benchmark_live_tokens = (
-                    ep_nom_tokens if self.ep_a2a.max_ep_tokens > ep_nom_tokens else None
+                    ep_bench_target if self.ep_a2a.max_ep_tokens > ep_bench_target else None
                 )
                 self.experts = PreparedRoutedExperts(
                     ep_source,
@@ -3152,15 +3163,17 @@ class PreparedDecoder:
                     or any(source.layer > decoder_start for source in weights.config.sources)):
                 raise ValueError("encoder-only prefill requires Engram and compressed KV sources before its boundary")
         self.packing = None
-        if (not self.encoder_only and mode == "prefill" and metadata.starts.numel() > 1
-                and metadata.max_query_tokens > 128
-                and decoder_start is not None and scoring is None):
-            raise ValueError(
-                "packed multi-request prefill requires max_query_tokens <= 128 until per-request suffix replay is implemented"
+        needs_suffix_packing = (
+            not self.encoder_only
+            and mode == "prefill"
+            and decoder_start is not None
+            and scoring is None
+            and (
+                (metadata.starts.numel() == 1 and metadata.positions.numel() > 128)
+                or (metadata.starts.numel() > 1 and metadata.max_query_tokens > 128)
             )
-        if (not self.encoder_only and mode == "prefill" and metadata.starts.numel() == 1
-                and metadata.positions.numel() > 128
-                and decoder_start is not None and scoring is None):
+        )
+        if needs_suffix_packing:
             if (any(layer.engram is not None for layer in weights.layers[decoder_start:])
                     or any(source.layer > decoder_start for source in weights.config.sources)):
                 raise ValueError("decoder suffix replay requires Engram and compressed KV sources before its boundary")
@@ -3172,14 +3185,14 @@ class PreparedDecoder:
             self.output_scratch = scratch
         elif examples is None:
             self.output_scratch = Scratch.allocate(
-                128, scratch.hidden.shape[0], output_world, scratch.embedding.device,
+                self.packing.capacity, scratch.hidden.shape[0], output_world, scratch.embedding.device,
                 include_engram=suffix_include_engram)
         else:
-            output_key = ("decoder.output_scratch", scratch.hidden.shape[0],
+            output_key = ("decoder.output_scratch", self.packing.capacity, scratch.hidden.shape[0],
                           output_world, scratch.embedding.device, suffix_include_engram)
             if output_key not in examples:
                 examples[output_key] = Scratch.allocate(
-                    128, scratch.hidden.shape[0], output_world, scratch.embedding.device,
+                    self.packing.capacity, scratch.hidden.shape[0], output_world, scratch.embedding.device,
                     include_engram=suffix_include_engram)
             self.output_scratch = examples[output_key]
         if suffix_runtime is not None and not _runtime_accepts(suffix_runtime, self.output_scratch.attention.output):

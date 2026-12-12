@@ -263,14 +263,18 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.packed_prefill
 
     @property
+    def wide_packed_prefill(self) -> bool:
+        return bool(getattr(self.parameters, "wide_packed_prefill", False))
+
+    @property
     def packed_prefill_shapes(self) -> tuple[tuple[int, int, int], ...]:
         """Compact text-only multi-request ``terminal_prefill`` `(B, W_req, P)` shapes."""
-        # Per-request width is capped at 128 until per-request decoder suffix replay is implemented.
         return _packed_prefill_shapes(
             enabled=self.packed_prefill,
             max_active=self.max_active,
             request_capacity=self.request_capacity,
             prefill_chunk_size=self.prefill_chunk_size,
+            include_wide=self.wide_packed_prefill,
         )
 
     @property
@@ -649,6 +653,7 @@ class PreparationConfig(BasePreparationConfig):
             max_active=self.dp_ep_narrow_max_fleet_concurrency,
             request_capacity=self.narrow_max_batch,
             prefill_chunk_size=self.prefill_chunk_size,
+            include_wide=self.wide_packed_prefill,
         )
         return tuple(shape for shape in candidates if shape[2] in allowed_tokens)
 
@@ -902,6 +907,76 @@ def _allocate_shared_split_buffers(
     return state
 
 
+def _allocate_split_proposal_storage(
+    storage_cls,
+    max_batch: int,
+    max_width: int,
+    vocab_shard: int,
+    *,
+    device,
+    mass_blocks: int | None = None,
+    has_rotary_offsets: bool = False,
+    existing_storages=(),
+):
+    """Allocate split proposal storage, aliasing FP32 probabilities across serialized wide/narrow catalogs."""
+    depth = max_width - 1
+    needed = max_batch * depth * vocab_shard
+    shared_probs = None
+    for existing in existing_storages:
+        probs = getattr(existing, "probabilities", None)
+        if (
+            isinstance(probs, torch.Tensor)
+            and probs.dtype == torch.float32
+            and probs.device == torch.device(device)
+            and probs.is_contiguous()
+            and probs.numel() >= needed
+        ):
+            shared_probs = probs.view(-1)[:needed].view(max_batch, depth, vocab_shard)
+            break
+    if shared_probs is None:
+        return storage_cls.allocate(
+            max_batch,
+            max_width,
+            vocab_shard,
+            device=device,
+            mass_blocks=mass_blocks,
+            has_rotary_offsets=has_rotary_offsets,
+        )
+    if type(max_batch) is not int or max_batch < 1:
+        raise ValueError("split proposal storage requires a positive maximum batch capacity")
+    if type(max_width) is not int or max_width < 2:
+        raise ValueError("split proposal storage requires a verification width of at least two")
+    if type(vocab_shard) is not int or vocab_shard < 1:
+        raise ValueError("split proposal storage requires a positive vocabulary shard width")
+    if mass_blocks is not None and (type(mass_blocks) is not int or mass_blocks < 1):
+        raise ValueError("split proposal storage tile mass block count must be positive")
+    return storage_cls(
+        probabilities=shared_probs,
+        candidates=torch.zeros((max_batch, max_width), dtype=torch.int64, device=device),
+        drafts=torch.zeros((max_batch, depth), dtype=torch.int64, device=device),
+        valid=torch.zeros((max_batch, depth), dtype=torch.bool, device=device),
+        before=torch.zeros((max_batch,), dtype=torch.int64, device=device),
+        active=torch.zeros((max_batch,), dtype=torch.bool, device=device),
+        confidence=torch.zeros((max_batch, depth), dtype=torch.float32, device=device),
+        slots=torch.zeros((max_batch,), dtype=torch.int64, device=device),
+        generations=torch.zeros((max_batch,), dtype=torch.int64, device=device),
+        submitted=torch.zeros((max_batch,), dtype=torch.bool, device=device),
+        source_valid=torch.zeros((max_batch,), dtype=torch.bool, device=device),
+        live_rows=torch.zeros((1,), dtype=torch.int32, device=device),
+        proposal_batch=torch.zeros((1,), dtype=torch.int32, device=device),
+        tile_masses=(
+            None
+            if mass_blocks is None
+            else torch.zeros((max_batch, depth, mass_blocks), dtype=torch.float32, device=device)
+        ),
+        rotary_offsets=(
+            torch.zeros((max_batch,), dtype=torch.int64, device=device)
+            if has_rotary_offsets
+            else None
+        ),
+    )
+
+
 def _prepare_speculation_catalog(
     config,
     speculation,
@@ -1036,13 +1111,15 @@ def _prepare_speculation_catalog(
         )
         has_rotary = isinstance(getattr(sample_source, "validator", None), RotaryBatch)
         with (contextlib.nullcontext() if split_pool is None else split_pool):
-            split_storage = SplitProposalStorage.allocate(
+            split_storage = _allocate_split_proposal_storage(
+                SplitProposalStorage,
                 max_split_batch,
                 logical_width,
                 vocab_shard,
                 device=device,
                 mass_blocks=mass_blocks,
                 has_rotary_offsets=has_rotary,
+                existing_storages=shared.storages,
             )
         shared.storages.append(split_storage)
         grammar_drafts = shared.grammar_drafts if packed_grammar_mask else None

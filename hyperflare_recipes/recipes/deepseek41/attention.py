@@ -35,6 +35,7 @@ from hyperflare_recipes.components.linear import (
 from hyperflare_recipes.components.mla_norm_quant import PreparedMLANormQuant
 from hyperflare_recipes.components.mxfp4_indexer import (
     PreparedMXFP4Indexer,
+    supports_mxfp4_query_start_loc,
     supports_mxfp4_request_ids,
     supports_wide_mxfp4_indexer,
 )
@@ -715,6 +716,32 @@ def _should_use_request_page_table(
     )
 
 
+def _should_use_query_start_loc(
+    *,
+    mode: str,
+    row_shard_attention: bool,
+    layer: int,
+    candidate_source: int,
+    idx_tokens: int,
+    num_requests: int,
+    width_cap: int,
+    page_table_stride0: int = 1,
+) -> bool:
+    """Return True when packed multi-request prefill indexing should use CSR query_start_loc."""
+    max_query_rows = indexer_query_rows_for_layer(layer, candidate_source)
+    return (
+        mode == "prefill"
+        and not row_shard_attention
+        and supports_mxfp4_query_start_loc()
+        and layer <= candidate_source
+        and 16 <= idx_tokens <= max_query_rows
+        and 2 <= num_requests < idx_tokens
+        and page_table_stride0 != 0
+        and width_cap > 512
+        and (layer < candidate_source or (width_cap + 7) // 8 <= 32768)
+    )
+
+
 def _compressed_mla_mode(*, mode: str, mla_tokens: int, heads: int) -> str:
     """Select compressed sparse MLA execution mode from stage, token count, and local query heads.
 
@@ -1067,11 +1094,30 @@ class PreparedAttention:
                 width_cap=width_cap,
                 page_table_stride0=metadata.page_table.stride(0),
             )
+            self.use_query_start_loc = (
+                not self.use_request_page_table
+                and _should_use_query_start_loc(
+                    mode=mode,
+                    row_shard_attention=self.row_shard_attention,
+                    layer=layer,
+                    candidate_source=candidate_source,
+                    idx_tokens=idx_tokens,
+                    num_requests=num_requests,
+                    width_cap=width_cap,
+                    page_table_stride0=metadata.page_table.stride(0),
+                )
+            )
             decl_request_ids = (
                 metadata.requests[:idx_tokens].clamp(0, num_requests - 1).to(torch.int32).contiguous()
                 if self.use_request_page_table
                 else None
             )
+            decl_query_start_loc = (
+                metadata.query_start_loc.to(torch.int32).contiguous()
+                if self.use_query_start_loc
+                else None
+            )
+            use_compact_pages = self.use_request_page_table or self.use_query_start_loc
             for first in range(0, idx_tokens, self.indexer_query_rows):
                 last = min(idx_tokens, first + self.indexer_query_rows)
                 candidates = {}
@@ -1081,12 +1127,13 @@ class PreparedAttention:
                     candidates = dict(candidates=scratch.candidates[first:last], counts=scratch.candidate_counts[first:last])
                 selector = PreparedMXFP4Indexer(scratch.index_query[first:last], scratch.index_weights[first:last],
                     pool.pages[f"layer{self.source.layer}.index_page"],
-                    metadata.page_table if self.use_request_page_table else self.page_table[first:last],
+                    metadata.page_table if use_compact_pages else self.page_table[first:last],
                     self.lengths[first:last], self.active_width, scratch.selected[first:last],
                     page_size=index_page_size, session=session, name=f"{name}.index{first}", workspace=workspace,
                     mode="prefill" if mode == "prefill" else "decode",
                     request_ids=None if decl_request_ids is None else decl_request_ids[first:last],
-                    token_pages=self.page_table[first:last] if self.use_request_page_table else None,
+                    query_start_loc=decl_query_start_loc,
+                    token_pages=self.page_table[first:last] if use_compact_pages else None,
                     **candidates)
                 self.selectors.append(selector)
         indexed = ({} if (not self.ratio and not self.dfly_indexed) else dict(
@@ -1745,7 +1792,11 @@ class PreparedAttention:
                     index_weights = self.index_weight(source)
                     index_weights.mul_(128 ** -.5 * 32 ** -.5)
                 use_req_table = getattr(self, "use_request_page_table", False)
+                use_qstart_table = getattr(self, "use_query_start_loc", False)
                 use_req_any = use_req_table and any(
+                    getattr(sel, "uses_multiquery", False) for sel in self.selectors
+                )
+                use_qstart_any = use_qstart_table and any(
                     getattr(sel, "uses_multiquery", False) for sel in self.selectors
                 )
                 selector_req_ids = (
@@ -1757,6 +1808,11 @@ class PreparedAttention:
                     if use_req_any
                     else None
                 )
+                selector_qstart = (
+                    m.query_start_loc.to(torch.int32).contiguous()
+                    if use_qstart_any
+                    else None
+                )
                 outputs, candidate_outputs, count_outputs = [], [], []
                 step = getattr(self, "indexer_query_rows", None)
                 if step is None:
@@ -1765,13 +1821,15 @@ class PreparedAttention:
                     first = ordinal * step
                     last = min(source.shape[0], first + step)
                     use_req = use_req_table and getattr(selector, "uses_multiquery", False)
+                    use_qstart = use_qstart_table and getattr(selector, "uses_multiquery", False)
                     result = selector(index_query[first:last], index_weights[first:last],
-                        m.page_table if use_req else page_table[first:last],
+                        m.page_table if (use_req or use_qstart) else page_table[first:last],
                         lengths[first:last], geometry.active_width,
                         candidates=None if self.layer <= self.candidate_source else candidates[first:last],
                         counts=None if self.layer <= self.candidate_source else candidate_counts[first:last],
                         quantized=None if quantized_list is None else quantized_list[ordinal],
-                        request_ids=None if not use_req else selector_req_ids[first:last])
+                        request_ids=None if not use_req else selector_req_ids[first:last],
+                        query_start_loc=None if not use_qstart else selector_qstart)
                     if self.layer == self.candidate_source:
                         result, next_candidates, next_counts = result
                         candidate_outputs.append(next_candidates)
