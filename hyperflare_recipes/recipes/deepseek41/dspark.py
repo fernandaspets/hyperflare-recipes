@@ -7,7 +7,10 @@
 import torch
 
 from hyperflare_recipes.components.embedding import PreparedEmbedding
-from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
+from hyperflare_recipes.components.vocabulary import (
+    PreparedVocabularyProjection,
+    draft_head_activation_mode,
+)
 from ignition.preparation.persistent import persistent_copy
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.tuning import register_finalizer
@@ -99,7 +102,8 @@ class PreparedDraft:
         head = weights.head if weights.draft.draft_head is None else weights.draft.draft_head
         self.head = PreparedVocabularyProjection(head_scratch_in, head, head_local_out, head_out,
             runtime=None if self.dp_ep else vocabulary_runtime, coordinator=coordinator, session=session,
-            name=name + ".head", workspace=workspace,
+            name=name + ".head", activation_mode=draft_head_activation_mode(head),
+            workspace=workspace,
             gather=not vocabulary_parallel and not self.dp_ep).functional(session=session)
         if backbone is None:
             self.window_metadata.functional()

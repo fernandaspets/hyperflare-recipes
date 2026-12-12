@@ -1053,3 +1053,88 @@ def test_decoder_aux_layers_fuses_without_aten_mean_or_copy(monkeypatch):
     targets = {n.target for n in gm.graph.nodes if n.op == "call_function"}
     assert torch.ops.aten.mean.dim not in targets
     assert torch.ops.aten.copy_.default not in targets
+
+
+def test_deepseek41_draft_head_activation_mode_wiring(monkeypatch):
+    """MXFP8 draft/reference heads wire activation_mode='auto'; NVFP4/BF16 stay 'a16'."""
+    from types import SimpleNamespace
+
+    from b12x.gemm.blockscaled import MXFP8LinearWeight, NVFP4LinearWeight
+    from hyperflare_recipes.components.paged_batch import Metadata
+    from hyperflare_recipes.components.vocabulary import draft_head_activation_mode
+    from hyperflare_recipes.recipes.deepseek41 import dspark, reference_model
+
+    fake_mx = object.__new__(MXFP8LinearWeight)
+    fake_nv = object.__new__(NVFP4LinearWeight)
+    fake_bf16 = torch.zeros((16, 16), dtype=torch.bfloat16)
+
+    assert draft_head_activation_mode(fake_mx) == "auto"
+    assert draft_head_activation_mode(fake_nv) == "a16"
+    assert draft_head_activation_mode(fake_bf16) == "a16"
+
+    recorded = []
+
+    class _RecordHead:
+        def __init__(self, source, weight, local_out, out, **kwargs):
+            recorded.append((kwargs["name"], kwargs.get("activation_mode")))
+
+        def functional(self, *, session):
+            return self
+
+    class _DummyOp:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def functional(self, *args, **kwargs):
+            return self
+
+    monkeypatch.setattr(dspark, "PreparedEmbedding", _DummyOp)
+    monkeypatch.setattr(dspark, "Rotary", lambda cfg, dev: "rotary")
+    monkeypatch.setattr(dspark, "AttentionIndices", _DummyOp)
+    monkeypatch.setattr(dspark, "PreparedLayer", _DummyOp)
+    monkeypatch.setattr(dspark, "_link_fused_mhc_layers", lambda layers: None)
+    monkeypatch.setattr(dspark, "PreparedVocabularyProjection", _RecordHead)
+    monkeypatch.setattr(dspark, "register_finalizer", lambda session, fn: None)
+
+    for label, head_obj, expected_mode in (
+        ("mx", fake_mx, "auto"),
+        ("nv", fake_nv, "a16"),
+        ("bf16", None, "a16"),
+    ):
+        recorded.clear()
+        weights = SimpleNamespace(
+            embedding=torch.zeros((32, 16), dtype=torch.bfloat16),
+            head=fake_bf16,
+            shard=SimpleNamespace(rank=0, world_size=1),
+            config=SimpleNamespace(text={"rms_norm_eps": 1e-5}),
+            draft=SimpleNamespace(layers=[object()], draft_head=head_obj, norm=torch.ones(16, dtype=torch.bfloat16)),
+        )
+        scratch = SimpleNamespace(
+            embedding=torch.empty((8, 16), dtype=torch.bfloat16),
+            hidden=torch.empty((8, 16), dtype=torch.bfloat16),
+            local_logits=torch.empty((8, 16), dtype=torch.bfloat16),
+            logits=torch.empty((8, 16), dtype=torch.bfloat16),
+        )
+        metadata = Metadata.allocate(8, 2, 4, "cpu", samples=8)
+        dspark.PreparedDraft(
+            weights, scratch, metadata, pool=None, runtime=None, vocabulary_runtime=None,
+            coordinator=None, session=None, name=f"draft.{label}", workspace=None,
+        )
+        assert recorded == [(f"draft.{label}.head", expected_mode)]
+
+    # Verify reference_model.prepare_target_head_projection matches the same contract.
+    monkeypatch.setattr(
+        "hyperflare_recipes.components.vocabulary.PreparedVocabularyProjection",
+        _RecordHead,
+    )
+    for label, head_obj, expected_mode in (("mx", fake_mx, "auto"), ("nv", fake_nv, "a16")):
+        recorded.clear()
+        model = SimpleNamespace(
+            target_head=head_obj,
+            cfg=SimpleNamespace(hidden_size=16, vocab_size=32),
+        )
+        _, dtype = reference_model.prepare_target_head_projection(
+            model, 8, device=torch.device("cpu"), session=None, workspace=None, name=f"ref.{label}",
+        )
+        assert dtype == torch.bfloat16
+        assert recorded == [(f"ref.{label}", expected_mode)]
