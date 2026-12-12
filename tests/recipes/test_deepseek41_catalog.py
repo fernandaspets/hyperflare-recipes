@@ -30,7 +30,19 @@ def register_catalog(monkeypatch):
             self.options, self.prepared = options, False
             self.draft = SimpleNamespace(tag=(batch, width, name)) if options.get("proposal_only") else None
             self.vocabulary_parallel = bool(getattr(owner, "vocabulary_parallel_sampling", True))
-            self.probability_shape = (batch, max(width - 1, 1), 32320 if self.vocabulary_parallel else 129280)
+            self.block_scaled_probabilities = bool(
+                getattr(owner, "block_scaled_probabilities", False)
+                and not self.vocabulary_parallel
+                and width > 1
+            )
+            vocab_shard = 32320 if self.vocabulary_parallel else 129280
+            self.probability_shape = (batch, max(width - 1, 1), vocab_shard)
+            self.probability_dtype = torch.bfloat16 if self.block_scaled_probabilities else torch.float32
+            self.probability_scale_shape = (
+                (batch, max(width - 1, 1), (vocab_shard + 127) // 128)
+                if self.block_scaled_probabilities
+                else None
+            )
             self.draft_mass_shape = (batch, max(width - 1, 1), 127)
             self.validator = None
             constructed.append(self)
@@ -66,13 +78,16 @@ def register_catalog(monkeypatch):
     class SplitStorage:
         @classmethod
         def allocate(cls, max_batch, max_width, vocab_shard, *, device,
-                     mass_blocks=None, has_rotary_offsets=False):
+                     mass_blocks=None, has_rotary_offsets=False,
+                     probability_dtype=torch.float32, scale_blocks=None):
             return SimpleNamespace(
                 max_batch=max_batch,
                 max_width=max_width,
                 vocab_shard=vocab_shard,
                 mass_blocks=mass_blocks,
                 has_rotary_offsets=has_rotary_offsets,
+                probability_dtype=probability_dtype,
+                scale_blocks=scale_blocks,
             )
 
     monkeypatch.setattr(parallel_draft, "PreparedParallelDraftRound", DraftRound)
@@ -860,12 +875,29 @@ def test_adjust_weights_bytes_accounts_for_split_storage_and_packed_grammar_mask
     fused_bytes = base.adjust_weights_bytes(seed_bytes, ctx4)
     assert fused_bytes == seed_bytes
 
-    # Single-catalog TP full-vocabulary split schedule adds exact SplitProposalStorage bytes.
+    # Single-catalog TP full-vocabulary split schedule adds exact block-scaled BF16 SplitProposalStorage bytes.
     tp_split = replace(base, speculative_schedule="split")
     tp_cfg = PreparationConfig(parameters=tp_split, devices=(0, 1, 2, 3))
     tp_max_b = max(b for b, _ in tp_cfg.packed_speculative_shapes)
-    expected_tp_storage = SplitProposalStorage.allocate(tp_max_b, 8, 129280, device="cpu")
+    expected_tp_storage = SplitProposalStorage.allocate(
+        tp_max_b, 8, 129280, device="cpu", probability_dtype=torch.bfloat16, scale_blocks=1010,
+    )
     assert tp_split.adjust_weights_bytes(seed_bytes, ctx4) - fused_bytes == expected_tp_storage.nbytes
+
+    # NVFP4 Markov head stays on FP32 probabilities (cannot use fused BF16/FP8 Markov block-scaled kernel).
+    from hyperflare_recipes.recipes.deepseek41.recipe import DraftQuantizationParameters
+
+    tp_nvfp4_fused = replace(
+        base,
+        draft_quantization=DraftQuantizationParameters(markov_head_quantization="nvfp4"),
+    )
+    tp_nvfp4_split = replace(tp_nvfp4_fused, speculative_schedule="split")
+    expected_tp_fp32 = SplitProposalStorage.allocate(tp_max_b, 8, 129280, device="cpu")
+    assert (
+        tp_nvfp4_split.adjust_weights_bytes(seed_bytes, ctx4)
+        - tp_nvfp4_fused.adjust_weights_bytes(seed_bytes, ctx4)
+        == expected_tp_fp32.nbytes
+    )
 
     # Shallow split storage uses W4 and only batches with legal filtered verifier shapes.
     tp_shallow = replace(tp_split, split_speculative_drafts=3)
@@ -874,10 +906,12 @@ def test_adjust_weights_bytes_accounts_for_split_storage_and_packed_grammar_mask
         if packed <= batch * 4
     )
     shallow_max_b = max(batch for batch, _ in shallow_shapes)
-    expected_shallow_storage = SplitProposalStorage.allocate(shallow_max_b, 4, 129280, device="cpu")
+    expected_shallow_storage = SplitProposalStorage.allocate(
+        shallow_max_b, 4, 129280, device="cpu", probability_dtype=torch.bfloat16, scale_blocks=1010,
+    )
     assert tp_shallow.adjust_weights_bytes(seed_bytes, ctx4) - fused_bytes == expected_shallow_storage.nbytes
 
-    # Single-catalog TP vocabulary-parallel split + packed grammar mask includes tile_masses and mask bytes.
+    # Single-catalog TP vocabulary-parallel split + packed grammar mask keeps FP32 VP storage and tile_masses.
     tp_vp_mask = replace(
         base,
         vocabulary_parallel_sampling=True,
@@ -891,7 +925,7 @@ def test_adjust_weights_bytes_accounts_for_split_storage_and_packed_grammar_mask
         == expected_vp_storage.nbytes + expected_mask_bytes
     )
 
-    # TP1 offload disables vocabulary-parallel sampling (bootstrap.py uses world_size > 1), so no tile_masses.
+    # TP1 offload disables vocabulary-parallel sampling (bootstrap.py uses world_size > 1), using block-scaled BF16.
     ctx1 = ParameterContext(world_size=1, gpus=(SimpleNamespace(capability=(12, 0)),))
     tp1_fused = replace(
         base,
@@ -902,13 +936,15 @@ def test_adjust_weights_bytes_accounts_for_split_storage_and_packed_grammar_mask
     tp1_split = replace(tp1_fused, speculative_schedule="split")
     tp1_cfg = PreparationConfig(parameters=tp1_split, devices=(0,))
     tp1_max_b = max(b for b, _ in tp1_cfg.packed_speculative_shapes)
-    expected_tp1_storage = SplitProposalStorage.allocate(tp1_max_b, 8, 129280, device="cpu")
+    expected_tp1_storage = SplitProposalStorage.allocate(
+        tp1_max_b, 8, 129280, device="cpu", probability_dtype=torch.bfloat16, scale_blocks=1010,
+    )
     assert (
         tp1_split.adjust_weights_bytes(seed_bytes, ctx1) - tp1_fused.adjust_weights_bytes(seed_bytes, ctx1)
         == expected_tp1_storage.nbytes
     )
 
-    # Dual-catalog DP-EP W=4 (wide full-vocab + narrow VP) + packed grammar mask.
+    # Dual-catalog DP-EP W=4 (wide full-vocab block-scaled BF16 + narrow FP32 VP) + packed grammar mask.
     dp_fused = replace(
         base,
         dp_ep=True,
@@ -920,10 +956,12 @@ def test_adjust_weights_bytes_accounts_for_split_storage_and_packed_grammar_mask
     dp_cfg = PreparationConfig(parameters=dp_split, devices=(0, 1, 2, 3))
     wide_b = max(b for b, _ in dp_cfg.packed_speculative_shapes)
     narrow_b = max(b for b, _ in dp_cfg.narrow_packed_speculative_shapes)
-    expected_wide = SplitProposalStorage.allocate(wide_b, 8, 129280, device="cpu")
+    expected_wide = SplitProposalStorage.allocate(
+        wide_b, 8, 129280, device="cpu", probability_dtype=torch.bfloat16, scale_blocks=1010,
+    )
     expected_narrow_w4 = SplitProposalStorage.allocate(narrow_b, 8, 32320, device="cpu", mass_blocks=127)
     expected_dp_mask = max(wide_b, narrow_b) * 8 * 4040 * 4
-    # Narrow FP32 probabilities alias onto wide probabilities whenever wide.numel >= narrow.numel.
+    # Narrow FP32 probabilities alias raw bytes onto wide BF16 probabilities whenever wide.nbytes >= narrow.nbytes.
     assert (
         dp_split.adjust_weights_bytes(seed_bytes, ctx4) - dp_fused.adjust_weights_bytes(seed_bytes, ctx4)
         == expected_wide.nbytes + (expected_narrow_w4.nbytes - expected_narrow_w4.probabilities.nbytes) + expected_dp_mask
@@ -940,7 +978,9 @@ def test_adjust_weights_bytes_accounts_for_split_storage_and_packed_grammar_mask
     )
     shallow_wide_b = max(batch for batch, _ in shallow_wide)
     shallow_narrow_b = max(batch for batch, _ in shallow_narrow)
-    expected_shallow_wide = SplitProposalStorage.allocate(shallow_wide_b, 4, 129280, device="cpu")
+    expected_shallow_wide = SplitProposalStorage.allocate(
+        shallow_wide_b, 4, 129280, device="cpu", probability_dtype=torch.bfloat16, scale_blocks=1010,
+    )
     expected_shallow_narrow = SplitProposalStorage.allocate(
         shallow_narrow_b, 4, 32320, device="cpu", mass_blocks=127,
     )
@@ -952,17 +992,25 @@ def test_adjust_weights_bytes_accounts_for_split_storage_and_packed_grammar_mask
         + expected_shallow_mask
     )
 
-    # Dual-catalog DP-EP W=8 uses full-vocab narrow storage (no tile_masses), also aliased onto wide.
+    # Dual-catalog DP-EP W=8 uses full-vocab block-scaled narrow storage, aliasing both probs and block scales onto wide.
     ctx8 = ParameterContext(world_size=8, gpus=(SimpleNamespace(capability=(12, 0)),) * 8)
     dp8_fused = replace(base, dp_ep=True, max_concurrency_per_rank=32, dp_ep_narrow_max_fleet_concurrency=16)
     dp8_split = replace(dp8_fused, speculative_schedule="split", packed_grammar_mask=True)
-    expected_w8_wide = SplitProposalStorage.allocate(32, 8, 129280, device="cpu")
-    expected_w8_narrow = SplitProposalStorage.allocate(16, 8, 129280, device="cpu")
+    expected_w8_wide = SplitProposalStorage.allocate(
+        32, 8, 129280, device="cpu", probability_dtype=torch.bfloat16, scale_blocks=1010,
+    )
+    expected_w8_narrow = SplitProposalStorage.allocate(
+        16, 8, 129280, device="cpu", probability_dtype=torch.bfloat16, scale_blocks=1010,
+    )
     expected_w8_mask = 32 * 8 * 4040 * 4
     assert (
         dp8_split.adjust_weights_bytes(seed_bytes, ctx8) - dp8_fused.adjust_weights_bytes(seed_bytes, ctx8)
         == expected_w8_wide.nbytes
-        + (expected_w8_narrow.nbytes - expected_w8_narrow.probabilities.nbytes)
+        + (
+            expected_w8_narrow.nbytes
+            - expected_w8_narrow.probabilities.nbytes
+            - expected_w8_narrow.probability_block_scales.nbytes
+        )
         + expected_w8_mask
     )
 

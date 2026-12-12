@@ -955,24 +955,62 @@ def _allocate_split_proposal_storage(
     device,
     mass_blocks: int | None = None,
     has_rotary_offsets: bool = False,
+    probability_dtype: torch.dtype = torch.float32,
+    scale_blocks: int | None = None,
     existing_storages=(),
 ):
-    """Allocate split proposal storage, aliasing FP32 probabilities across serialized wide/narrow catalogs."""
+    """Allocate split proposal storage, aliasing probabilities across serialized wide/narrow catalogs."""
+    if probability_dtype not in (torch.float32, torch.bfloat16):
+        raise ValueError("split proposal storage probabilities must be float32 or bfloat16")
+    if scale_blocks is not None and (type(scale_blocks) is not int or scale_blocks < 1):
+        raise ValueError("split proposal storage scale block count must be positive")
+    if (probability_dtype == torch.bfloat16) != (scale_blocks is not None):
+        raise ValueError("bfloat16 split proposal storage requires scale_blocks and vice versa")
+    if scale_blocks is not None and mass_blocks is not None:
+        raise ValueError("block-scaled split proposal storage cannot be combined with tile masses")
     depth = max_width - 1
     needed = max_batch * depth * vocab_shard
+    needed_bytes = needed * probability_dtype.itemsize
     shared_probs = None
     for existing in existing_storages:
         probs = getattr(existing, "probabilities", None)
         if (
             isinstance(probs, torch.Tensor)
-            and probs.dtype == torch.float32
             and probs.device == torch.device(device)
             and probs.is_contiguous()
-            and probs.numel() >= needed
+            and probs.nbytes >= needed_bytes
+            and probs.data_ptr() % probability_dtype.itemsize == 0
         ):
-            shared_probs = probs.view(-1)[:needed].view(max_batch, depth, vocab_shard)
+            if probs.dtype == probability_dtype:
+                shared_probs = probs.view(-1)[:needed].view(max_batch, depth, vocab_shard)
+            else:
+                shared_probs = (
+                    probs.view(torch.uint8)
+                    .reshape(-1)[:needed_bytes]
+                    .view(probability_dtype)
+                    .view(max_batch, depth, vocab_shard)
+                )
             break
+    shared_scales = None
+    if scale_blocks is not None:
+        needed_scales = max_batch * depth * scale_blocks
+        for existing in existing_storages:
+            scales = getattr(existing, "probability_block_scales", None)
+            if (
+                isinstance(scales, torch.Tensor)
+                and scales.dtype == torch.float32
+                and scales.device == torch.device(device)
+                and scales.is_contiguous()
+                and scales.numel() >= needed_scales
+            ):
+                shared_scales = scales.view(-1)[:needed_scales].view(max_batch, depth, scale_blocks)
+                break
     if shared_probs is None:
+        alloc_extra = (
+            {"probability_dtype": probability_dtype, "scale_blocks": scale_blocks}
+            if (probability_dtype != torch.float32 or scale_blocks is not None)
+            else {}
+        )
         return storage_cls.allocate(
             max_batch,
             max_width,
@@ -980,6 +1018,7 @@ def _allocate_split_proposal_storage(
             device=device,
             mass_blocks=mass_blocks,
             has_rotary_offsets=has_rotary_offsets,
+            **alloc_extra,
         )
     if type(max_batch) is not int or max_batch < 1:
         raise ValueError("split proposal storage requires a positive maximum batch capacity")
@@ -1012,6 +1051,15 @@ def _allocate_split_proposal_storage(
             torch.zeros((max_batch,), dtype=torch.int64, device=device)
             if has_rotary_offsets
             else None
+        ),
+        probability_block_scales=(
+            None
+            if scale_blocks is None
+            else (
+                shared_scales
+                if shared_scales is not None
+                else torch.zeros((max_batch, depth, scale_blocks), dtype=torch.float32, device=device)
+            )
         ),
     )
 
@@ -1143,6 +1191,9 @@ def _prepare_speculation_catalog(
         max_split_batch = plan.split_proposal_batches[0]
         sample_source = proposals[(max_split_batch, split_drafts)]
         vocab_shard = sample_source.probability_shape[-1]
+        prob_dtype = getattr(sample_source, "probability_dtype", torch.float32)
+        scale_shape = getattr(sample_source, "probability_scale_shape", None)
+        scale_blocks = None if scale_shape is None else scale_shape[-1]
         mass_blocks = (
             sample_source.draft_mass_shape[-1]
             if getattr(sample_source, "vocabulary_parallel", False)
@@ -1158,6 +1209,8 @@ def _prepare_speculation_catalog(
                 device=device,
                 mass_blocks=mass_blocks,
                 has_rotary_offsets=has_rotary,
+                probability_dtype=prob_dtype,
+                scale_blocks=scale_blocks,
                 existing_storages=shared.storages,
             )
         shared.storages.append(split_storage)
@@ -2903,6 +2956,11 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                 markov_runtime=None, coordinator=coordinator, result_runtime=result_collective,
                 block_proposal_broadcast=True,
                 vocabulary_parallel_sampling=use_vp_sampling,
+                block_scaled_probabilities=(
+                    not config.is_dfly2
+                    and not use_vp_sampling
+                    and config.markov_head_quantization != "nvfp4"
+                ),
                 sampling_runtime=sampling_collective, logprob_runtime=logprob_collective,
                 forwards=DSparkForwards(
                     decoder_factory, DraftScratch,
@@ -2923,6 +2981,11 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                     markov_runtime=None, coordinator=coordinator, result_runtime=narrow_collectives.result,
                     block_proposal_broadcast=True,
                     vocabulary_parallel_sampling=config.narrow_vocabulary_parallel_sampling,
+                    block_scaled_probabilities=(
+                        not config.is_dfly2
+                        and not config.narrow_vocabulary_parallel_sampling
+                        and config.markov_head_quantization != "nvfp4"
+                    ),
                     sampling_runtime=narrow_collectives.sampling, logprob_runtime=narrow_collectives.logprob,
                     forwards=DSparkForwards(
                         narrow_decoder_factory, DraftScratch,

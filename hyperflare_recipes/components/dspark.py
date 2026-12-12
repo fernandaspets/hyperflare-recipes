@@ -68,6 +68,7 @@ class SpeculativePreparation:
         offset=None,
         metadata_examples=None,
         max_batch: int | None = None,
+        block_scaled_probabilities: bool = False,
     ):
         if max_batch is not None and (type(max_batch) is not int or max_batch < 1):
             raise ValueError(f"speculative max_batch must be a positive integer, got {max_batch!r}")
@@ -87,6 +88,7 @@ class SpeculativePreparation:
         # Only sampling uses the result channel; model forwards receive the collectives above.
         self.result_runtime = result_runtime
         self.block_proposal_broadcast = block_proposal_broadcast
+        self.block_scaled_probabilities = bool(block_scaled_probabilities)
         device = pool.backing.device
         self.rng = SpeculativeRngState.allocate(device, capacity=requests.capacity) if rng is None else rng
         self.generation = torch.zeros_like(requests.generation) if generation is None else generation
