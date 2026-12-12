@@ -66,6 +66,49 @@ def test_deepseek41_packed_prefill_parameter_and_catalog_filtering():
     )
     assert c1.packed_prefill_shapes == ()
 
+    # Opt-in --wide-packed-prefill adds w > 128 shapes while capping packed capacity at <= 2048.
+    with pytest.raises(ValueError, match="--wide-packed-prefill requires --packed-prefill"):
+        DeepSeek41Parameters(wide_packed_prefill=True)
+    with pytest.raises(TypeError, match="wide_packed_prefill must be a boolean"):
+        DeepSeek41Parameters(packed_prefill=True, wide_packed_prefill=1)
+
+    c16_wide = PreparationConfig(
+        parameters=replace(
+            default_cfg.parameters,
+            max_concurrency=16,
+            prefill_chunk=4096,
+            packed_prefill=True,
+            wide_packed_prefill=True,
+        )
+    )
+    assert c16_wide.packed_prefill_shapes == (
+        (4, 128, 512),
+        (8, 128, 1024),
+        (16, 128, 1024),
+        (16, 128, 2048),
+        (2, 1024, 2048),
+        (4, 512, 2048),
+        (8, 256, 2048),
+    )
+    assert all(packed <= 2048 for _, _, packed in c16_wide.packed_prefill_shapes)
+    assert c16_wide.packed_prefill_max_tokens == 2048
+    assert c16_wide.packed_prefill_max_batch == 16
+
+    c4_wide_2048 = PreparationConfig(
+        parameters=replace(
+            default_cfg.parameters,
+            max_concurrency=4,
+            prefill_chunk=2048,
+            packed_prefill=True,
+            wide_packed_prefill=True,
+        )
+    )
+    assert c4_wide_2048.packed_prefill_shapes == (
+        (4, 128, 512),
+        (2, 1024, 2048),
+        (4, 512, 2048),
+    )
+
 
 def test_deepseek41_packed_prefill_sizing_disabled_and_enabled(monkeypatch):
     def fake_create_all_gather(group, device, *, max_rows, columns, ipc=None):
@@ -134,16 +177,27 @@ def test_deepseek41_packed_prefill_rejects_sm103_and_absent_terminal_op(monkeypa
         PreparationConfig(parameters=replace(base, packed_prefill=True))
 
 
-@pytest.mark.parametrize("width", [129, 256])
-def test_deepseek41_packed_prefill_decoder_rejects_lanes_above_128(monkeypatch, width):
+@pytest.mark.parametrize("batch,width,packed,expected_suffix", [(2, 129, 512, 256), (4, 512, 2048, 512), (8, 256, 2048, 1024)])
+def test_deepseek41_packed_prefill_decoder_builds_per_request_suffix_for_lanes_above_128(
+    monkeypatch, batch, width, packed, expected_suffix
+):
     from hyperflare_recipes.recipes.deepseek41 import decoder
 
+    allocated_scratch = []
+
+    class _StopAfterPacking(Exception):
+        pass
+
     monkeypatch.setattr(decoder, "PreparedTableRequests", lambda *args, **kwargs: None)
-    monkeypatch.setattr(decoder.Scratch, "allocate", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        decoder.Scratch,
+        "allocate",
+        staticmethod(lambda tokens, *args, **kwargs: allocated_scratch.append(tokens) or SimpleNamespace(attention=SimpleNamespace(output=torch.zeros((tokens, 1))))),
+    )
     monkeypatch.setattr(
         decoder,
         "PreparedEmbedding",
-        lambda *args, **kwargs: pytest.fail("unsupported packed lane width reached component construction"),
+        lambda *args, **kwargs: (_ for _ in ()).throw(_StopAfterPacking()),
     )
     weights = SimpleNamespace(
         config=SimpleNamespace(
@@ -158,17 +212,46 @@ def test_deepseek41_packed_prefill_decoder_rejects_lanes_above_128(monkeypatch, 
     )
     scratch = SimpleNamespace(
         embedding=torch.zeros(1),
-        hidden=torch.zeros((1, 5120)),
-        local_logits=torch.zeros((1, 1)),
-        logits=torch.zeros((1, 1)),
+        hidden=torch.zeros((batch, 5120)),
+        local_logits=torch.zeros((batch, 1)),
+        logits=torch.zeros((batch, 1)),
     )
-    meta = Metadata.allocate(512, 2, 2, "cpu", max_query_tokens=width)
-    with pytest.raises(ValueError, match="max_query_tokens <= 128"):
+    meta = Metadata.allocate(packed, batch, 2, "cpu", max_query_tokens=width)
+    with pytest.raises(_StopAfterPacking):
         decoder.PreparedDecoder(
             weights, None, scratch, meta, None,
             mode="prefill", runtime=None, vocabulary_runtime=None, coordinator=None,
             session=None, name="packed-wide", workspace=None,
         )
+    assert allocated_scratch == [expected_suffix]
+
+
+def test_split_proposal_storage_aliases_narrow_probabilities_onto_wide():
+    from hyperflare_recipes.components.packed_speculation import SplitProposalStorage
+
+    wide = bootstrap._allocate_split_proposal_storage(
+        SplitProposalStorage,
+        128,
+        8,
+        129280,
+        device="cpu",
+        existing_storages=(),
+    )
+    narrow = bootstrap._allocate_split_proposal_storage(
+        SplitProposalStorage,
+        32,
+        8,
+        32320,
+        device="cpu",
+        existing_storages=(wide,),
+    )
+    assert narrow.probabilities.shape == (32, 7, 32320)
+    assert narrow.probabilities.dtype == torch.float32
+    assert narrow.probabilities.is_contiguous()
+    assert narrow.probabilities.data_ptr() == wide.probabilities.data_ptr()
+    # Metadata buffers remain independent between wide and narrow catalogs.
+    assert narrow.drafts.data_ptr() != wide.drafts.data_ptr()
+    assert narrow.candidates.data_ptr() != wide.candidates.data_ptr()
 
 
 def test_packed_prefill_swa_window_matches_solo_at_128_and_diverges_above_128():

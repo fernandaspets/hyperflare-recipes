@@ -938,3 +938,71 @@ def test_mxfp4_sm120_parity_and_scratch_accounting_cuda():
             torch.cuda.synchronize()
             assert torch.cuda.memory_allocated(device) == before_alloc
             assert torch.cuda.memory_stats(device)["allocation.all.allocated"] == before_stats["allocation.all.allocated"]
+
+
+def test_should_use_query_start_loc_and_fixture_qstart_wiring(monkeypatch):
+    from hyperflare_recipes.recipes.deepseek41 import attention as ds_attn
+
+    monkeypatch.setattr(ds_attn, "supports_mxfp4_query_start_loc", lambda: True)
+    monkeypatch.setattr(ds_attn, "indexer_query_rows_for_layer", lambda layer, cand: 2048)
+
+    # Packed multi-request prefill activates CSR query_start_loc.
+    assert ds_attn._should_use_query_start_loc(
+        mode="prefill",
+        row_shard_attention=False,
+        layer=2,
+        candidate_source=20,
+        idx_tokens=2048,
+        num_requests=8,
+        width_cap=32768,
+        page_table_stride0=512,
+    ) is True
+    # Single-request prefill, verify/draft, row-sharded attention, and post-candidate layers stay off.
+    assert ds_attn._should_use_query_start_loc(
+        mode="prefill", row_shard_attention=False, layer=2, candidate_source=20,
+        idx_tokens=2048, num_requests=1, width_cap=32768, page_table_stride0=512,
+    ) is False
+    assert ds_attn._should_use_query_start_loc(
+        mode="verify", row_shard_attention=False, layer=2, candidate_source=20,
+        idx_tokens=512, num_requests=64, width_cap=32768, page_table_stride0=512,
+    ) is False
+    assert ds_attn._should_use_query_start_loc(
+        mode="prefill", row_shard_attention=True, layer=2, candidate_source=20,
+        idx_tokens=2048, num_requests=8, width_cap=32768, page_table_stride0=512,
+    ) is False
+    assert ds_attn._should_use_query_start_loc(
+        mode="prefill", row_shard_attention=False, layer=21, candidate_source=20,
+        idx_tokens=512, num_requests=8, width_cap=32768, page_table_stride0=512,
+    ) is False
+
+    # Fixtures/mxfp4_indexer.Inputs populates query_start_loc and drops it for non-multiquery fallback.
+    rows, blocks, req_count = 16, 16, 4
+    cache = torch.empty((blocks, 64 * 68), dtype=torch.uint8)
+    fake_state = SimpleNamespace(
+        caps=SimpleNamespace(max_page_table_width=blocks, page_size=64),
+        quantize_query=lambda q, q_mxfp4, q_scales: None,
+        write_index_keys=lambda k, index_k_cache, slot_mapping: None,
+    )
+    original = dict(
+        q_mxfp4=torch.empty((rows, 32, 64), dtype=torch.uint8),
+        q_scales=torch.empty((rows, 32, 4), dtype=torch.uint8),
+        query_weights=torch.empty((rows, 32), dtype=torch.float32),
+        index_k_cache=cache,
+        page_table=torch.empty((req_count, blocks), dtype=torch.int32),
+        cache_lengths=torch.empty((rows,), dtype=torch.int32),
+        active_width=torch.empty((1,), dtype=torch.int32),
+        output_indices=torch.empty((rows, 512), dtype=torch.int32),
+        candidate_indices=None,
+        candidate_lengths=None,
+        candidate_output=None,
+        candidate_output_lengths=None,
+        query_start_loc=torch.full((req_count + 1,), -999, dtype=torch.int32),
+    )
+    inputs = mxfp4_fixture.Inputs(fake_state, original)
+    assert inputs.arguments["query_start_loc"].tolist() == [0, 4, 8, 12, 16]
+    mq_args = inputs.bind_arguments(SimpleNamespace(multiquery_dense=object(), multiquery_hierarchical=None))
+    assert "query_start_loc" in mq_args
+    assert mq_args["page_table"].shape == (req_count, blocks)
+    plain_args = inputs.bind_arguments(SimpleNamespace(multiquery_dense=None, multiquery_hierarchical=None))
+    assert "query_start_loc" not in plain_args
+    assert plain_args["page_table"].shape == (rows, blocks)

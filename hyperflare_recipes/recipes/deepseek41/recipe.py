@@ -215,6 +215,18 @@ class DeepSeek41Parameters(RecipeParameters):
              " short and prefix-warmed prompt bursts",
         status_label=lambda v: "packed prefill" if v else None,
     )
+    wide_packed_prefill: bool = param(
+        False,
+        flag="--wide-packed-prefill",
+        boolean_optional=True,
+        group="advanced options",
+        scope=ParameterScope.COMBINE,
+        default_label="off",
+        help="also prepare wide per-request (w > 128, p <= 2048) packed multi-request terminal"
+             " prefill shapes using per-request bounded decoder suffix replay; requires --packed-prefill",
+        status_label=lambda v: "wide packed prefill" if v else None,
+        in_dict=False,
+    )
     dp_ep: bool = param(
         False,
         flag="--dp-ep",
@@ -376,6 +388,10 @@ class DeepSeek41Parameters(RecipeParameters):
             raise TypeError("row_shard_attention must be a boolean")
         if type(self.packed_prefill) is not bool:
             raise TypeError("packed_prefill must be a boolean")
+        if type(self.wide_packed_prefill) is not bool:
+            raise TypeError("wide_packed_prefill must be a boolean")
+        if self.wide_packed_prefill and not self.packed_prefill:
+            raise ValueError("--wide-packed-prefill requires --packed-prefill")
         if type(self.dp_ep) is not bool:
             raise TypeError("dp_ep must be a boolean")
         if self.speculative_schedule not in ("fused", "split", "both"):
@@ -883,6 +899,7 @@ class DeepSeek41Parameters(RecipeParameters):
                 max_active=self.max_concurrency,
                 request_capacity=req_cap,
                 prefill_chunk_size=self.prefill_chunk,
+                include_wide=self.wide_packed_prefill,
             )
         )
         ep_hetero_local = (
