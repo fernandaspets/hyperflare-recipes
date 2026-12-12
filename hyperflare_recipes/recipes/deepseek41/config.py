@@ -203,26 +203,41 @@ def dp_ep_collective_bytes(
     combine_codec: str = "bf16",
     num_banks: int = EP_NUM_BANKS,
     text=TEXT_GEOMETRY,
+    alias_draft: bool = True,
 ) -> int:
-    """Persistent per-rank device bytes for target (and optional DSpark draft) EP All-to-All runtimes."""
+    """Persistent per-rank device bytes for target (and optional DSpark draft) EP All-to-All runtimes.
+
+    When ``alias_draft=True`` and the draft channel's per-bank dispatch/combine
+    capacity and top-k fit inside the target channel (``draft_max_local_tokens
+    <= max_local_tokens`` and ``3 <= text['num_experts_per_tok']``), the draft
+    runtime aliases the target runtime's IPC slab and local scratch buffers via
+    ``PCIeEpAllToAll(..., alias_from=ep_collective)`` at zero additional VRAM.
+    """
     if world_size < 2:
         return 0
     hidden_size = text["hidden_size"]
+    target_topk = text["num_experts_per_tok"]
     total = _ep_channel_bytes(
         world_size,
         max_local_tokens=max_local_tokens,
         hidden_size=hidden_size,
-        topk=text["num_experts_per_tok"],
+        topk=target_topk,
         dispatch_codec=dispatch_codec,
         combine_codec=combine_codec,
         num_banks=num_banks,
     )
-    if draft_max_local_tokens > 0:
+    draft_topk = 3
+    can_alias_draft = (
+        alias_draft
+        and draft_max_local_tokens <= max_local_tokens
+        and draft_topk <= target_topk
+    )
+    if draft_max_local_tokens > 0 and not can_alias_draft:
         total += _ep_channel_bytes(
             world_size,
             max_local_tokens=draft_max_local_tokens,
             hidden_size=hidden_size,
-            topk=3,
+            topk=draft_topk,
             dispatch_codec=dispatch_codec,
             combine_codec=combine_codec,
             num_banks=num_banks,

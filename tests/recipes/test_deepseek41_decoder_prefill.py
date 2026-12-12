@@ -462,3 +462,21 @@ def test_decoder_suffix_clamps_sample_indices_per_request_and_validates_bounds()
         source.sample_indices.copy_(torch.tensor(bad, dtype=torch.int64))
         with pytest.raises(ValueError, match="sample_indices"):
             packing.begin(source)
+
+    # Case 3 (#160 rev=8482 Note 7): an empty request (`kept == 0`) with a non-zero/previous-request
+    # dummy sample_index must remap to canonical 0 rather than clamping into the next request's out_begins.
+    source3 = Metadata.allocate(512, 3, 4, "cpu", max_query_tokens=256)
+    packing3 = PreparedDecoderSuffix(source3, window=128).functional()
+    source3.starts.copy_(torch.tensor([0, 0, 100], dtype=torch.int64))
+    source3.lengths.copy_(torch.tensor([200, 0, 150], dtype=torch.int32))
+    source3.query_start_loc.copy_(torch.tensor([0, 200, 200, 350], dtype=torch.int32))
+    source3.state_rows.copy_(torch.tensor([1, 2, 3], dtype=torch.int64))
+    source3.live_counts.copy_(torch.tensor([350, 2], dtype=torch.int32))
+    source3.positions.fill_(-1)
+    source3.positions[:200] = torch.arange(0, 200)
+    source3.positions[200:350] = torch.arange(100, 250)
+    source3.token_ids[:350] = torch.arange(350)
+    # Req 1 is empty (out_begins=128 == Req 2's first slot!), carrying a bogus index 199.
+    source3.sample_indices.copy_(torch.tensor([199, 199, 349], dtype=torch.int64))
+    packed3 = packing3.begin(source3)
+    assert packed3.metadata.sample_indices.tolist() == [127, 0, 255]

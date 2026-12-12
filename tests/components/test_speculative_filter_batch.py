@@ -179,3 +179,49 @@ def test_chunk_batch_and_inplace_compact_layouts_and_dense_chunk_policy(monkeypa
     assert _dense_head_chunk_batch(64, 8) == 32    # 256 rows
     assert _dense_head_chunk_batch(32, 8) is None  # 256 rows total: no chunking needed
     assert _dense_head_chunk_batch(1, 8) is None
+
+
+def test_inplace_distributions_prepare_no_clone_and_prepare_scores_and_chunk_broadcast_guard(monkeypatch):
+    """#160 rev=8482 Notes 2, 5, 6: no clone spike in __call__, prepare_scores inplace, run_chunk broadcast guard."""
+    from hyperflare_recipes.components.speculation import PreparedStochasticVerification
+
+    # Note 2: PreparedStochasticVerification.run_chunk fails closed if self.broadcast is set.
+    v = object.__new__(PreparedStochasticVerification)
+    v._prepared = True
+    v.broadcast = object()
+    v.chunk_batch = 4
+    v._direct_cuda = True
+    with pytest.raises(ValueError, match="broadcast"):
+        v.run_chunk({}, None, None, None, row_offset=0, out=None)
+
+    # Notes 5 & 6: PreparedSpeculativeDistributions(inplace_probabilities=True) must:
+    # - pass `self.logits` directly (no `.clone()`) in `__call__()`, and
+    # - resolve `scores_out = self.logits` in `prepare_scores()` instead of KeyError('probabilities').
+    op = object.__new__(PreparedSpeculativeDistributions)
+    op.layout = {"scores": ((4, 32), torch.float32)}
+    op.scores = torch.zeros((4, 32), dtype=torch.float32)
+    op.logits = torch.zeros((16, 32), dtype=torch.float32)
+    op.compact_rows = 16
+    op.filter_batch = 4
+    op.inplace_probabilities = True
+    op.chunk_batch = None
+
+    seen_run = {}
+
+    def fake_run(scratch, logits, *, probabilities_out=None):
+        seen_run["same_ptr"] = (probabilities_out is op.logits)
+        return "ok"
+
+    seen_scores = {}
+
+    def fake_prepare_scores_compact(scratch, logits, *, scores_out=None):
+        seen_scores["same_ptr"] = (scores_out is op.logits)
+        return "scores_ok"
+
+    op.run = fake_run
+    op._prepare_scores_compact = fake_prepare_scores_compact
+
+    assert op() == "ok"
+    assert seen_run["same_ptr"] is True
+    assert op.prepare_scores() == "scores_ok"
+    assert seen_scores["same_ptr"] is True

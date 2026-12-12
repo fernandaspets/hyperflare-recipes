@@ -493,3 +493,184 @@ def test_compact_inplace_verify_matches_out_of_place_0ulp_and_reclaims_vram(lp_m
     del graph
     gc.collect()
     torch.cuda.empty_cache()
+
+
+def test_chunked_vocabulary_projection_matches_full_batch_0ulp():
+    """#160 rev=8482 Note 4: PreparedVocabularyProjection in 512-row chunks is 0-ULP identical to full-batch 2048."""
+    from b12x.preparation import PreparationSession
+    from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
+
+    device = torch.device("cuda")
+    total_rows, chunk_rows, hidden_dim, vocab = 2048, 512, 5120, 129280
+    gen = torch.Generator(device="cpu").manual_seed(4100)
+    hidden = (torch.randn((total_rows, hidden_dim), generator=gen) * 0.25).to(device=device, dtype=torch.bfloat16)
+    weight = (torch.randn((vocab, hidden_dim), generator=gen) * 0.05).to(device=device, dtype=torch.bfloat16)
+
+    session = PreparationSession(compile_workers=0, autotune=False)
+    full_buf = torch.empty((total_rows, vocab), dtype=torch.float32, device=device)
+    chunk_buf = torch.empty((chunk_rows, vocab), dtype=torch.float32, device=device)
+    full_head = PreparedVocabularyProjection(
+        hidden, weight, full_buf, full_buf,
+        runtime=None, coordinator=None, session=session, name="full_head", gather=False,
+    )
+    chunk_head = PreparedVocabularyProjection(
+        hidden[:chunk_rows], weight, chunk_buf, chunk_buf,
+        runtime=None, coordinator=None, session=session, name="chunk_head", gather=False,
+    )
+    full_head.functional(session=session, dynamic_indices=False)
+    chunk_head.functional(session=session, dynamic_indices=False)
+
+    full_out = full_head(hidden)
+    for r0 in range(0, total_rows, chunk_rows):
+        got = chunk_head(hidden[r0 : r0 + chunk_rows])
+        assert torch.equal(got, full_out[r0 : r0 + chunk_rows]), (
+            f"chunk [{r0}:{r0 + chunk_rows}] diverged: max_diff={(got - full_out[r0 : r0 + chunk_rows]).abs().max().item()}"
+        )
+
+    del full_out, full_buf, chunk_buf, full_head, chunk_head, hidden, weight
+    gc.collect()
+    torch.cuda.empty_cache()
+
+
+def test_inplace_compact_logprobs_chosen_fallback_h5120_precision():
+    """#160 rev=8482 Note 3: verify in-place compact chosen-token fallback at real H=5120 (20 tiles of 256)."""
+    from b12x.preparation import PreparationSession
+    from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
+
+    device = torch.device("cuda")
+    batch, width, tokens, hidden_dim, vocab = 8, 6, 40, 5120, 4096
+    slots_cap = 16
+    gen = torch.Generator(device="cpu").manual_seed(4200)
+
+    hidden = (torch.randn((tokens, hidden_dim), generator=gen) * 0.25).to(device=device, dtype=torch.bfloat16)
+    head_weight = (torch.randn((vocab, hidden_dim), generator=gen) * 0.05).to(device=device, dtype=torch.bfloat16)
+    session = PreparationSession(compile_workers=0, autotune=False)
+    logits_base = torch.empty((tokens, vocab), dtype=torch.float32, device=device)
+    proj = PreparedVocabularyProjection(
+        hidden, head_weight, logits_base, logits_base,
+        runtime=None, coordinator=None, session=session, name="h5120_head", gather=False,
+    )
+    proj.functional(session=session, dynamic_indices=False)
+    logits_base = proj(hidden)
+
+    # Craft a low-probability bonus token outside top-20, drafts, and requested IDs so the
+    # multi-tile (20x256) H=5120 fallback dot-product executes for every row's final token.
+    lengths = torch.tensor([5] * batch, dtype=torch.int32, device=device)
+    qstarts = torch.zeros((batch + 1,), dtype=torch.int32, device=device)
+    qstarts[1:] = lengths.cumsum(0, dtype=torch.int32)
+    sample_indices = torch.full((batch * width,), -1, dtype=torch.int64, device=device)
+    for b in range(batch):
+        b0 = int(qstarts[b].item())
+        for c in range(5):
+            sample_indices[b * width + c] = b0 + c
+
+    # Pick a low-ranked token per row (rank ~500, guaranteed outside top-20 and drafts).
+    drafts = torch.randint(0, 100, (batch, width - 1), generator=gen, dtype=torch.int64).to(device)
+    sorted_ids = logits_base.argsort(dim=-1, descending=True)
+    fallback_toks = torch.empty((batch,), dtype=torch.int64, device=device)
+    for b in range(batch):
+        row_idx = int(qstarts[b].item()) + 4
+        cand = int(sorted_ids[row_idx, 500].item())
+        while cand < 100 or cand in (13, vocab - 19):
+            cand += 1
+        fallback_toks[b] = cand
+
+    comp = CompletionOutputs.allocate((2, slots_cap, VECTOR_TOKENS_FIELD + width), device=device)
+    comp.requested[:batch].fill_(1)
+    comp.token_id_counts[:batch].fill_(2)
+    comp.token_ids[:batch, 0] = 13
+    comp.token_ids[:batch, 1] = vocab - 19
+    slots = torch.arange(batch, dtype=torch.int32, device=device)
+    gens = torch.arange(10, 10 + batch, dtype=torch.int64, device=device)
+    live_rows = torch.tensor([batch], dtype=torch.int32, device=device)
+    frame = torch.zeros((1,), dtype=torch.int32, device=device)
+
+    # Pre-populate completion record with emitted tokens ending in fallback_toks (col=4).
+    from ignition.components.completion import EMITTED_COUNT_FIELD
+
+    for b in range(batch):
+        comp.records[0, b, 0] = gens[b]
+        comp.records[0, b, EMITTED_COUNT_FIELD] = 5
+        for c in range(4):
+            comp.records[0, b, VECTOR_TOKENS_FIELD + c] = drafts[b, c]
+        comp.records[0, b, VECTOR_TOKENS_FIELD + 4] = fallback_toks[b]
+
+    staged_lp = PreparedStagedLogprobs(
+        comp, slots, gens, live_rows, frame,
+        batch=batch, width=width, vocabulary=vocab, compact_rows=tokens, hidden_dim=hidden_dim,
+    )
+    staged, lse_out, draft_logits_out = staged_lp.allocate_staging(device)
+    lp_scratch = staged_lp.allocate_chunk_scratch(device)
+    staged_lp.stage_compact(
+        logits_base, drafts, sample_indices, staged, lse_out, draft_logits_out, lp_scratch,
+    )
+    staged_lp.finalize(
+        staged, gate=lp_scratch[3], lse_out=lse_out, drafts=drafts,
+        draft_logits_out=draft_logits_out, hidden=hidden, head_weight=head_weight,
+        sample_indices=sample_indices,
+    )
+    torch.cuda.synchronize(device)
+
+    # Compare the fallback chosen-token logprob against exact bf16_gemv.mm log_softmax at H=5120.
+    ref_log_probs = torch.log_softmax(logits_base, dim=-1)
+    max_diff = 0.0
+    for b in range(batch):
+        row_idx = int(qstarts[b].item()) + 4
+        tok = int(fallback_toks[b].item())
+        got_tok = int(comp.logprobs[0, b, 4, 0].item())
+        got_lp = comp.logprobs[0, b, 4, 1].view(torch.float32).item()
+        ref_lp = ref_log_probs[row_idx, tok].item()
+        assert got_tok == tok
+        max_diff = max(max_diff, abs(got_lp - ref_lp))
+    # BF16 tensor-core GEMM vs tiled FP32 dot product matches closely at H=5120 (within BF16 rounding).
+    assert max_diff < 5e-3, f"H=5120 chosen fallback max_diff={max_diff:.6e}"
+
+    del hidden, head_weight, logits_base
+    gc.collect()
+    torch.cuda.empty_cache()
+
+
+def test_inplace_compact_prepare_no_clone_spike_and_prepare_scores_cuda():
+    """#160 rev=8482 Notes 5 & 6: inplace_probabilities prepare() has zero full-plane clone spike and prepare_scores() works."""
+    device = torch.device("cuda")
+    batch, width, tokens, vocab = 16, 6, 96, 8192
+    slots_cap = 32
+    req = DeviceRequestState.allocate(device, capacity=slots_cap, vocab_size=vocab)
+    _configure_requests(req, batch=batch, vocab=vocab, with_penalties=False, with_grammar=False)
+    slots = torch.arange(batch, dtype=torch.int32, device=device)
+    gens = req.generation[slots.long()].clone()
+    live_rows = torch.tensor([batch], dtype=torch.int32, device=device)
+    drafts = torch.randint(0, 100, (batch, width - 1), dtype=torch.int64, device=device)
+    lengths = torch.full((batch,), width, dtype=torch.int32, device=device)
+    qstarts = torch.zeros((batch + 1,), dtype=torch.int32, device=device)
+    qstarts[1:] = lengths.cumsum(0, dtype=torch.int32)
+    token_requests = torch.arange(batch, dtype=torch.int64, device=device).repeat_interleave(width)
+    sample_indices = torch.arange(tokens, dtype=torch.int64, device=device)
+    logits = torch.randn((tokens, vocab), dtype=torch.float32, device=device)
+
+    op = PreparedSpeculativeDistributions(
+        logits, req, slots, gens, live_rows, drafts,
+        token_limits=lengths, filter_batch=16,
+        compact_batch=batch, compact_width=width,
+        token_requests=token_requests, query_start_loc=qstarts,
+        sample_indices=sample_indices, sample_limits=lengths,
+        inplace_probabilities=True,
+    )
+    torch.cuda.synchronize(device)
+    torch.cuda.reset_peak_memory_stats(device)
+    base_alloc = torch.cuda.memory_allocated(device)
+    op.prepare()
+    torch.cuda.synchronize(device)
+    peak_delta = torch.cuda.max_memory_allocated(device) - base_alloc
+    # Previously `self.logits.clone()` spiked by >= 1.0 * logits.nbytes; without clone,
+    # peak overhead stays well below logits.nbytes (only library_scratch + block_max).
+    assert peak_delta < logits.nbytes, (
+        f"prepare() allocated {peak_delta} B >= logits.nbytes ({logits.nbytes} B)"
+    )
+    # Note 6: prepare_scores() must succeed cleanly on inplace_probabilities=True.
+    safe, params = op.prepare_scores()
+    assert safe.shape == (batch,) and params.shape == (batch, req.parameters.shape[1])
+
+    del op, logits
+    gc.collect()
+    torch.cuda.empty_cache()
