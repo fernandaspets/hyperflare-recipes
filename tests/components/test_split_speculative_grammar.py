@@ -1,0 +1,458 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
+# SPDX-License-Identifier: Apache-2.0
+
+"""CPU and Triton-interpreter contracts for split speculative rounds and packed grammar masks."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+import torch
+from ignition.components.sampling import RUNNING, DeviceRequestState
+
+from hyperflare_recipes.components import packed_speculation as ps
+from hyperflare_recipes.components.parallel_draft import (
+    DraftProposalState,
+    PreparedParallelDraftRound,
+)
+from hyperflare_recipes.components.speculation import PreparedSpeculativeDistributions
+
+VOCAB, WIDTH = 96, 8
+PLAIN = range(32)
+FRESH_KEY, CLOSE_TAG, USED_KEY = 40, 64, 70
+WORDS = (VOCAB + 31) // 32
+
+
+def _words(ids):
+    words = torch.zeros((WORDS,), dtype=torch.int64)
+    for token in ids:
+        words[token // 32] |= 1 << (token % 32)
+    return torch.where(words >= 1 << 31, words - (1 << 32), words).to(torch.int32)
+
+
+class _CpuCausalPrefixAllocator:
+    def functional(self):
+        return self
+
+    def __call__(self, confidence, slots, submitted, source_valid, prefix_limits, query_lengths):
+        admitted = submitted & source_valid
+        query_lengths.copy_(torch.where(admitted, prefix_limits, 0))
+        return admitted
+
+
+def _make_split_owner(*, batch=2, capacity=4, width=4, target_width=4, vocab=16, world_size=4, runtime=None, live=2):
+    state = DeviceRequestState.allocate("cpu", vocab_size=vocab, capacity=capacity)
+    state.generation.fill_(1)
+    state.status.fill_(RUNNING)
+    query_lengths = torch.zeros(capacity, dtype=torch.int32)
+    prefix_limits = torch.full((capacity,), min(width, target_width), dtype=torch.int32)
+    row_slot_ids = torch.arange(capacity, dtype=torch.int32)
+    row_generations = torch.ones(capacity, dtype=torch.int64)
+    live_rows = torch.tensor([live], dtype=torch.int32)
+    frame = torch.tensor([1], dtype=torch.int32)
+    owner = SimpleNamespace(
+        inputs=SimpleNamespace(
+            query_lengths=query_lengths,
+            row_slot_ids=row_slot_ids,
+            row_generations=row_generations,
+            live_rows=live_rows,
+        ),
+        requests=state,
+        pool=SimpleNamespace(backing=torch.empty(0)),
+        weights=SimpleNamespace(
+            shard=SimpleNamespace(rank=0, world_size=world_size),
+            draft=SimpleNamespace(confidence_head=None),
+        ),
+        collectives={"runtime": runtime, "vocabulary_runtime": None, "coordinator": None},
+        session=None,
+        frame=frame,
+    )
+    depth = width - 1
+    candidates = torch.arange(1, 1 + batch * width, dtype=torch.int64).view(batch, width) % vocab
+    drafts = candidates[:, 1:].clone()
+    conf = torch.full((batch, depth), 0.75, dtype=torch.float32)
+    tile_masses = torch.full((batch, depth, 2), 0.5, dtype=torch.float32)
+    rotary_offsets = torch.arange(batch, dtype=torch.int64) * 3
+    committed_rng = []
+
+    def fake_propose(advance_rng=False, probabilities=None):
+        assert advance_rng is False
+        probabilities.fill_(1.0 / vocab)
+        return DraftProposalState(
+            before=torch.arange(batch, dtype=torch.int64) + 10,
+            active=torch.arange(batch) < live,
+            candidates=candidates.clone(),
+            drafts=drafts.clone(),
+            valid=torch.ones((batch, depth), dtype=torch.bool),
+            base_offset=torch.arange(batch, dtype=torch.int64) + 10,
+            metadata=None,
+            rotary_offsets=rotary_offsets.clone(),
+            tile_masses=tile_masses.clone(),
+            confidence=conf.clone(),
+        )
+
+    captured = {}
+
+    def fake_verify(admitted, *, probabilities, proposal):
+        captured["admitted"] = admitted.clone()
+        captured["probabilities"] = probabilities.clone()
+        captured["proposal"] = proposal
+        return admitted
+
+    source = SimpleNamespace(
+        batch=batch,
+        width=width,
+        owner=owner,
+        probability_shape=(batch, depth, vocab),
+        distribution_confidence=True,
+        propose=fake_propose,
+        commit_draft_rng=lambda *, proposal: committed_rng.append(proposal.drafts.clone()),
+    )
+    target = SimpleNamespace(
+        batch=batch,
+        width=target_width,
+        owner=owner,
+        target_token_capacity=batch * target_width,
+        verify=fake_verify,
+    )
+    confidence_out = torch.zeros((2, capacity, depth), dtype=torch.float32)
+    return owner, source, target, prefix_limits, confidence_out, captured, committed_rng
+
+
+def test_split_proposal_storage_allocate_geometry_and_validation():
+    storage = ps.SplitProposalStorage.allocate(4, 8, 32, device="cpu", mass_blocks=2, has_rotary_offsets=True)
+    assert storage.probabilities.shape == (4, 7, 32) and storage.probabilities.dtype == torch.float32
+    assert storage.candidates.shape == (4, 8) and storage.candidates.dtype == torch.int64
+    assert storage.drafts.shape == (4, 7) and storage.drafts.dtype == torch.int64
+    assert storage.valid.shape == (4, 7) and storage.valid.dtype == torch.bool
+    assert storage.confidence.shape == (4, 7) and storage.confidence.dtype == torch.float32
+    assert storage.tile_masses.shape == (4, 7, 2)
+    assert storage.rotary_offsets.shape == (4,) and storage.rotary_offsets.dtype == torch.int64
+    assert not storage.probabilities.any() and not storage.drafts.any()
+
+    plain = ps.SplitProposalStorage.allocate(2, 4, 16, device="cpu")
+    assert plain.tile_masses is None and plain.rotary_offsets is None
+
+    from ignition.preparation.disposable import storage_ranges
+
+    assert len(storage_ranges([storage])) == 12
+    assert len(storage_ranges([plain])) == 10
+
+    for args in ((0, 8, 16), (2, 1, 16), (2, 8, 0)):
+        with pytest.raises(ValueError):
+            ps.SplitProposalStorage.allocate(*args, device="cpu")
+
+
+def test_split_rounds_validate_prefix_overlap_and_grammar_draft_buffer():
+    owner, source, target, _, confidence_out, _, _ = _make_split_owner(batch=2, capacity=4, width=4)
+    storage = ps.SplitProposalStorage.allocate(4, 4, 16, device="cpu")
+    backing = torch.zeros(5, dtype=torch.int32)
+    limits = backing[:4]
+    owner.inputs.query_lengths = backing[1:]
+
+    with pytest.raises(ValueError, match="must not overlap"):
+        ps.PreparedSplitProposalRound(source, limits, confidence_out, storage, name="prop")
+    with pytest.raises(ValueError, match="must not overlap"):
+        ps.PreparedSplitVerifyRound(target, limits, storage, proposal_width=4, name="ver")
+
+    owner.inputs.query_lengths = torch.zeros(4, dtype=torch.int32)
+    with pytest.raises(ValueError, match="split grammar output"):
+        ps.PreparedSplitProposalRound(
+            source, limits, confidence_out, storage, name="prop",
+            packed_grammar_drafts=torch.zeros((2, 2), dtype=torch.int32),
+        )
+    with pytest.raises(ValueError, match="split grammar output"):
+        ps.PreparedSplitProposalRound(
+            source, limits, confidence_out, storage, name="prop",
+            packed_grammar_drafts=torch.zeros((2, 3), dtype=torch.int64),
+        )
+    wider_storage = ps.SplitProposalStorage.allocate(4, 6, 16, device="cpu")
+    with pytest.raises(ValueError, match="split grammar output"):
+        ps.PreparedSplitProposalRound(
+            source, limits, confidence_out, wider_storage, name="prop",
+            packed_grammar_drafts=torch.zeros((2, 3), dtype=torch.int32),
+        )
+
+    source.distribution_confidence = False
+    with pytest.raises(ValueError, match="confidence head"):
+        ps.PreparedSplitProposalRound(source, limits, confidence_out, storage, name="prop")
+
+
+@pytest.mark.parametrize("target_width", [3, 4, 6])
+def test_split_proposal_to_verify_roundtrip_single_collective_and_dp_ep(monkeypatch, target_width):
+    class _SingleAllReduce:
+        single = True
+
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def functional(self, *, session=None):
+            return self
+
+        def __call__(self, tensor):
+            return tensor.clone()
+
+    monkeypatch.setattr(ps, "PreparedAllReduce", _SingleAllReduce)
+    monkeypatch.setattr(ps, "PreparedCausalPrefixAllocation", lambda *a, **kw: _CpuCausalPrefixAllocator())
+
+    owner, source, target, limits, confidence_out, captured, committed_rng = _make_split_owner(
+        batch=2, capacity=4, width=4, target_width=target_width, vocab=16, world_size=4, runtime=None, live=1,
+    )
+    storage = ps.SplitProposalStorage.allocate(4, 4, 16, device="cpu", mass_blocks=2, has_rotary_offsets=True)
+    proposal_op = ps.PreparedSplitProposalRound(source, limits, confidence_out, storage, name="prop")
+    verify_op = ps.PreparedSplitVerifyRound(target, limits, storage, proposal_width=4, name="ver")
+
+    assert verify_op.world == 1
+    proposal_op()
+    assert len(committed_rng) == 1
+    assert torch.equal(confidence_out[1, 0], torch.full((3,), 0.75))
+    assert torch.equal(confidence_out[1, 1], torch.zeros(3))
+    assert not confidence_out[0].any()
+
+    admitted = verify_op()
+    assert admitted.tolist() == [True, False]
+    assert owner.inputs.query_lengths[:2].tolist() == [min(4, target_width), 0]
+    prop = captured["proposal"]
+    assert prop.candidates.shape == (2, target_width)
+    assert prop.drafts.shape == (2, target_width - 1)
+    assert prop.valid.shape == (2, target_width - 1)
+    assert captured["probabilities"].shape == (2, target_width - 1, 16)
+    assert prop.tile_masses.shape == (2, target_width - 1, 2)
+    assert prop.confidence.shape == (2, target_width - 1)
+    assert torch.equal(prop.rotary_offsets, torch.tensor([0, 3]))
+    if target_width > 4:
+        assert not prop.valid[:, 3:].any()
+        assert not prop.drafts[:, 3:].any()
+
+
+def test_split_verify_rejects_all_rows_on_cross_rank_disagreement(monkeypatch):
+    class _DisagreeingAllReduce:
+        single = False
+
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def functional(self, *, session=None):
+            return self
+
+        def __call__(self, tensor):
+            return tensor * 3
+
+    monkeypatch.setattr(ps, "PreparedAllReduce", _DisagreeingAllReduce)
+    monkeypatch.setattr(ps, "PreparedCausalPrefixAllocation", lambda *a, **kw: _CpuCausalPrefixAllocator())
+
+    owner, source, target, limits, confidence_out, captured, _ = _make_split_owner(
+        batch=2, capacity=4, width=4, target_width=4, vocab=16, world_size=4, runtime=object(), live=2,
+    )
+    storage = ps.SplitProposalStorage.allocate(4, 4, 16, device="cpu")
+    ps.PreparedSplitProposalRound(source, limits, confidence_out, storage, name="prop")()
+    verify_op = ps.PreparedSplitVerifyRound(target, limits, storage, proposal_width=4, name="ver")
+    assert verify_op.world == 4
+    admitted = verify_op()
+    assert admitted.tolist() == [False, False]
+    assert owner.inputs.query_lengths[:2].tolist() == [0, 0]
+    assert captured["admitted"].tolist() == [False, False]
+
+
+def _packed_distribution_case(with_plane: bool, *, chunk_width: int | None = None):
+    state = DeviceRequestState.allocate("cpu", vocab_size=VOCAB, capacity=4)
+    state.generation.fill_(3)
+    state.status.fill_(RUNNING)
+    state.parameters.copy_(torch.tensor([[1.0, 1.0, 0.0, 1.0, 0.0, 0.0]] * 4))
+    state.grammar_mask.fill_(-1)
+    state.grammar_enabled.zero_()
+    state.grammar_enabled[2] = 1
+    # Row 0 maps to slot 2 (grammar_enabled=1) and row 1 maps to slot 0 (grammar_enabled=0)
+    # so slot-indexed lookups read the wrong plane and unconditional enforcement is exercised.
+    slots = torch.tensor([2, 0, 3, 1], dtype=torch.int32)
+    generations = torch.full((4,), 3, dtype=torch.int64)
+    live = torch.tensor([2], dtype=torch.int32)
+    drafts = torch.tensor(
+        [
+            [FRESH_KEY, 5, 6, CLOSE_TAG, USED_KEY, 9, 10],
+            [USED_KEY, USED_KEY, 1, 2, 3, 4, 5],
+            [1, 2, 3, 4, 5, 6, 7],
+            [1, 2, 3, 4, 5, 6, 7],
+        ],
+        dtype=torch.int64,
+    )
+    plane = torch.zeros((8, WIDTH, WORDS), dtype=torch.int32)
+    plane[0, 0] = _words(i for i in range(VOCAB) if i != USED_KEY)
+    plane[0, 1] = _words(PLAIN)
+    plane[0, 2] = plane[0, 3] = _words([*PLAIN, CLOSE_TAG])
+    plane[0, 4] = _words(i for i in range(VOCAB) if i not in (USED_KEY, FRESH_KEY))
+    plane[0, 5:] = -1
+    plane[1] = -1
+    plane[1, 2] = _words(i for i in range(VOCAB) if i != CLOSE_TAG)
+    logits = torch.randn((4, WIDTH, VOCAB), generator=torch.Generator().manual_seed(11))
+    op = PreparedSpeculativeDistributions(
+        logits, state, slots, generations, live, drafts,
+        packed_grammar_mask=plane[:4] if with_plane else None,
+        chunk_width=chunk_width,
+    )
+    scratch = {name: getattr(op, name) for name in op.layout}
+    return op, scratch, logits
+
+
+def test_packed_plane_masks_by_request_row_and_lifts_position_zero_cut_on_cpu():
+    op, scratch, logits = _packed_distribution_case(True)
+    op._prepare_scores(scratch, logits)
+    scores, valid = scratch["scores"], scratch["valid"]
+    drafts = op.candidates
+    assert all(torch.isfinite(scores[0, j, drafts[0, j]]) for j in range(4))
+    assert torch.isneginf(scores[0, 0, USED_KEY])
+    assert torch.isneginf(scores[0, 1, CLOSE_TAG]) and torch.isfinite(scores[0, 1, list(PLAIN)]).all()
+    assert torch.isneginf(scores[0, 4, USED_KEY]) and torch.isneginf(scores[0, 4, FRESH_KEY])
+    assert valid[0].all()
+    # Unconstrained row (grammar_enabled == 0) still applies packed_grammar_mask unconditionally.
+    assert torch.isneginf(scores[1, 2, CLOSE_TAG])
+    assert torch.isfinite(scores[1, 0]).all() and valid[1].all()
+    assert not valid[2:].any()
+
+    # Chunked scoring with col_offset > 0 indexes the offset verification column.
+    chunk_op, chunk_raw, _ = _packed_distribution_case(True, chunk_width=4)
+    chunk_scratch = dict(
+        chunk_raw,
+        maximum=chunk_raw["maximum"][:, :4].contiguous(),
+        valid=chunk_raw["valid"][:, :4].contiguous(),
+    )
+    chunk_op._prepare_scores(chunk_scratch, logits[:, 4:8].contiguous(), col_offset=4, total_width=WIDTH)
+    assert torch.equal(chunk_scratch["scores"], scores[:, 4:8])
+    assert torch.equal(chunk_scratch["valid"], valid[:, 4:8])
+
+    plain_op, plain_scratch, plain_logits = _packed_distribution_case(False)
+    plain_op._prepare_scores(plain_scratch, plain_logits)
+    assert torch.isfinite(plain_scratch["scores"][0, 4, USED_KEY])
+    assert plain_scratch["valid"][0].tolist() == [True] + [False] * (WIDTH - 1)
+
+
+def test_packed_plane_distribution_validation_and_parallel_draft_guards():
+    op, _, logits = _packed_distribution_case(True)
+    slot_3d = torch.full((4, WIDTH, WORDS), -1, dtype=torch.int32)
+    slot_cnt = torch.full((4,), WIDTH, dtype=torch.int32)
+    with pytest.raises(ValueError, match="per-slot conditional grammar"):
+        PreparedSpeculativeDistributions(
+            logits, op.state, op.slots, op.generations, op.live_rows, op.candidates,
+            grammar_masks=slot_3d, grammar_mask_count=slot_cnt,
+            packed_grammar_mask=op.packed_grammar_mask,
+        )
+    with pytest.raises(ValueError, match="every verification position"):
+        PreparedSpeculativeDistributions(
+            logits, op.state, op.slots, op.generations, op.live_rows, op.candidates,
+            packed_grammar_mask=op.packed_grammar_mask[:, : WIDTH - 1].contiguous(),
+        )
+
+    plane = torch.zeros((2, 4, WORDS), dtype=torch.int32)
+    for owner_attrs, kwargs in (
+        ({}, {"generate_proposals": True}),
+        ({}, {"proposal_only": True}),
+        ({"vocabulary_top_k": 8}, {"generate_proposals": False}),
+    ):
+        owner = SimpleNamespace(**owner_attrs)
+        with pytest.raises(ValueError, match="verification-only"):
+            PreparedParallelDraftRound(owner, 2, 4, "bad", packed_grammar_mask=plane, **kwargs)
+
+    from hyperflare_recipes.components.vocabulary_sampling import (
+        PreparedVocabularySoftmax,
+    )
+
+    vp_logits = torch.zeros((2, 4, VOCAB), dtype=torch.float32)
+    vp_probs = torch.zeros_like(vp_logits)
+    vp_valid = torch.zeros((2, 4), dtype=torch.bool)
+    vp_slots = torch.tensor([0, 1], dtype=torch.int32)
+    vp_gens = torch.ones((2,), dtype=torch.int64)
+    vp_live = torch.tensor([2], dtype=torch.int32)
+    with pytest.raises(ValueError, match="target distribution"):
+        PreparedVocabularySoftmax(
+            vp_logits, vp_probs, vp_valid, op.state, vp_slots, vp_gens, vp_live,
+            torch.zeros((2, 4), dtype=torch.int64), start=0, runtime=None, session=None,
+            coordinator=None, name="bad-sample", tokens=torch.zeros((2, 4), dtype=torch.int64),
+            seeds=torch.zeros((2,), dtype=torch.int64), offsets=torch.zeros((2,), dtype=torch.int64),
+            packed_grammar_mask=plane,
+        )
+    with pytest.raises(ValueError, match="every verification position"):
+        PreparedVocabularySoftmax(
+            vp_logits, vp_probs, vp_valid, op.state, vp_slots, vp_gens, vp_live,
+            torch.zeros((2, 3), dtype=torch.int64), start=0, runtime=None, session=None,
+            coordinator=None, name="bad-width",
+            packed_grammar_mask=torch.zeros((2, 3, WORDS), dtype=torch.int32),
+        )
+    ok_vp = PreparedVocabularySoftmax(
+        vp_logits, vp_probs, vp_valid, op.state, vp_slots, vp_gens, vp_live,
+        torch.zeros((2, 3), dtype=torch.int64), start=0, runtime=None, session=None,
+        coordinator=None, name="ok-target",
+        packed_grammar_mask=torch.zeros((2, 8, WORDS), dtype=torch.int32),
+    )
+    assert ok_vp.packed_grammar_mask.shape == (2, 8, WORDS)
+
+
+def _interpreted_kernels():
+    import triton
+
+    from hyperflare_recipes.components import speculation as s
+
+    for with_plane in (False, True):
+        op, scratch, logits = _packed_distribution_case(with_plane)
+        op._prepare_scores(scratch, logits)
+        expected = {name: scratch[name].clone() for name in ("scores", "maximum", "valid")}
+        state, batch, width, vocab = op.state, *logits.shape
+        plane = op.packed_grammar_mask
+        blocks = triton.cdiv(vocab, s._SCORE_BLOCK)
+        block_max = torch.empty((batch * width, blocks), dtype=torch.float32)
+        s._target_scores_kernel[(batch * width, blocks)](
+            logits, state.histogram, op.candidates, op.slots, state.parameters,
+            state.grammar_mask, state.grammar_enabled, scratch["scores"], block_max,
+            op.slots if plane is None else plane,
+            state.histogram.stride(0), state.grammar_mask.stride(0), 0, op.candidates.stride(0),
+            0 if plane is None else plane.stride(0), 0 if plane is None else plane.stride(1),
+            CAPACITY=state.capacity, WIDTH=width, V=vocab, PREFIX_OFFSET=0, MAX_PREFIX=width - 1,
+            HAS_3D_GRAMMAR=False, HAS_PACKED_GRAMMAR=plane is not None, BLOCK=s._SCORE_BLOCK, BLOCKS=blocks,
+        )
+        s._target_scores_finish[(batch * width,)](
+            block_max, op.candidates, op.slots, op.generations, op.live_rows,
+            state.generation, state.status, state.top_k, state.parameters,
+            state.grammar_enabled, op.slots, op.slots,
+            scratch["maximum"], scratch["valid"], scratch["packed_top_k"], scratch["packed_top_p"],
+            op.candidates.stride(0),
+            CAPACITY=state.capacity, BATCH=batch, WIDTH=width, V=vocab, PREFIX_OFFSET=0,
+            MAX_PREFIX=width - 1, HAS_3D_GRAMMAR=False, GRAMMAR_ROWS=0,
+            HAS_PACKED_GRAMMAR=plane is not None, HAS_TOKEN_LIMITS=False,
+            BLOCKS=blocks, BLOCK_COUNT=max(16, triton.next_power_of_2(blocks)), RUNNING_STATE=RUNNING,
+        )
+        for name, value in expected.items():
+            assert torch.equal(scratch[name], value), (with_plane, name)
+
+    # Exercise both single-CTA (21 <= 1024) and multi-CTA (1400 > 1024) draft publication.
+    for batch, depth in ((3, 7), (200, 7)):
+        source = torch.arange(100, 100 + batch * depth, dtype=torch.int64).view(batch, depth)
+        verify = torch.full((batch + 1, depth), -1, dtype=torch.int64)
+        host = torch.full((batch + 1, depth), -1, dtype=torch.int32)
+        count = batch * depth
+        block = min(1024, triton.next_power_of_2(count))
+        ps._publish_packed_grammar_drafts[(triton.cdiv(count, block),)](
+            source, verify, host, COUNT=count, BLOCK=block,
+        )
+        assert torch.equal(verify[:batch], source)
+        assert torch.equal(host[:batch], source.to(torch.int32))
+        assert (verify[batch] == -1).all() and (host[batch] == -1).all()
+
+
+def test_triton_split_grammar_and_draft_publish_in_interpreter():
+    result = subprocess.run(
+        [sys.executable, str(Path(__file__).resolve())],
+        check=False,
+        env=dict(os.environ, TRITON_INTERPRET="1", CUDA_VISIBLE_DEVICES=""),
+        text=True,
+        capture_output=True,
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+if __name__ == "__main__":
+    _interpreted_kernels()

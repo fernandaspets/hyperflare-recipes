@@ -9,13 +9,36 @@ cohort, physical target capacity, page tables, and request epochs cannot change
 inside the round.
 """
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 
 import torch
+import triton
+import triton.language as tl
 
 from .causal_prefix import PreparedCausalPrefixAllocation
 from hyperflare_recipes.components.collectives import PreparedAllReduce, PreparedBroadcast
+from .parallel_draft import DraftProposalState
 from .split_draft import PreparedDraftConfidence
+
+
+def _validate_prefix_limits(owner, batch: int, prefix_limits: torch.Tensor) -> torch.Tensor:
+    if (prefix_limits.shape != (owner.requests.capacity,) or prefix_limits.dtype != torch.int32
+            or prefix_limits.device != owner.pool.backing.device or not prefix_limits.is_contiguous()):
+        raise ValueError("prefix limits must be contiguous int32 values for every request lane")
+    query_lengths = owner.inputs.query_lengths[:batch]
+    prefix_begin, query_begin = prefix_limits.data_ptr(), query_lengths.data_ptr()
+    if (prefix_begin < query_begin + query_lengths.numel() * query_lengths.element_size()
+            and query_begin < prefix_begin + prefix_limits.numel() * prefix_limits.element_size()):
+        raise ValueError("host prefix limits must not overlap device-owned query lengths")
+    return query_lengths
+
+
+def _validate_confidence_output(owner, width: int, confidence_output: torch.Tensor) -> None:
+    if (confidence_output.ndim != 3 or confidence_output.shape[0] != 2
+            or confidence_output.shape[1] != owner.requests.capacity or confidence_output.shape[2] < width - 1
+            or confidence_output.dtype != torch.float32 or confidence_output.device != owner.pool.backing.device
+            or not confidence_output.is_contiguous()):
+        raise ValueError("confidence output requires two contiguous FP32 request frames covering draft depth")
 
 
 class PreparedPackedSpeculativeRound:
@@ -27,19 +50,8 @@ class PreparedPackedSpeculativeRound:
                 or s.owner.requests is not t.owner.requests or not 1 < s.width <= t.width):
             raise ValueError("packed rounds require matching proposal and target inputs")
         o, b = s.owner, s.batch
-        if (prefix_limits.shape != (o.requests.capacity,) or prefix_limits.dtype != torch.int32
-                or prefix_limits.device != o.pool.backing.device or not prefix_limits.is_contiguous()):
-            raise ValueError("prefix limits must be contiguous int32 values for every request lane")
-        if (confidence_output.ndim != 3 or confidence_output.shape[0] != 2
-                or confidence_output.shape[1] != o.requests.capacity or confidence_output.shape[2] < s.width - 1
-                or confidence_output.dtype != torch.float32 or confidence_output.device != o.pool.backing.device
-                or not confidence_output.is_contiguous()):
-            raise ValueError("confidence output requires two contiguous FP32 request frames covering draft depth")
-        query_lengths = o.inputs.query_lengths[:b]
-        prefix_begin, query_begin = prefix_limits.data_ptr(), query_lengths.data_ptr()
-        if (prefix_begin < query_begin + query_lengths.numel() * query_lengths.element_size()
-                and query_begin < prefix_begin + prefix_limits.numel() * prefix_limits.element_size()):
-            raise ValueError("host prefix limits must not overlap device-owned query lengths")
+        query_lengths = _validate_prefix_limits(o, b, prefix_limits)
+        _validate_confidence_output(o, s.width, confidence_output)
         self.source, self.target, self.prefix_limits = s, t, prefix_limits
         self.confidence_output = confidence_output
         device = o.pool.backing.device
@@ -140,4 +152,254 @@ class PreparedPackedSpeculativeRound:
                 confidence=confidence,
                 early_embed_prefetched=early_prefetched,
             )
+        return t.verify(admitted, probabilities=probabilities, proposal=proposal)
+
+
+@dataclass(frozen=True)
+class SplitProposalStorage:
+    """Persistent zero-initialized device tensors shared between split proposal and verify graphs.
+
+    Allocated outside per-graph TorchInductor scratch pools so a captured `packed-verify` graph
+    reads the outputs written by the immediately preceding `packed-proposal` graph.
+    """
+
+    probabilities: torch.Tensor
+    candidates: torch.Tensor
+    drafts: torch.Tensor
+    valid: torch.Tensor
+    before: torch.Tensor
+    active: torch.Tensor
+    confidence: torch.Tensor
+    slots: torch.Tensor
+    submitted: torch.Tensor
+    source_valid: torch.Tensor
+    tile_masses: torch.Tensor | None = None
+    rotary_offsets: torch.Tensor | None = None
+
+    @classmethod
+    def allocate(
+        cls,
+        max_batch: int,
+        max_width: int,
+        vocab_shard: int,
+        *,
+        device,
+        mass_blocks: int | None = None,
+        has_rotary_offsets: bool = False,
+    ) -> "SplitProposalStorage":
+        if type(max_batch) is not int or max_batch < 1:
+            raise ValueError("split proposal storage requires a positive maximum batch capacity")
+        if type(max_width) is not int or max_width < 2:
+            raise ValueError("split proposal storage requires a verification width of at least two")
+        if type(vocab_shard) is not int or vocab_shard < 1:
+            raise ValueError("split proposal storage requires a positive vocabulary shard width")
+        if mass_blocks is not None and (type(mass_blocks) is not int or mass_blocks < 1):
+            raise ValueError("split proposal storage tile mass block count must be positive")
+        depth = max_width - 1
+        return cls(
+            probabilities=torch.zeros((max_batch, depth, vocab_shard), dtype=torch.float32, device=device),
+            candidates=torch.zeros((max_batch, max_width), dtype=torch.int64, device=device),
+            drafts=torch.zeros((max_batch, depth), dtype=torch.int64, device=device),
+            valid=torch.zeros((max_batch, depth), dtype=torch.bool, device=device),
+            before=torch.zeros((max_batch,), dtype=torch.int64, device=device),
+            active=torch.zeros((max_batch,), dtype=torch.bool, device=device),
+            confidence=torch.zeros((max_batch, depth), dtype=torch.float32, device=device),
+            slots=torch.zeros((max_batch,), dtype=torch.int64, device=device),
+            submitted=torch.zeros((max_batch,), dtype=torch.bool, device=device),
+            source_valid=torch.zeros((max_batch,), dtype=torch.bool, device=device),
+            tile_masses=(
+                None
+                if mass_blocks is None
+                else torch.zeros((max_batch, depth, mass_blocks), dtype=torch.float32, device=device)
+            ),
+            rotary_offsets=(
+                torch.zeros((max_batch,), dtype=torch.int64, device=device)
+                if has_rotary_offsets
+                else None
+            ),
+        )
+
+
+@triton.jit
+def _publish_packed_grammar_drafts(Drafts, VerifyDrafts, HostDrafts, COUNT: tl.constexpr, BLOCK: tl.constexpr):
+    """Write identical drafted token IDs to device verification storage and the mapped host buffer."""
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    token = tl.load(Drafts + i, i < COUNT, other=0)
+    tl.store(VerifyDrafts + i, token, i < COUNT)
+    tl.store(HostDrafts + i, token.to(tl.int32), i < COUNT)
+
+
+class PreparedSplitProposalRound:
+    """Proposal graph for split speculation: draft tokens, publish confidence, and retain state."""
+
+    def __init__(self, source, prefix_limits, confidence_output, storage, *, name, packed_grammar_drafts=None):
+        s = source
+        o, b = s.owner, s.batch
+        if s.width <= 1:
+            raise ValueError("split proposal rounds require positive draft depth")
+        _validate_prefix_limits(o, b, prefix_limits)
+        _validate_confidence_output(o, s.width, confidence_output)
+        if (storage.candidates.shape[0] < b or storage.candidates.shape[1] < s.width
+                or storage.probabilities.shape[0] < b or storage.probabilities.shape[1] < s.width - 1
+                or storage.drafts.shape[0] < b or storage.drafts.shape[1] < s.width - 1):
+            raise ValueError("split proposal storage must cover batch and proposal width")
+        if packed_grammar_drafts is not None and (
+                packed_grammar_drafts.shape != (b, s.width - 1)
+                or packed_grammar_drafts.dtype != torch.int32
+                or packed_grammar_drafts.device != prefix_limits.device
+                or not packed_grammar_drafts.is_contiguous()
+                or storage.drafts.shape[1] != s.width - 1
+                or not storage.drafts.is_contiguous()
+                or storage.drafts.dtype != torch.int64):
+            raise ValueError("split grammar output must be contiguous int32[batch, proposal depth]")
+        self.packed_grammar_drafts = packed_grammar_drafts
+        self.source, self.prefix_limits = s, prefix_limits
+        self.confidence_output, self.storage = confidence_output, storage
+        device = o.pool.backing.device
+        confidence = torch.empty((b, s.width - 1), dtype=torch.float32, device=device)
+        if getattr(o.weights.draft, "confidence_head", None) is not None:
+            self.confidence_head = PreparedDraftConfidence(s, o.weights.draft.confidence_head, confidence,
+                name=name + ".confidence_head", bias=getattr(o.weights.draft, "confidence_bias", None))
+        else:
+            if not getattr(s, "distribution_confidence", False):
+                raise ValueError("split GPU proposal without a confidence head requires vocabulary-parallel distribution confidence")
+            self.confidence_head = None
+        if self.confidence_head is not None:
+            runtime = getattr(o, "result_runtime", None)
+            if runtime is None:
+                runtime = o.collectives["vocabulary_runtime"]
+            self.broadcast = PreparedBroadcast((confidence,), runtime=runtime, session=o.session,
+                coordinator=o.collectives["coordinator"], name=name + ".confidence").functional(session=o.session)
+        else:
+            self.broadcast = None
+
+    def __call__(self):
+        s, st = self.source, self.storage
+        o, batch, width, depth = s.owner, s.batch, s.width, s.width - 1
+        slots = o.inputs.row_slot_ids[:batch].long()
+        safe = slots.clamp(0, o.requests.capacity - 1)
+        finished = ((slots >= 0) & (slots < o.requests.capacity)
+            & (o.inputs.row_generations[:batch] == o.requests.generation[safe]) & (o.requests.status[safe] == 2))
+        submitted = (torch.arange(batch, device=slots.device) < o.inputs.live_rows) & ~finished
+        o.inputs.query_lengths[:batch].copy_(self.prefix_limits[:batch])
+        write_direct = st.probabilities.shape[1] == depth and st.probabilities.is_contiguous()
+        probabilities = (
+            st.probabilities[:batch]
+            if write_direct
+            else torch.empty(s.probability_shape, dtype=torch.float32, device=slots.device)
+        )
+        proposal = s.propose(advance_rng=False, probabilities=probabilities)
+        s.commit_draft_rng(proposal=proposal)
+        confidence = proposal.confidence if self.confidence_head is None else self.confidence_head(proposal)
+        source_valid = (proposal.active & torch.isfinite(confidence).all(1)
+                        & (confidence >= 0).all(1) & (confidence <= 1).all(1))
+        if self.broadcast is not None:
+            self.broadcast((confidence,))
+        confidence = confidence.masked_fill(~submitted[:, None], 0.)
+        self.confidence_output.index_copy_(0, o.frame.to(torch.int64),
+            torch.nn.functional.pad(confidence, (0, self.confidence_output.shape[2] - confidence.shape[1],
+                0, self.confidence_output.shape[1] - batch)).unsqueeze(0))
+        if not write_direct:
+            st.probabilities[:batch, :depth].copy_(probabilities)
+        st.candidates[:batch, :width].copy_(proposal.candidates)
+        if self.packed_grammar_drafts is None:
+            st.drafts[:batch, :depth].copy_(proposal.drafts)
+        else:
+            count = batch * depth
+            block = min(1024, triton.next_power_of_2(count))
+            warps = 4 if block >= 512 else 1
+            torch.library.wrap_triton(_publish_packed_grammar_drafts)[(triton.cdiv(count, block),)](
+                proposal.drafts.contiguous(), st.drafts, self.packed_grammar_drafts,
+                COUNT=count, BLOCK=block, num_warps=warps)
+        st.valid[:batch, :depth].copy_(proposal.valid)
+        st.before[:batch].copy_(proposal.before)
+        st.active[:batch].copy_(proposal.active)
+        st.confidence[:batch, :depth].copy_(confidence)
+        st.slots[:batch].copy_(slots)
+        st.submitted[:batch].copy_(submitted)
+        st.source_valid[:batch].copy_(source_valid)
+        if st.tile_masses is not None and proposal.tile_masses is not None:
+            st.tile_masses[:batch, :depth].copy_(proposal.tile_masses)
+        if st.rotary_offsets is not None and proposal.rotary_offsets is not None:
+            st.rotary_offsets[:batch].copy_(proposal.rotary_offsets)
+
+
+class PreparedSplitVerifyRound:
+    """Verification graph for split speculation: allocate causal prefixes and run target verify and commit."""
+
+    def __init__(self, target, prefix_limits, storage, *, proposal_width, name):
+        t = target
+        o, b = t.owner, t.batch
+        if proposal_width <= 1 or t.width <= 1:
+            raise ValueError("split verify rounds require positive draft depth")
+        query_lengths = _validate_prefix_limits(o, b, prefix_limits)
+        if (storage.candidates.shape[0] < b or storage.candidates.shape[1] < proposal_width
+                or storage.probabilities.shape[0] < b or storage.probabilities.shape[1] < proposal_width - 1
+                or storage.drafts.shape[0] < b or storage.drafts.shape[1] < proposal_width - 1):
+            raise ValueError("split verify storage must cover batch and proposal width")
+        self.target, self.prefix_limits, self.storage = t, prefix_limits, storage
+        self.proposal_width = proposal_width
+        device = o.pool.backing.device
+        validation_input = torch.empty((2, o.requests.capacity), dtype=torch.bfloat16, device=device)
+        self.validation_shape = tuple(validation_input.shape)
+        self.validation = PreparedAllReduce(validation_input, torch.empty_like(validation_input),
+            runtime=o.collectives["runtime"], coordinator=o.collectives["coordinator"],
+            session=o.session, name=name + ".allocation_validation").functional(session=o.session)
+        self.world = (
+            1
+            if getattr(self.validation, "single", o.collectives["runtime"] is None)
+            else o.weights.shard.world_size
+        )
+        confidence = torch.empty((b, proposal_width - 1), dtype=torch.float32, device=device)
+        slots = torch.empty((b,), dtype=torch.int64, device=device)
+        submitted, source_valid, admitted = (torch.empty((b,), dtype=torch.bool, device=device) for _ in range(3))
+        self.allocator = PreparedCausalPrefixAllocation(confidence, slots, submitted, source_valid,
+            prefix_limits[:b], query_lengths, admitted, token_capacity=t.target_token_capacity,
+            request_capacity=o.requests.capacity).functional()
+
+    def __call__(self):
+        t, st = self.target, self.storage
+        o, batch, prop_d = t.owner, t.batch, self.proposal_width - 1
+        confidence = st.confidence[:batch, :prop_d]
+        slots = st.slots[:batch]
+        submitted = st.submitted[:batch]
+        source_valid = st.source_valid[:batch]
+        admitted = self.allocator(confidence, slots, submitted, source_valid,
+            self.prefix_limits[:batch], o.inputs.query_lengths[:batch])
+        validation = torch.zeros(self.validation_shape, dtype=torch.bfloat16, device=slots.device)
+        validation[0, :batch].copy_(admitted)
+        agreement = self.validation(validation)
+        admitted = admitted & (~submitted | (agreement[0, :batch] == self.world)).all()
+        o.inputs.query_lengths[:batch].copy_(torch.where(admitted, o.inputs.query_lengths[:batch], 0))
+        eff_w, eff_d = t.width, t.width - 1
+        if eff_d <= prop_d:
+            candidates = st.candidates[:batch, :eff_w].contiguous()
+            drafts = st.drafts[:batch, :eff_d].contiguous()
+            valid = st.valid[:batch, :eff_d].contiguous()
+            probabilities = st.probabilities[:batch, :eff_d].contiguous()
+            tile_masses = None if st.tile_masses is None else st.tile_masses[:batch, :eff_d].contiguous()
+            proposal_confidence = confidence[:, :eff_d].contiguous()
+        else:
+            pad = eff_d - prop_d
+            candidates = torch.nn.functional.pad(st.candidates[:batch, :self.proposal_width], (0, pad))
+            drafts = torch.nn.functional.pad(st.drafts[:batch, :prop_d], (0, pad))
+            valid = torch.nn.functional.pad(st.valid[:batch, :prop_d], (0, pad))
+            probabilities = torch.nn.functional.pad(st.probabilities[:batch, :prop_d], (0, 0, 0, pad))
+            tile_masses = (None if st.tile_masses is None else
+                           torch.nn.functional.pad(st.tile_masses[:batch, :prop_d], (0, 0, 0, pad)))
+            proposal_confidence = torch.nn.functional.pad(confidence, (0, pad))
+        rotary_offsets = None if st.rotary_offsets is None else st.rotary_offsets[:batch]
+        proposal = DraftProposalState(
+            before=st.before[:batch],
+            active=st.active[:batch] & admitted,
+            candidates=candidates,
+            drafts=drafts,
+            valid=valid,
+            base_offset=st.before[:batch],
+            metadata=None,
+            features=None,
+            rotary_offsets=rotary_offsets,
+            tile_masses=tile_masses,
+            confidence=proposal_confidence,
+        )
         return t.verify(admitted, probabilities=probabilities, proposal=proposal)

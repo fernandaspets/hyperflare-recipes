@@ -126,6 +126,41 @@ def _check_verification_masks_skipped_proposals():
         torch.testing.assert_close(records[:, 12:16], torch.tensor([[1., 0., 0., 0.], [0., 0., 0., 0.]]))
 
 
+def _check_packed_target_scores():
+    from hyperflare_recipes.components.vocabulary_sampling import _score_tiles
+
+    # This shard owns IDs 32..63. Graph lanes 0 and 1 map to slots 1 and 0.
+    scores = torch.arange(32).float().expand(2, 2, -1).contiguous()
+    retained = torch.full_like(scores, torch.nan)
+    partials = torch.empty(4, 6)
+    slot_words = torch.tensor([[-1, -1], [-1, (1 << 30) | 2]], dtype=torch.int32)
+    packed = torch.zeros(2, 3, 2, dtype=torch.int32)
+    packed[0, 0, 1] = -1
+    packed[0, 1, 1] = 1 << 30
+    packed[1, 0, 1] = -(1 << 31)
+    epochs = torch.ones(2, dtype=torch.int64)
+    _score_tiles[(1, 4)](
+        torch.tensor([32], dtype=torch.int32), scores, retained, partials, None, None, None, None,
+        torch.zeros(2, 1, dtype=torch.int64), torch.zeros(2, 64, dtype=torch.int32),
+        torch.tensor([1, 0], dtype=torch.int32), epochs, torch.tensor([2], dtype=torch.int32),
+        epochs, torch.ones(2, dtype=torch.int32), torch.tensor([[1., 1., 0., 1., 0., 0.]] * 2),
+        torch.zeros(2, dtype=torch.int32), slot_words, torch.tensor([0, 1], dtype=torch.int32),
+        packed, None, None, torch.tensor([2, 1], dtype=torch.int32), None, None, None,
+        64, 32, 64, 2, LOCAL=32, VOCAB=64, WIDTH=2, DRAFTS=1, PREFIX=1, BLOCKS=1, CAPACITY=2,
+        BATCH=2, RUNNING=1, MARKOV=False, RANK=64, FP8=False, SAMPLE=False, STEP=0, BLOCK=32,
+        HAS_LIMITS=True, GRAMMAR_WIDTH=3,
+    )
+    expected = torch.full((3, 32), -torch.inf)
+    expected[0, [1, 30]] = torch.tensor([1., 30.])
+    expected[1, 30] = 30.
+    expected[2, 31] = 31.
+    assert torch.equal(retained.view(-1, 32)[:3], expected)
+    assert retained[1, 1].isnan().all()
+    assert torch.equal(partials[:3, 0], expected.amax(-1))
+    assert partials[:3, 3].tolist() == [62., 62., 63.]
+
+
 if __name__ == "__main__":
     _check_proposal_gates()
     _check_verification_masks_skipped_proposals()
+    _check_packed_target_scores()
