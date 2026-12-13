@@ -536,7 +536,7 @@ RECIPE = Recipe(
             draft_prefix_selection="gpu",
             graph_budget=64,
         ),
-        vision=VisionParameters(),
+        vision=VisionParameters(separable_encoder=True),
         prompt_logprobs=PromptLogprobsParameters(),
     ),
     max_images=4,

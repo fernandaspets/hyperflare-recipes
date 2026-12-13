@@ -110,7 +110,7 @@ def _default_parameters() -> DeepSeek41Parameters:
             draft_prefix_selection="gpu",
             graph_budget=64,
         ),
-        vision=VisionParameters(),
+        vision=VisionParameters(separable_encoder=True),
         prompt_logprobs=PromptLogprobsParameters(),
     )
 
@@ -849,7 +849,7 @@ def _prepare_reference_rank(snapshot, config, *, rank, group, progress=None, cor
     return _assemble_reference_prepared_model(model, config=config, metadata_path=metadata_path,
         snapshot_name=snapshot.name, identity=identity, session=session, core_storage=core_storage,
         sequence=sequence, frame=frame, weights_bytes=weights_bytes, tier_bytes=tier_bytes,
-        has_vision=model_config.vision is not None, progress=progress,
+        has_vision=model_config.vision is not None and not bool(getattr(config, "language_model_only", False)), progress=progress,
         compute_sm_count=compute_sm_count)
 
 
@@ -1635,7 +1635,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                                     share_expert_slabs=tiered.shares_resident_slabs,
                                     steering_sidecar=config.steering_sidecar,
                                     lcm_shards=lcm_shards,
-                                    trellismx_source=tmx_source)
+                                    trellismx_source=tmx_source, language_model_only=bool(getattr(config, "language_model_only", False)))
         if config.is_dfly2:
             from hyperflare_recipes.components.draft_snapshot import resolve_draft_snapshot
             from .config import (
@@ -1746,6 +1746,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         tuning_payload = {"config": json.loads((metadata_path / "config.json").read_text()),
             "headers": [s.header_sha256 for s in manifest.shards], "world_size": shard.world_size,
             "contract": "deepseek41.graph-inputs.v1"}
+        if getattr(config, "language_model_only", False):
+            tuning_payload["language_model_only"] = True
         if tmx_source is not None:
             tuning_payload["trellismx_manifest_sha256"] = tmx_source.manifest_sha256
         if dfly_identity is not None:
@@ -2146,7 +2148,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             forward = forward.forward
         if hasattr(forward, "completion") and hasattr(forward.completion, "scratch_tensors"):
             disposable.append(forward.completion.scratch_tensors)
-    weight_components = ("embedding", "norm", "head", "vision", "draft")
+    weight_components = ("embedding", "norm", "head", *(() if weights.vision is None else ("vision",)), "draft")
     if weights.replicated_attention is not None:
         weight_components += ("replicated_attention",)
     model = PreparedModel(rebuild_weights=declare_weights(weights, components=weight_components), device=config.devices[rank], graphs=graphs, buffers=buffers, signatures=signatures,
