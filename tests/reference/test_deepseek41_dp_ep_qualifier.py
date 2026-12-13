@@ -19,7 +19,7 @@ from ignition.errors import UsageError
 from hyperflare_recipes.components.collectives import PreparedEpAllToAll
 from hyperflare_recipes.recipes.deepseek41.config import EP_NUM_BANKS
 from hyperflare_recipes.recipes.deepseek41.decoder import PreparedLayer
-from hyperflare_recipes.recipes.deepseek41.recipe import DeepSeek41Parameters
+from hyperflare_recipes.recipes.deepseek41.recipe import DeepSeek41Parameters, RECIPE
 from qualify import deepseek41_dp_ep as qual
 
 
@@ -64,6 +64,7 @@ class _SimulatedEpRuntime:
         topk: int,
         dispatch_codec: str,
         expert_layout: str,
+        expose_valid_tokens: bool = False,
     ):
         self._shared = shared_state
         self.rank = rank
@@ -86,6 +87,8 @@ class _SimulatedEpRuntime:
         self._ep_topk_ids = torch.full((max_ep, topk), -1, dtype=torch.int32)
         self._ep_topk_weights = torch.zeros((max_ep, topk), dtype=torch.float32)
         self._recv_meta: list[tuple[int, int]] = []
+        if expose_valid_tokens:
+            self.ep_valid_tokens = torch.zeros((1,), dtype=torch.int32)
 
     def dispatch_buffers(self, max_ep_tokens: int):
         scales = None if self._ep_scales is None else self._ep_scales[:max_ep_tokens]
@@ -138,6 +141,15 @@ class _SimulatedEpRuntime:
                     self._recv_meta.append((src, tok))
                     cursor += 1
         vals, scales, ids, weights = self.dispatch_buffers(max_ep_tokens)
+        if hasattr(self, "ep_valid_tokens"):
+            self.ep_valid_tokens.fill_(cursor)
+            return SimpleNamespace(
+                values=vals,
+                scales=scales,
+                topk_ids=ids,
+                topk_weights=weights,
+                num_valid_tokens=self.ep_valid_tokens,
+            )
         return SimpleNamespace(values=vals, scales=scales, topk_ids=ids, topk_weights=weights)
 
     def combine(self, ep_out, *, out, addend, live_local_tokens, max_local_tokens, max_ep_tokens):
@@ -227,8 +239,9 @@ def test_resolve_parameters_enforces_shipped_dp_ep_contract(tmp_path):
         _parse_and_resolve([])
     with pytest.raises(UsageError, match="--max-concurrency is ambiguous with --dp-ep"):
         _parse_and_resolve(["--dp-ep", "--max-concurrency", "64"])
-    with pytest.raises(UsageError, match="1 through 64"):
-        _parse_and_resolve(["--dp-ep", "--max-concurrency-per-rank", "65"])
+    limit = RECIPE.parameters.max_concurrency_limit
+    with pytest.raises(UsageError, match=f"1 through {limit}"):
+        _parse_and_resolve(["--dp-ep", "--max-concurrency-per-rank", str(limit + 1)])
     with pytest.raises(UsageError, match="world size 3"):
         _parse_and_resolve(["--dp-ep", "--max-concurrency-per-rank", "16"], world_size=3)
     with pytest.raises(UsageError, match="ep-hetero-recv-tokens"):
@@ -786,3 +799,148 @@ def test_model_parity_gate_validation_and_main_reporting(tmp_path, capsys):
     assert code == 0
     assert report["passed"] is True and report["status"] == "passed" and report["parity_gate_enforced"] is True
     assert summary["passed"] is True and summary["status"] == "passed" and summary["parity_gate_enforced"] is True
+
+
+def test_local_expert_fn_accepts_live_tokens_in_mxfp8_layer_replay():
+    strip_cap, total_tokens, hidden, total_experts, topk = 8, 13, 64, 8, 2
+    shared: dict = {}
+    rt = _SimulatedEpRuntime(
+        shared,
+        rank=0,
+        world_size=1,
+        max_local_tokens=strip_cap,
+        hidden_size=hidden,
+        local_experts=total_experts,
+        topk=topk,
+        dispatch_codec="mxfp8",
+        expert_layout="interleaved",
+        expose_valid_tokens=True,
+    )
+    ep_op = PreparedEpAllToAll(rt, max_local_tokens=strip_cap, hidden_size=hidden, topk=topk, dispatch_codec="mxfp8")
+    assert ep_op.ep_valid_tokens is rt.ep_valid_tokens
+
+    base_fn = qual.make_local_expert_fn(total_experts, rank=0, world_size=1, expert_layout="interleaved", device="cpu")
+    seen_live_tokens: list[object] = []
+
+    def _recording_experts(vals, ids, weights, a_scales=None, live_tokens=None):
+        seen_live_tokens.append(live_tokens)
+        out_with_live = base_fn(vals, ids, weights, a_scales=a_scales, live_tokens=live_tokens)
+        out_without_live = base_fn(vals, ids, weights, a_scales=a_scales)
+        assert torch.equal(out_with_live, out_without_live)
+        return out_with_live
+
+    # Single-strip replay exercises the num_strips == 1 live_tokens forwarding path.
+    single_layer = object.__new__(PreparedLayer)
+    single_layer.ep_num_strips = 1
+    single_layer.ep_strip_tokens = strip_cap
+    single_layer.ep_tail_live = None
+    single_layer.ep_a2a = ep_op
+    single_layer.shared = lambda norm: (norm * qual._SHARED_SCALE).to(norm.dtype)
+    single_layer.experts = _recording_experts
+
+    xs, idss, ws = qual.make_rank_step_inputs(0, 1, strip_cap, hidden, total_experts, topk, live_tokens=5, epoch=1, seed=11)
+    single_out = single_layer._run_dp_ep_ffn(xs, idss, ws, live_local=torch.tensor([5], dtype=torch.int32))
+    single_ref = qual.reference_dp_ep_ffn(xs, idss, ws, live_tokens=5, total_experts=total_experts)
+    qual.check_ep_step_output(single_out, single_ref, live_tokens=5, dispatch_codec="mxfp8", combine_codec="bf16", label="mxfp8-single")
+    assert seen_live_tokens == [ep_op.ep_valid_tokens]
+
+    # Multi-strip replay exercises the num_strips > 1 live_tokens forwarding path (static and dynamic live).
+    seen_live_tokens.clear()
+    multi_layer = object.__new__(PreparedLayer)
+    multi_layer.ep_strip_tokens, multi_layer.ep_num_strips, tail_tokens = qual.validate_strip_geometry(strip_cap, total_tokens)
+    multi_layer.ep_tail_live = ep_op.live_count_tensor(tail_tokens)
+    multi_layer.ep_a2a = ep_op
+    multi_layer.shared = lambda norm: (norm * qual._SHARED_SCALE).to(norm.dtype)
+    multi_layer.experts = _recording_experts
+
+    xm, idsm, wm = qual.make_rank_step_inputs(0, 1, total_tokens, hidden, total_experts, topk, live_tokens=total_tokens, epoch=2, seed=13)
+    multi_out = multi_layer._run_dp_ep_ffn(xm, idsm, wm, live_local=None)
+    multi_ref = qual.reference_dp_ep_ffn(xm, idsm, wm, live_tokens=total_tokens, total_experts=total_experts)
+    qual.check_ep_step_output(multi_out, multi_ref, live_tokens=total_tokens, dispatch_codec="mxfp8", combine_codec="bf16", label="mxfp8-multi")
+    assert seen_live_tokens == [ep_op.ep_valid_tokens, ep_op.ep_valid_tokens]
+
+
+def test_load_combine_inputs_is_in_place_and_matches_reference():
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    strip_cap, hidden, total_experts, topk = 8, 64, 16, 4
+    x_single = torch.zeros((strip_cap, hidden), dtype=torch.bfloat16)
+    ids_single = torch.full((strip_cap, topk), -1, dtype=torch.int32)
+    w_single = torch.zeros((strip_cap, topk), dtype=torch.float32)
+    add_buf = torch.zeros((strip_cap, hidden), dtype=torch.bfloat16)
+    live_buf = torch.zeros((1,), dtype=torch.int32)
+    nan_out = torch.zeros((strip_cap, hidden), dtype=torch.bfloat16)
+
+    for live_r in (0, 1, 5, strip_cap):
+        x_cpu, ids_cpu, w_cpu = qual.make_rank_step_inputs(
+            0, 4, strip_cap, hidden, total_experts, topk, live_tokens=live_r, epoch=live_r, seed=29
+        )
+        known_ptrs = {
+            t.untyped_storage().data_ptr()
+            for t in (x_single, ids_single, w_single, add_buf, live_buf, nan_out, x_cpu, ids_cpu, w_cpu)
+        }
+        allocated_ops: list[str] = []
+
+        class _NoTempAllocMode(TorchDispatchMode):
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                result = func(*args, **(kwargs or {}))
+                items = result if isinstance(result, tuple) else (result,)
+                for item in items:
+                    if isinstance(item, torch.Tensor) and item.numel() > 1:
+                        if item.untyped_storage().data_ptr() not in known_ptrs:
+                            allocated_ops.append(str(func))
+                return result
+
+        with _NoTempAllocMode():
+            qual._load_combine_inputs(
+                x_single, ids_single, w_single, add_buf, live_buf, nan_out, x_cpu, ids_cpu, w_cpu, live_r
+            )
+
+        assert allocated_ops == [], f"unexpected temporary allocations for live_r={live_r}: {allocated_ops}"
+        assert torch.equal(x_single, x_cpu)
+        assert torch.equal(ids_single, ids_cpu)
+        assert torch.equal(w_single, w_cpu)
+        if live_r > 0:
+            expected_add = (x_cpu[:live_r] * qual._SHARED_SCALE).to(torch.bfloat16)
+            assert torch.equal(add_buf[:live_r], expected_add)
+        if live_r < strip_cap:
+            inactive = torch.full((strip_cap - live_r, hidden), qual._INACTIVE_ADDEND_FILL, dtype=torch.bfloat16)
+            assert torch.equal(add_buf[live_r:], inactive)
+        assert int(live_buf.item()) == live_r
+        assert bool(torch.isnan(nan_out).all().item())
+
+
+def test_deepseek41_chat_template_loader_and_prompt_loading(tmp_path):
+    from ignition.preparation import checkpoint as checkpoint_mod
+    import tokenizers as tokenizers_mod
+    from qualify import deepseek41_split as split_qual
+
+    assert qual.DEEPSEEK41_CHAT_TEMPLATE_PATH.is_file()
+    vendored = qual.load_deepseek41_chat_template(None)
+    assert "<｜Assistant｜>" in vendored and "reasoning_effort" in vendored
+    assert qual.load_deepseek41_chat_template(tmp_path) == vendored
+
+    override_dir = tmp_path / "override"
+    override_dir.mkdir()
+    custom_template = "{{ messages[0]['content'] }}"
+    (override_dir / "chat_template.jinja").write_text(custom_template, encoding="utf-8")
+    assert qual.load_deepseek41_chat_template(override_dir) == custom_template
+
+    metadata_dir = tmp_path / "metadata"
+    metadata_dir.mkdir()
+    (metadata_dir / "tokenizer.json").write_text("{}", encoding="utf-8")
+    fake_tok = SimpleNamespace(encode=lambda text, add_special_tokens=False: SimpleNamespace(ids=[ord(c) % 251 for c in text]))
+
+    with (
+        patch.object(checkpoint_mod, "inspect_indexed_checkpoint", return_value=SimpleNamespace(metadata_path=metadata_dir)),
+        patch.object(tokenizers_mod, "Tokenizer", SimpleNamespace(from_file=lambda _path: fake_tok)),
+    ):
+        dp_requests, dp_prompts = qual._load_prompts(tmp_path, None, long_prompt_tokens=64)
+        split_requests, split_prompts = split_qual._load_prompts(tmp_path, None)
+
+    assert set(dp_requests) == set(split_qual.PROMPTS)
+    assert set(split_requests) == set(split_qual.PROMPTS)
+    for workload in split_qual.PROMPTS:
+        assert dp_prompts[workload] == split_prompts[workload]
+        assert len(dp_prompts[workload]) > 0
+    assert len(dp_prompts["long_prefill"]) >= 64
