@@ -210,6 +210,10 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.expert_scale_compression.encoding
 
     @property
+    def interleaved_kv_pages(self) -> bool:
+        return self.parameters.interleaved_kv_pages
+
+    @property
     def mla_compute_mode(self) -> str:
         return self.parameters.mla_compute_mode
 
@@ -315,6 +319,8 @@ class PreparationConfig(BasePreparationConfig):
         if self.sm103 is not None and self.expert_scale_compression is not None:
             raise ValueError("SM103 MegaMoE requires expanded native expert scales; CSF checkpoint loading remains lossless")
         if self.sm103 is not None:
+            if self.interleaved_kv_pages:
+                raise ValueError("reference SM103 preparation does not support --interleaved-kv-pages")
             if self.prompt_logprobs:
                 raise ValueError("reference SM103 preparation does not support --prompt-logprobs")
             if self.row_shard_prefill:
@@ -723,7 +729,15 @@ def _bind_reference_draft_heads(model, config):
     model.bind_draft_heads(draft_head=draft_head, target_head=target_head, markov_head=markov_head)
 
 
+def _reject_reference_sm103_interleaved_kv_pages(config) -> None:
+    if getattr(config, "interleaved_kv_pages", False):
+        raise ValueError(
+            "reference SM103 preparation does not support --interleaved-kv-pages"
+        )
+
+
 def _prepare_reference_rank(snapshot, config, *, rank, group, progress=None, core_storage=None):
+    _reject_reference_sm103_interleaved_kv_pages(config)
     import gc
     from deepinfer.model_executor.execution_settings import ExecutionSettings
     from deepinfer.model_executor.parallel_utils.parallel_state import LocalProcessGroup, PG
@@ -857,6 +871,7 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
                                        session, core_storage, sequence, frame, weights_bytes,
                                        tier_bytes, has_vision=True, progress=None,
                                        compute_sm_count=0):
+    _reject_reference_sm103_interleaved_kv_pages(config)
     import inspect
     from hyperflare_recipes.components.speculation import SpeculativeRngState
     from ignition.preparation.compilation import _OPTIONS as _COMPILE_OPTIONS
@@ -1329,6 +1344,7 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
         "preparation_state_rows": int(pool.memory_capacity[0].item()),
         "preparation_state_bytes": int(pool.memory_capacity[0].item()) * geometry.continuation.row_bytes,
         "pages": pages, "page_bytes": bytes_per_page, "page_tokens": PAGE_TOKENS,
+        "interleaved_kv_pages": False,
         "kv_bytes": pages * bytes_per_page, "completion_output_bytes": completion.nbytes,
         "operator_scratch_bytes": arena.nbytes,
         "graphs": len(graphs), "prefill_capacities": config.prefill_capacities,
@@ -1695,7 +1711,14 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         device=device, sequence=sequence, frame=frame, host_allocator=core_storage.host_allocate, progress=progress,
         shard=shard, lcm_shards=lcm_shards)
     with phase(progress, "Allocate model state and collectives"):
-        layout = continuation_layout(weights.config, dspark=config.dspark and not config.is_dfly2, dfly2=config.is_dfly2)
+        interleaved_kv_pages = bool(getattr(config, "interleaved_kv_pages", False))
+        interleaved_kwargs = {"interleaved_kv_pages": True} if interleaved_kv_pages else {}
+        layout = continuation_layout(
+            weights.config,
+            dspark=config.dspark and not config.is_dfly2,
+            dfly2=config.is_dfly2,
+            **interleaved_kwargs,
+        )
         snapshots = layout.snapshot_capacity(config.snapshot_budget_bytes)
         if snapshots < 1:
             raise ValueError("snapshot budget must hold a complete DeepSeek continuation")
@@ -1705,14 +1728,14 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         pages = (config.prefill_chunk_size + PAGE_TOKENS - 1) // PAGE_TOKENS + 2 * slots
         if config.kv_pages is not None:
             pages = config.kv_pages
-        bytes_per_page = page_bytes(weights.config)
+        bytes_per_page = page_bytes(weights.config, **interleaved_kwargs)
         total_memory = virtual_device_memory(device, group, tuning_replica=config.tuning_replica)
         max_row_bytes = min(total_memory, 64 << 30)
         pool = ContinuationPool.allocate(weights.config, state_rows + 1, pages, device,
             storage=core_storage, maximum_pages=total_memory // bytes_per_page,
             maximum_rows=max(state_rows + 1, max_row_bytes // layout.row_bytes),
             backed_slots=min(state_rows + 1, 1 + execution_rows + slots),
-            dspark=config.dspark and not config.is_dfly2, dfly2=config.is_dfly2)
+            dspark=config.dspark and not config.is_dfly2, dfly2=config.is_dfly2, **interleaved_kwargs)
         requests = DeviceRequestState.allocate(device, vocab_size=129280, capacity=slots)
         has_steering = getattr(weights, "steering", None) is not None
         inputs = BatchInputs.allocate(
@@ -1746,6 +1769,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         tuning_payload = {"config": json.loads((metadata_path / "config.json").read_text()),
             "headers": [s.header_sha256 for s in manifest.shards], "world_size": shard.world_size,
             "contract": "deepseek41.graph-inputs.v1"}
+        if interleaved_kv_pages:
+            tuning_payload["interleaved_kv_pages"] = True
         if tmx_source is not None:
             tuning_payload["trellismx_manifest_sha256"] = tmx_source.manifest_sha256
         if dfly_identity is not None:
@@ -2117,6 +2142,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         "preparation_state_rows": int(pool.memory_capacity[0].item()),
         "preparation_state_bytes": int(pool.memory_capacity[0].item()) * layout.row_bytes,
         "pages": pages, "page_bytes": bytes_per_page, "page_tokens": PAGE_TOKENS,
+        "interleaved_kv_pages": interleaved_kv_pages,
         "kv_bytes": pages * bytes_per_page, "completion_output_bytes": completion.nbytes, "operator_scratch_bytes": arena.nbytes,
         "graphs": len(graphs), "prefill_capacities": config.prefill_capacities,
         "indexer_query_rows": INDEXER_QUERY_ROWS,

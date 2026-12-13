@@ -179,6 +179,14 @@ alongside universal `ignition` flags (`--max-concurrency`,
 - **`--row-shard-prefill` / `--row-shard-attention`:** Reduce eligible prefill
   outputs into contiguous per-rank row shards for row-local residual/routing
   work (and sequence-parallel attention with `--row-shard-attention`).
+- **`--interleaved-kv-pages` (`DeepSeek41Parameters`):** Opt-in (default off)
+  interleaved KV slab layout on `deepseek41` that packs all eight compressed KV
+  planes (`layer{2,8,14,20}.{latent_page,index_page}`) into one 256 B-aligned
+  `[pages, 113_920]` slab (`cache.kv_pages`), preserving `row_bytes`,
+  `page_bytes`, and Selene `codec_layout` encodings while collapsing eight
+  per-plane transfers into one contiguous slab transfer. Emitted in
+  `PreparationManifest` `COMBINE` parameters when enabled; rejected on
+  single-GPU reference SM103 preparation.
 - **`--native-dense-activations`, `--no-stream-overlap`,
   `--no-context-parallel`, `--dcp-size`:** Override dense activation precision,
   auxiliary-stream overlap, or decode context parallelism.
