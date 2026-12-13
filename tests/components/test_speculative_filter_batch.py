@@ -183,15 +183,46 @@ def test_chunk_batch_and_inplace_compact_layouts_and_dense_chunk_policy(monkeypa
 
 def test_inplace_distributions_prepare_no_clone_and_prepare_scores_and_chunk_broadcast_guard(monkeypatch):
     """#160 rev=8482 Notes 2, 5, 6: no clone spike in __call__, prepare_scores inplace, run_chunk broadcast guard."""
+    from types import SimpleNamespace
+
+    from hyperflare_recipes.components.parallel_draft import prepare_sampling_broadcasts
     from hyperflare_recipes.components.speculation import PreparedStochasticVerification
 
-    # Note 2: PreparedStochasticVerification.run_chunk fails closed if self.broadcast is set.
+    # PreparedStochasticVerification.run_chunk fails closed on non-local result broadcasts
+    # (including opaque broadcast stubs without `.single`) and rejects non-local broadcast
+    # wiring at prepare_broadcast without mutating self.broadcast.
     v = object.__new__(PreparedStochasticVerification)
     v._prepared = True
-    v.broadcast = object()
+    v.broadcast = SimpleNamespace(single=False)
     v.chunk_batch = 4
     v._direct_cuda = True
     with pytest.raises(ValueError, match="broadcast"):
+        v.run_chunk({}, None, None, None, row_offset=0, out=None)
+
+    v.broadcast = object()
+    with pytest.raises(ValueError, match="broadcast"):
+        v.run_chunk({}, None, None, None, row_offset=0, out=None)
+
+    v.broadcast = None
+    v.output = SimpleNamespace(token_ids=torch.zeros(1, dtype=torch.int32))
+    with pytest.raises(ValueError, match="broadcast"):
+        prepare_sampling_broadcasts(
+            (), v,
+            collectives={"vocabulary_runtime": None, "coordinator": None},
+            session=None, name="verify", result_runtime=object(),
+        )
+    assert v.broadcast is None
+
+    # The chunked path is only selected without vocabulary/result runtimes, where the verify wiring
+    # still attaches a rank-local (single) broadcast; run_chunk must accept it before and after
+    # broadcast.functional().
+    prepare_sampling_broadcasts((), v, collectives={"vocabulary_runtime": None, "coordinator": None},
+        session=None, name="verify")
+    assert v.broadcast.single is True
+    assert v.broadcast.functional(session=None) is v.broadcast
+    assert v.broadcast.single is True
+    v.chunk_batch = None
+    with pytest.raises(RuntimeError, match="requires chunk_batch"):
         v.run_chunk({}, None, None, None, row_offset=0, out=None)
 
     # Notes 5 & 6: PreparedSpeculativeDistributions(inplace_probabilities=True) must:

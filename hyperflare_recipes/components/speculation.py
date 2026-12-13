@@ -2096,6 +2096,8 @@ class PreparedStochasticVerification:
     def prepare_broadcast(self, **kwargs):
         from hyperflare_recipes.components.collectives import PreparedBroadcast
 
+        if getattr(self, "chunk_batch", None) is not None and kwargs.get("runtime") is not None:
+            raise ValueError("PreparedStochasticVerification.run_chunk does not support non-local result broadcast")
         self.broadcast = PreparedBroadcast(tuple(vars(self.output).values()), **kwargs)
 
     def prepare(self):
@@ -2205,7 +2207,7 @@ class PreparedStochasticVerification:
     ):
         if not self._prepared:
             raise RuntimeError("chain verification requires prepare() before capture")
-        if self.broadcast is not None:
+        if self.broadcast is not None and not getattr(self.broadcast, "single", False):
             raise ValueError("PreparedStochasticVerification.run_chunk does not support non-local result broadcast")
         if self.chunk_batch is None or not self._direct_cuda:
             raise RuntimeError("run_chunk requires chunk_batch direct-CUDA verification")
