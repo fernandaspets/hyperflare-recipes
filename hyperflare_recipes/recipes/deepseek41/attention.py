@@ -715,10 +715,31 @@ def _should_use_request_page_table(
     )
 
 
-def _supports_fused_mxfp8_wo(*, mode, mla_tokens, heads, output_weight, angles, device):
-    """Return True when SM120/SM121 prefill can fuse inv-RoPE MXFP8 WO into the MLA epilogue."""
+def _compressed_mla_mode(*, mode: str, mla_tokens: int, heads: int) -> str:
+    """Select compressed sparse MLA execution mode from stage, token count, and local query heads.
+
+    Wide-head configurations (``heads >= 32``, such as DP-Attention with 64 local query heads)
+    use single-pass ``extend`` for ``verify`` and ``decode`` at ``mla_tokens >= 24``. Narrower
+    head partitions (``heads < 32``, such as TP4 with 16 local query heads) switch ``verify`` to
+    ``extend`` at ``mla_tokens >= 128``. Prefill always uses ``extend``; draft stays on ``decode``.
+    """
+    if mode == "prefill":
+        return "extend"
+    if mode == "verify":
+        min_tokens = 24 if int(heads) >= 32 else 128
+        return "extend" if int(mla_tokens) >= min_tokens else "decode"
+    if mode == "decode" and int(heads) >= 32 and int(mla_tokens) >= 24:
+        return "extend"
+    return "decode"
+
+
+def _supports_fused_mxfp8_wo(*, mode, mla_tokens, heads, output_weight, angles, device,
+                             dfly_indexed=False):
+    """Return True when SM120/SM121 single-pass extend can fuse inv-RoPE MXFP8 WO into MLA."""
     return (
-        mode == "prefill"
+        mode in ("prefill", "verify", "decode")
+        and not dfly_indexed
+        and _compressed_mla_mode(mode=mode, mla_tokens=mla_tokens, heads=heads) == "extend"
         and mla_tokens > 32
         and heads % 8 == 0
         and angles is not None
@@ -887,9 +908,12 @@ class PreparedAttention:
             query_buf = scratch.query[:prefix_tokens]
             attended_buf = scratch.attended[:mla_tokens]
         local_heads = int(query_buf.shape[1])
+        mla_mode = _compressed_mla_mode(mode=mode, mla_tokens=mla_tokens, heads=local_heads)
+        self.mla_mode = mla_mode
         self.fused_mxfp8_wo = _supports_fused_mxfp8_wo(
             mode=mode, mla_tokens=mla_tokens, heads=local_heads,
             output_weight=output_weight, angles=self.angles, device=device,
+            dfly_indexed=self.dfly_indexed,
         )
         attended_mxfp8_bases = None
         if self.fused_mxfp8_wo:
@@ -1084,11 +1108,10 @@ class PreparedAttention:
             self.window_indices[:mla_tokens], self.window_lengths[:mla_tokens], sink_weight,
             None if self.fused_mxfp8_wo else attended_buf,
             window_page_size=self.window_page_size,
-            # Speculative rows use explicit indices into staged caches. Their
-            # prepared row bound belongs to the decode contract, including
-            # multi-request verification and noncausal draft blocks.
-            mode="decode" if mode in ("decode", "verify", "draft") else "extend",
-            decode_row_capacity=tokens if mode in ("decode", "verify", "draft") else None,
+            # Speculative rows supply explicit indices into staged caches, which single-pass
+            # extend accepts directly; keep decode_row_capacity set only for split-KV decode.
+            mode=mla_mode,
+            decode_row_capacity=mla_tokens if mla_mode == "decode" else None,
             session=session, name=f"{name}.attention",
             workspace=workspace, compute_mode=mla_compute_mode, **mla_fused_kwargs, **indexed)
         self.concurrent_query = None
