@@ -476,6 +476,7 @@ class PreparedSplitVerifyRound:
             tile_masses = None if st.tile_masses is None else st.tile_masses[:batch, :eff_d].contiguous()
             proposal_confidence = confidence[:, :eff_d].contiguous()
         else:
+            # Generic component fallback when target width exceeds proposal width; DeepSeek V4.1 has eff_d <= prop_d.
             pad = eff_d - prop_d
             candidates = torch.nn.functional.pad(st.candidates[:batch, :self.proposal_width], (0, pad))
             drafts = torch.nn.functional.pad(st.drafts[:batch, :prop_d], (0, pad))

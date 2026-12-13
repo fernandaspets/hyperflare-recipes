@@ -474,7 +474,7 @@ def test_packed_plane_masks_by_request_row_and_lifts_position_zero_cut_on_cpu():
         maximum=chunk_raw["maximum"][:, :4].contiguous(),
         valid=chunk_raw["valid"][:, :4].contiguous(),
     )
-    chunk_op._prepare_scores(chunk_scratch, logits[:, 4:8].contiguous(), col_offset=4, total_width=WIDTH)
+    chunk_op._prepare_scores(chunk_scratch, logits[:, 4:8].contiguous(), col_offset=4, total_width=WIDTH, cur_width=4)
     assert torch.equal(chunk_scratch["scores"], scores[:, 4:8])
     assert torch.equal(chunk_scratch["valid"], valid[:, 4:8])
 
@@ -638,12 +638,17 @@ def _interpreted_kernels():
         block_max = torch.empty((batch * width, blocks), dtype=torch.float32)
         s._target_scores_kernel[(batch * width, blocks)](
             logits, state.histogram, op.candidates, op.slots, state.parameters,
-            state.grammar_mask, state.grammar_enabled, scratch["scores"], block_max,
+            state.grammar_mask, state.grammar_enabled,
+            op.slots, op.slots,
+            scratch["scores"], block_max,
             op.slots if plane is None else plane,
             state.histogram.stride(0), state.grammar_mask.stride(0), 0, op.candidates.stride(0),
+            batch * width,
             0 if plane is None else plane.stride(0), 0 if plane is None else plane.stride(1),
             CAPACITY=state.capacity, WIDTH=width, V=vocab, PREFIX_OFFSET=0, MAX_PREFIX=width - 1,
-            HAS_3D_GRAMMAR=False, HAS_PACKED_GRAMMAR=plane is not None, BLOCK=s._SCORE_BLOCK, BLOCKS=blocks,
+            HAS_3D_GRAMMAR=False, HAS_PACKED_GRAMMAR=plane is not None,
+            HAS_TOKEN_LIMITS=False, HAS_SAMPLE_INDICES=False, COL_OFFSET=0,
+            BLOCK=s._SCORE_BLOCK, BLOCKS=blocks,
         )
         s._target_scores_finish[(batch * width,)](
             block_max, op.candidates, op.slots, op.generations, op.live_rows,
