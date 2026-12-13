@@ -77,6 +77,7 @@ def _trellismx_sidecar_bytes(checkpoint: Checkpoint | None) -> int | None:
 
 
 EP_MAX_LOCAL_TOKENS = 4096
+_DP_EP_STATUS_LABEL = "DP-Attn + EP-MoE"
 
 
 def _resolve_dfly2_checkpoint(snapshot, plan) -> tuple[str, bool]:
@@ -197,7 +198,7 @@ class DeepSeek41Parameters(RecipeParameters):
         scope=ParameterScope.NONE,
         help="run DP-Attention (replicated 64-head attention, rank-local KV/DSA/Engram/head)"
              " + EP-MoE (token-deduplicated PCIe All-to-All); set concurrency with --max-concurrency-per-rank",
-        status_label=lambda v: "DP-Attn + EP-MoE" if v else None,
+        status_label=lambda v: _DP_EP_STATUS_LABEL if v else None,
         in_dict=False,
     )
     max_concurrency_per_rank: int | None = param(
@@ -740,15 +741,13 @@ class DeepSeek41Parameters(RecipeParameters):
             topology_label = f"DP{world_size}-EP{world_size} · {world_size} independent KV pools"
         else:
             concurrency_label = f"concurrency {self.max_concurrency}/rank"
-            topology_label = "DP-Attn + EP-MoE"
-        rewritten: list[str] = []
-        for part in parts:
-            if part == bare_concurrency:
-                rewritten.append(concurrency_label)
-            elif part == "DP-Attn + EP-MoE":
-                rewritten.append(topology_label)
-            else:
-                rewritten.append(part)
+            topology_label = _DP_EP_STATUS_LABEL
+        rewritten = list(parts)
+        if rewritten and rewritten[0] == bare_concurrency:
+            rewritten[0] = concurrency_label
+        for idx, part in enumerate(rewritten):
+            if part == _DP_EP_STATUS_LABEL:
+                rewritten[idx] = topology_label
         return rewritten
 
     def to_dict(self, context: ParameterContext | None = None) -> dict[str, Any]:
