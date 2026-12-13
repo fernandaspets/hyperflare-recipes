@@ -108,8 +108,10 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
     realization at `flare::storage_call` boundaries, and companion Helios DP-EP
     native serving support. The Layer 2 multi-GPU replay and parity driver lives
     at `qualify/deepseek41_dp_ep.py` (`python -m qualify.deepseek41_dp_ep --gpus
-    0,1,2,3 --dp-ep --max-concurrency-per-rank 64 --output
-    /tmp/deepseek41-dp-ep.json`, supporting `--mode all|ep-ops|model`);
+    0,1,2,3 --dp-ep --max-concurrency-per-rank 64 --max-hidden-rel-l2 <bound>
+    --min-hidden-cosine <bound> --output /tmp/deepseek41-dp-ep.json`, supporting
+    `--mode all|ep-ops|model` and `--record-only` for initial un-gated trace
+    capture, which records `"passed": null`);
     locked-environment export, execution of that SM120 replay/parity run,
     auxiliary-stream SM co-residency profiling, and
     2-GPU/8-GPU/alternate-codec/layout qualification remain open in

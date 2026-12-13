@@ -595,3 +595,154 @@ def test_replay_driver_intervals_inactive_row_and_scratch_poison():
     driver.arena = None
     with pytest.raises(AssertionError, match="ScratchArena"):
         driver._poison_scratch()
+
+
+def test_reset_ep_runtime_synchronizes_device_before_barrier():
+    import ast
+    from pathlib import Path
+
+    import torch.distributed as dist
+
+    events: list[tuple[str, object]] = []
+    runtime = SimpleNamespace(reset_state=lambda: events.append(("reset", None)))
+    sentinel_device = object()
+    sentinel_group = object()
+    with (
+        patch.object(torch.cuda, "synchronize", side_effect=lambda dev: events.append(("sync", dev))),
+        patch.object(dist, "barrier", side_effect=lambda group=None: events.append(("barrier", group))),
+    ):
+        qual._reset_ep_runtime(runtime, device=sentinel_device, group=sentinel_group)
+    assert events == [("reset", None), ("sync", sentinel_device), ("barrier", sentinel_group)]
+
+    tree = ast.parse(Path(qual.__file__).read_text())
+    reset_callers: list[str] = []
+    replay_calls_helper = False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef):
+            for child in ast.walk(node):
+                if isinstance(child, ast.Call) and isinstance(child.func, ast.Attribute) and child.func.attr == "reset_state":
+                    reset_callers.append(node.name)
+                if (
+                    node.name == "_replay_and_reset"
+                    and isinstance(child, ast.Call)
+                    and isinstance(child.func, ast.Name)
+                    and child.func.id == "_reset_ep_runtime"
+                ):
+                    replay_calls_helper = True
+    assert reset_callers == ["_reset_ep_runtime"]
+    assert replay_calls_helper is True
+
+
+def test_model_parity_gate_validation_and_main_reporting(tmp_path, capsys):
+    import json
+    from pathlib import Path
+
+    for bad_kwargs, match in (
+        ({"mode": "all", "max_hidden_rel_l2": None, "min_hidden_cosine": None, "record_only": False}, "requires explicit"),
+        ({"mode": "model", "max_hidden_rel_l2": None, "min_hidden_cosine": None, "record_only": False}, "requires explicit"),
+        ({"mode": "model", "max_hidden_rel_l2": 0.05, "min_hidden_cosine": None, "record_only": False}, "requires explicit"),
+        ({"mode": "model", "max_hidden_rel_l2": None, "min_hidden_cosine": 0.99, "record_only": False}, "requires explicit"),
+        ({"mode": "model", "max_hidden_rel_l2": 0.05, "min_hidden_cosine": 0.99, "record_only": True}, "cannot accompany"),
+        ({"mode": "ep-ops", "max_hidden_rel_l2": None, "min_hidden_cosine": None, "record_only": True}, "only to --mode model"),
+    ):
+        with pytest.raises(ValueError, match=match):
+            qual.resolve_model_parity_gate(**bad_kwargs)
+
+    assert qual.resolve_model_parity_gate(
+        mode="ep-ops", max_hidden_rel_l2=None, min_hidden_cosine=None, record_only=False
+    ) is None
+    enforced = qual.resolve_model_parity_gate(
+        mode="model", max_hidden_rel_l2=0.05, min_hidden_cosine=0.999, record_only=False
+    )
+    assert enforced.enforced is True and enforced.record_only is False
+    recorded = qual.resolve_model_parity_gate(
+        mode="all", max_hidden_rel_l2=None, min_hidden_cosine=None, record_only=True
+    )
+    assert recorded.enforced is False and recorded.record_only is True
+    assert qual.collect_model_parity_failures({}, max_hidden_rel_l2=0.05, min_hidden_cosine=0.999) == [
+        "model trace contains zero workloads"
+    ]
+
+    for flag_pair in (
+        ["--record-only"],
+        ["--max-hidden-rel-l2", "0.05", "--min-hidden-cosine=0.999"],
+    ):
+        sub = qual.build_model_subprocess_argv(
+            ["--gpus", "0,1,2,3", "--output", str(tmp_path / "o.json"), "--mode", "model", "--dp-ep", *flag_pair],
+            role="candidate",
+            gpus=("0", "1", "2", "3"),
+            output_path=tmp_path / "c.json",
+            trace_path=tmp_path / "c.pt",
+        )
+        assert not any(tok.startswith(("--record-only", "--max-hidden-rel-l2", "--min-hidden-cosine")) for tok in sub)
+
+    # Top-level main() rejects un-gated --mode model / --mode all before loading configs or GPUs.
+    for mode in ("model", "all"):
+        with pytest.raises(SystemExit) as exc:
+            qual.main(["--gpus", "0,1,2,3", "--mode", mode, "--output", str(tmp_path / f"reject-{mode}.json")])
+        assert exc.value.code == 2
+
+    h0 = torch.tensor([1.0, 2.0, 3.0, 4.0], dtype=torch.bfloat16)
+    h1 = torch.tensor([1.0, 2.0, 3.0, 4.0625], dtype=torch.bfloat16)
+    ref_trace = {
+        "checkpoint_revision": "rev1",
+        "workloads": {"w": {"prompt_token_ids": [1, 2], "tokens": [5, 6], "prefill_last_hidden": h0, "step_hidden": []}},
+    }
+    cand_trace = {
+        "checkpoint_revision": "rev1",
+        "workloads": {"w": {"prompt_token_ids": [1, 2], "tokens": [5, 9], "prefill_last_hidden": h1, "step_hidden": []}},
+    }
+    _, params = _parse_and_resolve(["--dp-ep", "--max-concurrency-per-rank", "64"])
+
+    def _fake_subprocess(cmd, check=True):
+        out_path = Path(cmd[cmd.index("--output") + 1])
+        trace_path = Path(cmd[cmd.index("--trace-out") + 1])
+        role = cmd[cmd.index("--internal-role") + 1]
+        out_path.write_text(json.dumps({"role": role}))
+        torch.save(cand_trace if role == "candidate" else ref_trace, trace_path)
+
+    def _run_main(out_name: str, extra_args: list[str]):
+        out = tmp_path / out_name
+        argv = ["--gpus", "0,1,2,3", "--output", str(out), "--dp-ep", "--max-concurrency-per-rank", "64", *extra_args]
+        with (
+            patch.object(Configuration, "load", return_value=Configuration(path=tmp_path / "cfg.toml", values={}, exists=False)),
+            patch.object(qual, "resolve_parameters", return_value=params),
+            patch.object(torch.cuda, "is_available", return_value=True),
+            patch.object(torch.cuda, "device_count", return_value=4),
+            patch.object(torch.cuda, "get_device_capability", return_value=(12, 0)),
+            patch.object(qual.subprocess, "run", side_effect=_fake_subprocess),
+            patch.object(qual, "run_ep_ops_suite", return_value={"ok": True}),
+        ):
+            code = 0
+            try:
+                qual.main(argv)
+            except SystemExit as exc:
+                code = exc.code
+        stdout_summary = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+        return code, json.loads(out.read_text()), stdout_summary
+
+    code, report, summary = _run_main("record.json", ["--mode", "model", "--record-only"])
+    assert code == 0
+    assert report["passed"] is None and report["status"] == "recorded_only" and report["parity_gate_enforced"] is False
+    assert summary["passed"] is None and summary["status"] == "recorded_only" and summary["parity_gate_enforced"] is False
+    assert report["model"]["parity_gate"]["enforced"] is False
+    assert report["model"]["parity_gate"]["record_only"] is True
+    assert report["model"]["parity_gate"]["passed"] is None
+    assert report["model"]["parity_gate"]["all_tokens_equal"] is False
+
+    code, report, summary = _run_main("pass.json", ["--mode", "model", "--max-hidden-rel-l2", "0.05", "--min-hidden-cosine", "0.999"])
+    assert code == 0
+    assert report["passed"] is True and report["status"] == "passed" and report["parity_gate_enforced"] is True
+    assert summary["passed"] is True and summary["status"] == "passed" and summary["parity_gate_enforced"] is True
+    assert report["model"]["parity_gate"]["passed"] is True and report["model"]["parity_gate"]["failures"] == []
+
+    code, report, summary = _run_main("fail.json", ["--mode", "model", "--max-hidden-rel-l2", "1e-6", "--min-hidden-cosine", "0.999999"])
+    assert code == 1
+    assert report["passed"] is False and report["status"] == "failed" and report["parity_gate_enforced"] is True
+    assert summary["passed"] is False and summary["status"] == "failed" and summary["failure_count"] == 2
+    assert len(report["model"]["parity_gate"]["failures"]) == 2
+
+    code, report, summary = _run_main("ep.json", ["--mode", "ep-ops"])
+    assert code == 0
+    assert report["passed"] is True and report["status"] == "passed" and report["parity_gate_enforced"] is True
+    assert summary["passed"] is True and summary["status"] == "passed" and summary["parity_gate_enforced"] is True

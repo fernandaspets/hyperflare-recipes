@@ -76,7 +76,10 @@ _WRAPPER_VALUE_FLAGS = frozenset({
     "--save-reference",
     "--internal-role",
     "--trace-out",
+    "--max-hidden-rel-l2",
+    "--min-hidden-cosine",
 })
+_WRAPPER_BOOL_FLAGS = frozenset({"--record-only"})
 _DP_EP_VALUE_FLAGS = frozenset({
     "--ep-dispatch-codec",
     "--ep-combine-codec",
@@ -205,8 +208,23 @@ def build_parser(*, world_size: int | None = None) -> tuple[argparse.ArgumentPar
         default=None,
         help="optional fresh .pt path to save the TP reference trace from model mode",
     )
-    parser.add_argument("--max-hidden-rel-l2", type=float, default=None, help="optional upper bound on hidden rel-L2")
-    parser.add_argument("--min-hidden-cosine", type=float, default=None, help="optional lower bound on hidden cosine")
+    parser.add_argument(
+        "--max-hidden-rel-l2",
+        type=float,
+        default=None,
+        help="upper bound on full-model hidden rel-L2 (required with --min-hidden-cosine in model/all mode unless --record-only)",
+    )
+    parser.add_argument(
+        "--min-hidden-cosine",
+        type=float,
+        default=None,
+        help="lower bound on full-model hidden cosine (required with --max-hidden-rel-l2 in model/all mode unless --record-only)",
+    )
+    parser.add_argument(
+        "--record-only",
+        action="store_true",
+        help="record full-model hidden-state and token parity metrics without asserting hidden bounds (reports passed=null)",
+    )
     parser.add_argument("--internal-role", choices=("candidate", "reference"), default=None, help=argparse.SUPPRESS)
     parser.add_argument("--trace-out", type=Path, default=None, help=argparse.SUPPRESS)
     RECIPE.parameters.add_arguments(parser, context, include_multi_host=False)
@@ -316,6 +334,9 @@ def build_model_subprocess_argv(
         flag, has_eq, eq_value = token.partition("=")
         if flag in _WRAPPER_VALUE_FLAGS:
             index += 1 if has_eq else 2
+            continue
+        if flag in _WRAPPER_BOOL_FLAGS:
+            index += 1
             continue
         if role == "reference":
             if flag == "--dp-ep":
@@ -690,6 +711,16 @@ def check_ep_step_output(
     return metrics
 
 
+def _reset_ep_runtime(runtime: Any, *, device: Any, group: Any) -> None:
+    """Reset EP runtime IPC state on the default stream and join all ranks before non-blocking replay."""
+    import torch
+    import torch.distributed as dist
+
+    runtime.reset_state()
+    torch.cuda.synchronize(device)
+    dist.barrier(group=group)
+
+
 def _capture_on_stream(fn, *, device, stream, group):
     import torch
     import torch.distributed as dist
@@ -777,7 +808,7 @@ def _run_ep_ops_worker(rank: int, rendezvous: str, spec: EpOpsSpec, result_queue
 
         def _replay_and_reset(graph, label: str, load_fn, read_fn, schedule: list[list[int]], *, epoch_base: int, capacity: int, include_addend: bool) -> dict[str, Any]:
             before_reset = snapshot_ep_dispatch_buffers(ep_op, runtime=runtime)
-            runtime.reset_state()
+            _reset_ep_runtime(runtime, device=device, group=group)
             after_reset = snapshot_ep_dispatch_buffers(ep_op, runtime=runtime)
             assert_dispatch_buffers_preserved(before_reset, after_reset, label=label)
             worst_cosine = 1.0
@@ -1425,6 +1456,97 @@ def compare_model_traces(
     return report
 
 
+@dataclass(frozen=True)
+class ModelParityGate:
+    """Resolved hidden-state parity enforcement contract for ``--mode model`` / ``--mode all``."""
+
+    enforced: bool
+    record_only: bool
+    max_hidden_rel_l2: float | None
+    min_hidden_cosine: float | None
+
+
+def resolve_model_parity_gate(
+    *,
+    mode: str,
+    max_hidden_rel_l2: float | None,
+    min_hidden_cosine: float | None,
+    record_only: bool,
+) -> ModelParityGate | None:
+    """Require explicit hidden-vector bounds for model parity unless ``--record-only`` is requested."""
+    if record_only and (max_hidden_rel_l2 is not None or min_hidden_cosine is not None):
+        raise ValueError("--record-only cannot accompany --max-hidden-rel-l2 or --min-hidden-cosine")
+    if mode == "ep-ops":
+        if record_only:
+            raise ValueError("--record-only applies only to --mode model or --mode all")
+        return None
+    if record_only:
+        return ModelParityGate(
+            enforced=False,
+            record_only=True,
+            max_hidden_rel_l2=None,
+            min_hidden_cosine=None,
+        )
+    if max_hidden_rel_l2 is None or min_hidden_cosine is None:
+        raise ValueError(
+            f"--mode {mode} requires explicit --max-hidden-rel-l2 and --min-hidden-cosine "
+            "(or pass --record-only to record metrics without asserting hidden parity bounds)"
+        )
+    return ModelParityGate(
+        enforced=True,
+        record_only=False,
+        max_hidden_rel_l2=max_hidden_rel_l2,
+        min_hidden_cosine=min_hidden_cosine,
+    )
+
+
+def _hidden_gate_violations(
+    metrics: dict[str, float | int],
+    *,
+    label: str,
+    max_rel_l2: float | None,
+    min_cosine: float | None,
+) -> list[str]:
+    violations: list[str] = []
+    if max_rel_l2 is not None and float(metrics["relative_l2"]) > max_rel_l2:
+        violations.append(f"{label}: relative_l2 {metrics['relative_l2']:.6f} exceeds --max-hidden-rel-l2 {max_rel_l2}")
+    if min_cosine is not None and float(metrics["cosine_similarity"]) < min_cosine:
+        violations.append(f"{label}: cosine_similarity {metrics['cosine_similarity']:.6f} below --min-hidden-cosine {min_cosine}")
+    return violations
+
+
+def collect_model_parity_failures(
+    parity: dict[str, Any],
+    *,
+    max_hidden_rel_l2: float | None,
+    min_hidden_cosine: float | None,
+) -> list[str]:
+    """Return every hidden-state parity bound violation across a ``compare_model_traces`` report."""
+    if not parity:
+        return ["model trace contains zero workloads"]
+    failures: list[str] = []
+    for name in sorted(parity):
+        entry = parity[name]
+        failures.extend(
+            _hidden_gate_violations(
+                entry["prefill_last_hidden"],
+                label=f"{name}.prefill_last_hidden",
+                max_rel_l2=max_hidden_rel_l2,
+                min_cosine=min_hidden_cosine,
+            )
+        )
+        for step in entry["aligned_decode_steps"]:
+            failures.extend(
+                _hidden_gate_violations(
+                    step,
+                    label=f"{name}.consumed_{int(step['consumed_tokens'])}",
+                    max_rel_l2=max_hidden_rel_l2,
+                    min_cosine=min_hidden_cosine,
+                )
+            )
+    return failures
+
+
 def _check_optional_hidden_gate(
     metrics: dict[str, float | int],
     *,
@@ -1432,10 +1554,9 @@ def _check_optional_hidden_gate(
     max_rel_l2: float | None,
     min_cosine: float | None,
 ) -> None:
-    if max_rel_l2 is not None and float(metrics["relative_l2"]) > max_rel_l2:
-        raise AssertionError(f"{label}: relative_l2 {metrics['relative_l2']:.6f} exceeds --max-hidden-rel-l2 {max_rel_l2}")
-    if min_cosine is not None and float(metrics["cosine_similarity"]) < min_cosine:
-        raise AssertionError(f"{label}: cosine_similarity {metrics['cosine_similarity']:.6f} below --min-hidden-cosine {min_cosine}")
+    violations = _hidden_gate_violations(metrics, label=label, max_rel_l2=max_rel_l2, min_cosine=min_cosine)
+    if violations:
+        raise AssertionError(violations[0])
 
 
 def _load_prompts(snapshot: Path, requests_path: Path | None, *, long_prompt_tokens: int) -> tuple[dict[str, Any], dict[str, list[int]]]:
@@ -1629,6 +1750,17 @@ def main(raw_argv: list[str] | None = None) -> None:
         parser.error("--max-hidden-rel-l2 must be a finite non-negative float")
     if args.min_hidden_cosine is not None and not (-1.0 <= args.min_hidden_cosine <= 1.0):
         parser.error("--min-hidden-cosine must lie in [-1.0, 1.0]")
+    parity_gate: ModelParityGate | None = None
+    if args.internal_role is None:
+        try:
+            parity_gate = resolve_model_parity_gate(
+                mode=args.mode,
+                max_hidden_rel_l2=args.max_hidden_rel_l2,
+                min_hidden_cosine=args.min_hidden_cosine,
+                record_only=args.record_only,
+            )
+        except ValueError as exc:
+            parser.error(str(exc))
     if args.decode_tokens < 2:
         parser.error("--decode-tokens must be at least 2")
     if args.long_prompt_tokens < 1:
@@ -1704,21 +1836,66 @@ def main(raw_argv: list[str] | None = None) -> None:
                 ref_summary = json.loads(ref_json.read_text())
             cand_trace = torch.load(cand_trace_path, map_location="cpu", weights_only=True)
             ref_trace = torch.load(ref_trace_path, map_location="cpu", weights_only=True)
-            parity = compare_model_traces(
-                cand_trace,
-                ref_trace,
-                max_hidden_rel_l2=args.max_hidden_rel_l2,
-                min_hidden_cosine=args.min_hidden_cosine,
+            parity = compare_model_traces(cand_trace, ref_trace)
+            assert parity_gate is not None
+            failures = (
+                collect_model_parity_failures(
+                    parity,
+                    max_hidden_rel_l2=parity_gate.max_hidden_rel_l2,
+                    min_hidden_cosine=parity_gate.min_hidden_cosine,
+                )
+                if parity_gate.enforced
+                else []
             )
+            model_passed: bool | None = (len(failures) == 0) if parity_gate.enforced else None
             report["model"] = {
                 "candidate": json.loads(cand_json.read_text()),
                 "reference": ref_summary,
                 "parity": parity,
+                "parity_gate": {
+                    "enforced": parity_gate.enforced,
+                    "record_only": parity_gate.record_only,
+                    "max_hidden_rel_l2": parity_gate.max_hidden_rel_l2,
+                    "min_hidden_cosine": parity_gate.min_hidden_cosine,
+                    "all_tokens_equal": all(bool(entry["tokens_equal"]) for entry in parity.values()),
+                    "passed": model_passed,
+                    "failures": failures,
+                },
                 "reference_trace": str(ref_trace_path) if (args.reference_artifact or args.save_reference) else None,
             }
+    if parity_gate is None:
+        overall_passed: bool | None = True
+        status = "passed"
+        gate_enforced = True
+        failure_count = 0
+    elif parity_gate.record_only:
+        overall_passed = None
+        status = "recorded_only"
+        gate_enforced = False
+        failure_count = 0
+    else:
+        failure_count = len(report["model"]["parity_gate"]["failures"])
+        overall_passed = failure_count == 0
+        status = "passed" if overall_passed else "failed"
+        gate_enforced = True
+    report["passed"] = overall_passed
+    report["status"] = status
+    report["parity_gate_enforced"] = gate_enforced
     args.output.parent.mkdir(parents=True, exist_ok=True)
     write_json(args.output, report)
-    print(json.dumps({"output": str(args.output), "mode": args.mode, "world_size": len(selected_gpus), "passed": True}), flush=True)
+    summary = {
+        "output": str(args.output),
+        "mode": args.mode,
+        "world_size": len(selected_gpus),
+        "status": status,
+        "parity_gate_enforced": gate_enforced,
+        "passed": overall_passed,
+    }
+    if failure_count:
+        summary["failure_count"] = failure_count
+    print(json.dumps(summary), flush=True)
+    if overall_passed is False:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":
