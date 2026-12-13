@@ -83,7 +83,7 @@ def register_catalog(monkeypatch):
 
     def register(config, *, dual=False):
         constructed.clear()
-        records, buffers, host_allocations, split_storage, split_hosts = [], {}, [], [], []
+        records, buffers, host_allocations = [], {}, []
 
         def host_allocate(name, shape, dtype):
             value = torch.zeros(shape, dtype=dtype)
@@ -103,9 +103,13 @@ def register_catalog(monkeypatch):
                 confidence_width=resolved_cw)))
 
         requests = SimpleNamespace(grammar_mask=torch.empty((1, 4040), dtype=torch.int32))
-        if dual:
-            from hyperflare_recipes.recipes.deepseek41.bootstrap import _prepare_speculation_catalogs
+        from hyperflare_recipes.recipes.deepseek41.bootstrap import (
+            _SharedSplitBuffers,
+            _prepare_speculation_catalogs,
+        )
 
+        shared_buffers = _SharedSplitBuffers()
+        if dual:
             wide_owner = SimpleNamespace(requests=requests, vocabulary_parallel_sampling=False)
             narrow_owner = SimpleNamespace(
                 requests=requests,
@@ -116,26 +120,38 @@ def register_catalog(monkeypatch):
                 add=add, buffers=buffers, requests=requests,
                 forward_inputs=("row_slot_ids", "query_lengths", "request_state_rows"),
                 host_allocate=host_allocate, device="cpu",
-                split_storage_out=split_storage,
-                split_host_resources_out=split_hosts,
+                shared_buffers=shared_buffers,
             )
-            return records, buffers, split_storage, split_hosts, list(constructed), host_allocations
+            return (
+                records,
+                buffers,
+                shared_buffers.device_resources,
+                shared_buffers.host_resources,
+                list(constructed),
+                host_allocations,
+            )
 
         owner = SimpleNamespace(requests=requests, vocabulary_parallel_sampling=True)
-        params = getattr(config, "parameters", None)
-        kwargs = {}
-        if getattr(params, "speculative_schedule", "fused") != "fused" or getattr(params, "packed_grammar_mask", False):
-            kwargs["split_storage_out"] = split_storage
-            kwargs["split_host_resources_out"] = split_hosts
-        confidence = _prepare_speculation_catalog(config, owner if config.dspark else None,
-            add=add, buffers=buffers,
+        confidence = _prepare_speculation_catalog(
+            config,
+            owner if config.dspark else None,
+            add=add,
+            buffers=buffers,
             forward_inputs=("row_slot_ids", "query_lengths", "request_state_rows"),
-            host_allocate=host_allocate, device="cpu",
-            **kwargs)
+            host_allocate=host_allocate,
+            device="cpu",
+            shared_buffers=shared_buffers,
+        )
         if confidence is not None:
             assert confidence.device_view is buffers["proposal_confidence"]
             assert confidence.host_view.shape == (2, config.request_capacity, config.draft_tokens)
-        return records, buffers, (split_storage[0] if split_storage else None), list(constructed), host_allocations
+        return (
+            records,
+            buffers,
+            (shared_buffers.storages[0] if shared_buffers.storages else None),
+            list(constructed),
+            host_allocations,
+        )
 
     return register
 
@@ -389,7 +405,8 @@ def test_packed_grammar_mask_publishes_drafts_and_binds_only_split_verifiers(reg
             assert prepared_mask.data_ptr() == mask.data_ptr()
             assert prepared_mask.shape == (batch, width, 4040)
             assert prepared_mask.stride() == mask.stride()
-            assert batch == 1 or forward.target.width == width
+            expected_width = _packed_proposal_depth(batch, signature.packed_token_capacity, depth) + 1
+            assert forward.target.width == expected_width
         elif name.startswith("packed-speculative"):
             assert forward.target.options.get("packed_grammar_mask") is None
 
@@ -498,10 +515,54 @@ def test_split_schedule_and_packed_grammar_parameter_contracts(tmp_path):
     with pytest.raises(UsageError, match="--no-mtp"):
         base.resolve(no_mtp_args, None, "deepseek-v4.1-flash", ctx)
 
-    zero_draft_args = SimpleNamespace(speculative_schedule="split", draft_tokens=0)
-    setattr(zero_draft_args, EXPLICIT_FLAGS_ATTR, {"speculative_schedule": "--speculative-schedule", "draft_tokens": "--draft-tokens"})
+    zero_draft_args = SimpleNamespace(speculative_schedule="split", mtp_draft_tokens=0)
+    setattr(
+        zero_draft_args,
+        EXPLICIT_FLAGS_ATTR,
+        {"speculative_schedule": "--speculative-schedule", "mtp_draft_tokens": "--mtp-draft-tokens"},
+    )
     with pytest.raises(UsageError, match="positive learned draft depth"):
         base.resolve(zero_draft_args, None, "deepseek-v4.1-flash", ctx)
+
+    # Config-supplied speculative_schedule="split" must merge before cross-field validation
+    # so CLI --packed-grammar-mask alone is accepted rather than rejected against default "fused".
+    from dataclasses import dataclass as _dataclass
+    from ignition.parameters import param as _param
+
+    @_dataclass(frozen=True)
+    class _ConfigBackedDeepSeek41Params(type(base)):
+        speculative_schedule: str = _param(
+            "fused",
+            flag="--speculative-schedule",
+            group="advanced options",
+            choices=("fused", "split", "both"),
+            scope=ParameterScope.COMBINE,
+            config_key="preparation.speculative_schedule",
+            requires_speculation=True,
+            in_dict=False,
+        )
+
+    cfg_base = _ConfigBackedDeepSeek41Params(
+        max_concurrency=base.max_concurrency,
+        max_concurrency_limit=base.max_concurrency_limit,
+        prefill_chunk=base.prefill_chunk,
+        speculation=base.speculation,
+        vision=base.vision,
+        prompt_logprobs=base.prompt_logprobs,
+    )
+    fake_cfg = SimpleNamespace(
+        reserve_bytes=0,
+        get=lambda key: SimpleNamespace(
+            source="config" if key == "preparation.speculative_schedule" else "default",
+            value="split" if key == "preparation.speculative_schedule" else None,
+        ),
+        max_concurrency=lambda alias, default: SimpleNamespace(source="recipe", value=default),
+    )
+    cfg_args = SimpleNamespace(packed_grammar_mask=True)
+    setattr(cfg_args, EXPLICIT_FLAGS_ATTR, {"packed_grammar_mask": "--packed-grammar-mask"})
+    resolved_cfg = cfg_base.resolve(cfg_args, fake_cfg, "deepseek-v4.1-flash", ctx)
+    assert resolved_cfg.speculative_schedule == "split"
+    assert resolved_cfg.packed_grammar_mask is True
 
     sm103_ctx = ParameterContext(world_size=1, gpus=(SimpleNamespace(capability=(10, 3)),))
     with pytest.raises(UsageError, match="SM103.*--speculative-schedule"):
@@ -537,6 +598,8 @@ def test_dual_catalog_dp_ep_world8_full_vocab_narrow_and_shared_buffer_guards(mo
     assert buffers["packed_grammar_drafts"].shape == (32, 7)
     assert buffers["packed_grammar_mask"].shape == (32, 8, 4040)
 
+    from hyperflare_recipes.recipes.deepseek41.bootstrap import _SharedSplitBuffers
+
     requests = SimpleNamespace(grammar_mask=torch.empty((1, 4040), dtype=torch.int32))
     owner = SimpleNamespace(requests=requests, vocabulary_parallel_sampling=False)
     with pytest.raises(ValueError, match="provided together"):
@@ -546,7 +609,7 @@ def test_dual_catalog_dp_ep_world8_full_vocab_narrow_and_shared_buffer_guards(mo
             forward_inputs=("row_slot_ids", "query_lengths", "request_state_rows"),
             host_allocate=lambda n, s, d: SimpleNamespace(device_view=torch.zeros(s, dtype=d)),
             device="cpu",
-            shared_grammar_drafts=torch.zeros((32, 7), dtype=torch.int32),
+            shared_buffers=_SharedSplitBuffers(grammar_drafts=torch.zeros((32, 7), dtype=torch.int32)),
         )
     with pytest.raises(ValueError, match="shared packed_grammar_drafts"):
         _prepare_speculation_catalog(
@@ -555,6 +618,77 @@ def test_dual_catalog_dp_ep_world8_full_vocab_narrow_and_shared_buffer_guards(mo
             forward_inputs=("row_slot_ids", "query_lengths", "request_state_rows"),
             host_allocate=lambda n, s, d: SimpleNamespace(device_view=torch.zeros(s, dtype=d)),
             device="cpu",
-            shared_grammar_drafts=torch.zeros((16, 7), dtype=torch.int32),
-            shared_grammar_mask=torch.zeros((32, 8, 4040), dtype=torch.int32),
+            shared_buffers=_SharedSplitBuffers(
+                grammar_drafts=torch.zeros((16, 7), dtype=torch.int32),
+                grammar_mask=torch.zeros((32, 8, 4040), dtype=torch.int32),
+            ),
         )
+
+
+def test_adjust_weights_bytes_accounts_for_split_storage_and_packed_grammar_mask(monkeypatch):
+    from ignition.parameters import ParameterContext
+
+    from hyperflare_recipes.components.packed_speculation import SplitProposalStorage
+    from hyperflare_recipes.recipes.deepseek41.recipe import RECIPE, DeepSeek41Parameters
+
+    monkeypatch.setattr(DeepSeek41Parameters, "_pcie_ep_all_to_all_available", staticmethod(lambda: True))
+    base = RECIPE.parameters
+    ctx4 = ParameterContext(world_size=4, gpus=(SimpleNamespace(capability=(12, 0)),) * 4)
+    seed_bytes = 100 << 20
+
+    # Default fused schedule adds zero split bytes.
+    fused_bytes = base.adjust_weights_bytes(seed_bytes, ctx4)
+    assert fused_bytes == seed_bytes
+
+    # Single-catalog TP full-vocabulary split schedule adds exact SplitProposalStorage bytes.
+    tp_split = replace(base, speculative_schedule="split")
+    tp_cfg = PreparationConfig(parameters=tp_split, devices=(0, 1, 2, 3))
+    tp_max_b = max(b for b, _ in tp_cfg.packed_speculative_shapes)
+    expected_tp_storage = SplitProposalStorage.allocate(tp_max_b, 8, 129280, device="cpu")
+    assert tp_split.adjust_weights_bytes(seed_bytes, ctx4) - fused_bytes == expected_tp_storage.nbytes
+
+    # Single-catalog TP vocabulary-parallel split + packed grammar mask includes tile_masses and mask bytes.
+    tp_vp_mask = replace(
+        base,
+        vocabulary_parallel_sampling=True,
+        speculative_schedule="both",
+        packed_grammar_mask=True,
+    )
+    expected_vp_storage = SplitProposalStorage.allocate(tp_max_b, 8, 32320, device="cpu", mass_blocks=127)
+    expected_mask_bytes = tp_max_b * 8 * 4040 * 4
+    assert (
+        tp_vp_mask.adjust_weights_bytes(seed_bytes, ctx4) - fused_bytes
+        == expected_vp_storage.nbytes + expected_mask_bytes
+    )
+
+    # Dual-catalog DP-EP W=4 (wide full-vocab + narrow VP) + packed grammar mask.
+    dp_fused = replace(
+        base,
+        dp_ep=True,
+        max_concurrency_per_rank=64,
+        dp_ep_narrow_max_fleet_concurrency=32,
+        speculation=replace(base.speculation, token_capacity=256, graph_budget=38),
+    )
+    dp_split = replace(dp_fused, speculative_schedule="split", packed_grammar_mask=True)
+    dp_cfg = PreparationConfig(parameters=dp_split, devices=(0, 1, 2, 3))
+    wide_b = max(b for b, _ in dp_cfg.packed_speculative_shapes)
+    narrow_b = max(b for b, _ in dp_cfg.narrow_packed_speculative_shapes)
+    expected_wide = SplitProposalStorage.allocate(wide_b, 8, 129280, device="cpu")
+    expected_narrow_w4 = SplitProposalStorage.allocate(narrow_b, 8, 32320, device="cpu", mass_blocks=127)
+    expected_dp_mask = max(wide_b, narrow_b) * 8 * 4040 * 4
+    assert (
+        dp_split.adjust_weights_bytes(seed_bytes, ctx4) - dp_fused.adjust_weights_bytes(seed_bytes, ctx4)
+        == expected_wide.nbytes + expected_narrow_w4.nbytes + expected_dp_mask
+    )
+
+    # Dual-catalog DP-EP W=8 uses full-vocab narrow storage (no tile_masses).
+    ctx8 = ParameterContext(world_size=8, gpus=(SimpleNamespace(capability=(12, 0)),) * 8)
+    dp8_fused = replace(base, dp_ep=True, max_concurrency_per_rank=32, dp_ep_narrow_max_fleet_concurrency=16)
+    dp8_split = replace(dp8_fused, speculative_schedule="split", packed_grammar_mask=True)
+    expected_w8_wide = SplitProposalStorage.allocate(32, 8, 129280, device="cpu")
+    expected_w8_narrow = SplitProposalStorage.allocate(16, 8, 129280, device="cpu")
+    expected_w8_mask = 32 * 8 * 4040 * 4
+    assert (
+        dp8_split.adjust_weights_bytes(seed_bytes, ctx8) - dp8_fused.adjust_weights_bytes(seed_bytes, ctx8)
+        == expected_w8_wide.nbytes + expected_w8_narrow.nbytes + expected_w8_mask
+    )

@@ -259,12 +259,56 @@ def test_split_verify_rejects_all_rows_on_cross_rank_disagreement(monkeypatch):
     assert captured["admitted"].tolist() == [False, False]
 
 
-def _packed_distribution_case(with_plane: bool, *, chunk_width: int | None = None):
+def test_split_verify_allocator_binds_storage_confidence_strides(monkeypatch):
+    seen = {}
+
+    class _RecordingAllocator:
+        def __init__(self, confidence, slots, submitted, source_valid, prefix_limits,
+                     output_lengths, valid_output, *, token_capacity, request_capacity):
+            seen["confidence_ptr"] = confidence.data_ptr()
+            seen["confidence_shape"] = tuple(confidence.shape)
+            seen["confidence_stride"] = tuple(confidence.stride())
+            seen["slots_ptr"] = slots.data_ptr()
+            seen["submitted_ptr"] = submitted.data_ptr()
+            seen["source_valid_ptr"] = source_valid.data_ptr()
+
+        def functional(self):
+            return self
+
+    class _SingleAllReduce:
+        single = True
+
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def functional(self, *, session=None):
+            return self
+
+    monkeypatch.setattr(ps, "PreparedAllReduce", _SingleAllReduce)
+    monkeypatch.setattr(ps, "PreparedCausalPrefixAllocation", _RecordingAllocator)
+
+    _, _, target, limits, _, _, _ = _make_split_owner(batch=2, capacity=4, width=4, target_width=4, vocab=16)
+    wider_storage = ps.SplitProposalStorage.allocate(4, 6, 16, device="cpu")
+    ps.PreparedSplitVerifyRound(target, limits, wider_storage, proposal_width=4, name="ver-wide")
+
+    assert seen["confidence_ptr"] == wider_storage.confidence.data_ptr()
+    assert seen["confidence_shape"] == (2, 3)
+    assert seen["confidence_stride"] == (5, 1)
+    assert seen["slots_ptr"] == wider_storage.slots.data_ptr()
+    assert seen["submitted_ptr"] == wider_storage.submitted.data_ptr()
+    assert seen["source_valid_ptr"] == wider_storage.source_valid.data_ptr()
+
+
+def _packed_distribution_case(with_plane: bool, *, chunk_width: int | None = None, disjoint_slot_mask: bool = False):
     state = DeviceRequestState.allocate("cpu", vocab_size=VOCAB, capacity=4)
     state.generation.fill_(3)
     state.status.fill_(RUNNING)
     state.parameters.copy_(torch.tensor([[1.0, 1.0, 0.0, 1.0, 0.0, 0.0]] * 4))
     state.grammar_mask.fill_(-1)
+    if disjoint_slot_mask:
+        # Restrict slot 2's 2-D position-0 mask strictly to FRESH_KEY so every token allowed at
+        # prefix >= 1 in packed_grammar_mask (PLAIN / CLOSE_TAG) is forbidden by the 2-D slot mask.
+        state.grammar_mask[2] = _words([FRESH_KEY])
     state.grammar_enabled.zero_()
     state.grammar_enabled[2] = 1
     # Row 0 maps to slot 2 (grammar_enabled=1) and row 1 maps to slot 0 (grammar_enabled=0)
@@ -329,6 +373,62 @@ def test_packed_plane_masks_by_request_row_and_lifts_position_zero_cut_on_cpu():
     plain_op._prepare_scores(plain_scratch, plain_logits)
     assert torch.isfinite(plain_scratch["scores"][0, 4, USED_KEY])
     assert plain_scratch["valid"][0].tolist() == [True] + [False] * (WIDTH - 1)
+
+
+def test_packed_grammar_replaces_disjoint_position_zero_slot_mask_on_cpu():
+    op, scratch, logits = _packed_distribution_case(True, disjoint_slot_mask=True)
+    op._prepare_scores(scratch, logits)
+    scores, valid = scratch["scores"], scratch["valid"]
+    # Position 1 allows PLAIN and position 2 allows PLAIN + CLOSE_TAG, all forbidden by slot 2's
+    # 2-D position-0 grammar_mask ({FRESH_KEY}). All verification positions must stay finite and valid.
+    assert valid[0].all()
+    assert torch.isfinite(scores[0, 1, list(PLAIN)]).all()
+    assert torch.isfinite(scores[0, 2, CLOSE_TAG])
+    assert torch.isneginf(scores[0, 1, CLOSE_TAG])
+    assert torch.isneginf(scores[0, 0, USED_KEY])
+    assert torch.isfinite(scores[0, 0, 5])
+
+
+def test_unfused_reference_matches_prepared_scores_with_packed_grammar_mask():
+    from tests.components.target_score_reference import UnfusedSpeculativeDistributions
+
+    op, scratch, logits = _packed_distribution_case(True, disjoint_slot_mask=True)
+    op._prepare_scores(scratch, logits)
+    ref = UnfusedSpeculativeDistributions(
+        logits, op.state, op.slots, op.generations, op.live_rows, op.candidates,
+        packed_grammar_mask=op.packed_grammar_mask,
+    )
+    ref.prepare_scores()
+    assert torch.equal(ref.scores, scratch["scores"])
+    assert torch.equal(ref.maximum, scratch["maximum"])
+    assert torch.equal(ref.valid, scratch["valid"])
+
+    # Verify prefix_offset > 0 indexes the shifted verification column in both oracle and candidate.
+    sub_logits = logits[:, 2:6].contiguous()
+    sub_op = PreparedSpeculativeDistributions(
+        sub_logits, op.state, op.slots, op.generations, op.live_rows, op.candidates,
+        prefix_offset=2, packed_grammar_mask=op.packed_grammar_mask,
+    )
+    sub_scratch = {name: getattr(sub_op, name) for name in sub_op.layout}
+    sub_op._prepare_scores(sub_scratch, sub_logits)
+    sub_ref = UnfusedSpeculativeDistributions(
+        sub_logits, op.state, op.slots, op.generations, op.live_rows, op.candidates,
+        prefix_offset=2, packed_grammar_mask=op.packed_grammar_mask,
+    )
+    sub_ref.prepare_scores()
+    assert torch.equal(sub_ref.scores, sub_scratch["scores"])
+    assert torch.equal(sub_ref.maximum, sub_scratch["maximum"])
+    assert torch.equal(sub_ref.valid, sub_scratch["valid"])
+    assert sub_ref.valid[0].all()
+
+    slot_3d = torch.full((4, WIDTH, WORDS), -1, dtype=torch.int32)
+    slot_cnt = torch.full((4,), WIDTH, dtype=torch.int32)
+    with pytest.raises(ValueError, match="per-slot conditional grammar"):
+        UnfusedSpeculativeDistributions(
+            logits, op.state, op.slots, op.generations, op.live_rows, op.candidates,
+            grammar_masks=slot_3d, grammar_mask_count=slot_cnt,
+            packed_grammar_mask=op.packed_grammar_mask,
+        )
 
 
 def test_packed_plane_distribution_validation_and_parallel_draft_guards():
@@ -396,8 +496,8 @@ def _interpreted_kernels():
 
     from hyperflare_recipes.components import speculation as s
 
-    for with_plane in (False, True):
-        op, scratch, logits = _packed_distribution_case(with_plane)
+    for with_plane, disjoint_slot_mask in ((False, False), (True, False), (True, True)):
+        op, scratch, logits = _packed_distribution_case(with_plane, disjoint_slot_mask=disjoint_slot_mask)
         op._prepare_scores(scratch, logits)
         expected = {name: scratch[name].clone() for name in ("scores", "maximum", "valid")}
         state, batch, width, vocab = op.state, *logits.shape
@@ -425,7 +525,10 @@ def _interpreted_kernels():
             BLOCKS=blocks, BLOCK_COUNT=max(16, triton.next_power_of_2(blocks)), RUNNING_STATE=RUNNING,
         )
         for name, value in expected.items():
-            assert torch.equal(scratch[name], value), (with_plane, name)
+            assert torch.equal(scratch[name], value), (with_plane, disjoint_slot_mask, name)
+        if disjoint_slot_mask:
+            assert scratch["valid"][0].all()
+            assert torch.isfinite(scratch["scores"][0, 2, CLOSE_TAG])
 
     # Exercise both single-CTA (21 <= 1024) and multi-CTA (1400 > 1024) draft publication.
     for batch, depth in ((3, 7), (200, 7)):
