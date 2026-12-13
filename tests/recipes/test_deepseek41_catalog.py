@@ -132,11 +132,13 @@ def register_catalog(monkeypatch):
             )
 
         owner = SimpleNamespace(requests=requests, vocabulary_parallel_sampling=True)
-        confidence = _prepare_speculation_catalog(
+        confidence = _prepare_speculation_catalogs(
             config,
             owner if config.dspark else None,
+            None,
             add=add,
             buffers=buffers,
+            requests=requests,
             forward_inputs=("row_slot_ids", "query_lengths", "request_state_rows"),
             host_allocate=host_allocate,
             device="cpu",
@@ -420,7 +422,11 @@ def test_packed_grammar_mask_publishes_drafts_and_binds_only_split_verifiers(reg
             assert prepared_mask.data_ptr() == mask.data_ptr()
             assert prepared_mask.shape == (batch, width, 4040)
             assert prepared_mask.stride() == mask.stride()
-            expected_width = _packed_proposal_depth(batch, signature.packed_token_capacity, depth) + 1
+            expected_width = (
+                width
+                if batch > 1
+                else _packed_proposal_depth(batch, signature.packed_token_capacity, depth) + 1
+            )
             assert forward.target.width == expected_width
         elif name.startswith("packed-speculative"):
             assert forward.target.options.get("packed_grammar_mask") is None
@@ -617,6 +623,17 @@ def test_dual_catalog_dp_ep_world8_full_vocab_narrow_and_shared_buffer_guards(mo
 
     requests = SimpleNamespace(grammar_mask=torch.empty((1, 4040), dtype=torch.int32))
     owner = SimpleNamespace(requests=requests, vocabulary_parallel_sampling=False)
+    dummy_conf = SimpleNamespace(device_view=torch.zeros((2, cfg.request_capacity, 7), dtype=torch.float32))
+    dummy_limits = torch.zeros((cfg.request_capacity,), dtype=torch.int32)
+    with pytest.raises(ValueError, match="pre-allocated shared_buffers"):
+        _prepare_speculation_catalog(
+            cfg, owner,
+            add=lambda *a, **kw: None, buffers={},
+            forward_inputs=("row_slot_ids", "query_lengths", "request_state_rows"),
+            host_allocate=lambda n, s, d: SimpleNamespace(device_view=torch.zeros(s, dtype=d)),
+            device="cpu",
+            shared_buffers=None,
+        )
     with pytest.raises(ValueError, match="provided together"):
         _prepare_speculation_catalog(
             cfg, owner,
@@ -624,7 +641,11 @@ def test_dual_catalog_dp_ep_world8_full_vocab_narrow_and_shared_buffer_guards(mo
             forward_inputs=("row_slot_ids", "query_lengths", "request_state_rows"),
             host_allocate=lambda n, s, d: SimpleNamespace(device_view=torch.zeros(s, dtype=d)),
             device="cpu",
-            shared_buffers=_SharedSplitBuffers(grammar_drafts=torch.zeros((32, 7), dtype=torch.int32)),
+            shared_buffers=_SharedSplitBuffers(
+                confidence=dummy_conf,
+                prefix_limits=dummy_limits,
+                grammar_drafts=torch.zeros((32, 7), dtype=torch.int32),
+            ),
         )
     with pytest.raises(ValueError, match="shared packed_grammar_drafts"):
         _prepare_speculation_catalog(
@@ -634,6 +655,8 @@ def test_dual_catalog_dp_ep_world8_full_vocab_narrow_and_shared_buffer_guards(mo
             host_allocate=lambda n, s, d: SimpleNamespace(device_view=torch.zeros(s, dtype=d)),
             device="cpu",
             shared_buffers=_SharedSplitBuffers(
+                confidence=dummy_conf,
+                prefix_limits=dummy_limits,
                 grammar_drafts=torch.zeros((16, 7), dtype=torch.int32),
                 grammar_mask=torch.zeros((32, 8, 4040), dtype=torch.int32),
             ),

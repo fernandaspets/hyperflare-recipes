@@ -187,8 +187,9 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
     vocabulary-parallel target scoring, replacing the 2-D per-slot
     `sampling_grammar_mask` across all verification positions. Persistent
     `SplitProposalStorage` (including one-shot cohort replay stamps checked by
-    `PreparedSplitVerifyRound` so mispaired, stale, or duplicate verify replays
-    fail closed) and `packed_grammar_mask` device bytes are accounted
+    `PreparedSplitVerifyRound` enforcing whole-batch cohort stability — no
+    per-row churn between paired proposal and verify launches — so mispaired,
+    stale, or duplicate verify replays fail closed) and `packed_grammar_mask` device bytes are accounted
     for in `DeepSeek41Parameters.adjust_weights_bytes()` and reported as
     `split_proposal_storage_bytes` and `packed_grammar_mask_bytes` in
     `memory_report`. Both non-default

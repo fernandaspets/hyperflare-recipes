@@ -672,7 +672,7 @@ def _split_proposal_storage_bytes(
     vocab_shard: int,
     *,
     vocabulary_parallel_sampling: bool = False,
-    has_rotary_offsets: bool = False,
+    has_rotary_offsets: bool = False,  # Generic SplitProposalStorage support; False for DeepSeek V4.1.
 ) -> int:
     """Exact per-catalog device bytes allocated by ``SplitProposalStorage.allocate``."""
     if max_batch <= 0 or max_width < 2 or vocab_shard <= 0:
