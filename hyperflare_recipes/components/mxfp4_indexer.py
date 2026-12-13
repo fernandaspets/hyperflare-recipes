@@ -17,11 +17,15 @@ from ignition.preparation.tuning import declare, register_finalizer
 from hyperflare_recipes.fixtures.mxfp4_indexer import acquire_inputs, benchmark_call
 
 
-def _bind_accepts_request_ids(fn) -> bool:
+def _bind_accepts_param(fn, name: str) -> bool:
     try:
-        return "request_ids" in inspect.signature(fn).parameters
+        return name in inspect.signature(fn).parameters
     except (TypeError, ValueError):
         return False
+
+
+def _bind_accepts_request_ids(fn) -> bool:
+    return _bind_accepts_param(fn, "request_ids")
 
 
 def supports_wide_mxfp4_indexer() -> bool:
@@ -37,6 +41,11 @@ def supports_wide_mxfp4_indexer() -> bool:
 def supports_mxfp4_request_ids() -> bool:
     """Return True when public ``b12x.attention.dsa_indexer.bind`` accepts ``request_ids``."""
     return _bind_accepts_request_ids(dsa.bind)
+
+
+def supports_mxfp4_query_start_loc() -> bool:
+    """Return True when public ``b12x.attention.dsa_indexer.bind`` accepts ``query_start_loc``."""
+    return _bind_accepts_param(dsa.bind, "query_start_loc")
 
 
 def _state_uses_multiquery(state) -> bool:
@@ -71,8 +80,11 @@ def _select(query: torch.Tensor, scales: torch.Tensor, weights: torch.Tensor, ca
             pages: torch.Tensor, lengths: torch.Tensor, active: torch.Tensor, output: torch.Tensor,
             scratch: torch.Tensor, candidates: torch.Tensor | None, counts: torch.Tensor | None,
             candidates_out: torch.Tensor | None, counts_out: torch.Tensor | None,
-            request_ids: torch.Tensor | None, handle: int) -> None:
+            request_ids: torch.Tensor | None, handle: int,
+            query_start_loc: torch.Tensor | None = None) -> None:
     plan = plan_from_handle(handle)
+    if request_ids is not None and query_start_loc is not None:
+        raise ValueError("request_ids and query_start_loc are mutually exclusive")
     if request_ids is not None:
         if not supports_mxfp4_request_ids():
             raise ValueError("request_ids requires public b12x dsa.bind request_ids support")
@@ -92,6 +104,25 @@ def _select(query: torch.Tensor, scales: torch.Tensor, weights: torch.Tensor, ca
         )
         dsa.run(binding)
         return
+    if query_start_loc is not None:
+        if not supports_mxfp4_query_start_loc():
+            raise ValueError("query_start_loc requires public b12x dsa.bind query_start_loc support")
+        state = require_prepared(plan, "attention.dsa_indexer", query.device)
+        if not _state_uses_multiquery(state):
+            raise RuntimeError(
+                "query_start_loc binding requires a multiquery MXFP4 indexer state; "
+                "bind caller-owned per-token pages with query_start_loc=None instead"
+            )
+        binding = dsa.bind(
+            plan, scratch=scratch, q_mxfp4=query, q_scales=scales,
+            query_weights=weights, index_k_cache=cache, page_table=pages,
+            cache_lengths=lengths, active_width=active, output_indices=output,
+            candidate_indices=candidates, candidate_lengths=counts,
+            candidate_output=candidates_out, candidate_output_lengths=counts_out,
+            query_start_loc=query_start_loc,
+        )
+        dsa.run(binding)
+        return
     binding = dsa.bind(plan, scratch=scratch, q_mxfp4=query, q_scales=scales,
         query_weights=weights, index_k_cache=cache, page_table=pages, cache_lengths=lengths,
         active_width=active, output_indices=output, candidate_indices=candidates, candidate_lengths=counts,
@@ -101,15 +132,19 @@ def _select(query: torch.Tensor, scales: torch.Tensor, weights: torch.Tensor, ca
 
 @_select.register_fake
 def _select_fake(query, scales, weights, cache, pages, lengths, active, output, scratch,
-                 candidates, counts, candidates_out, counts_out, request_ids, handle):
+                 candidates, counts, candidates_out, counts_out, request_ids, handle,
+                 query_start_loc=None):
     pass
 
 
 class PreparedMXFP4Indexer:
     def __init__(self, query, weights, cache, pages, lengths, active, output, *, page_size,
                  session, name, workspace, candidates=None, counts=None, candidates_out=None, counts_out=None,
-                 request_ids=None, token_pages=None, buffers=None, mode="decode"):
+                 request_ids=None, query_start_loc=None, token_pages=None, buffers=None, mode="decode"):
+        if request_ids is not None and query_start_loc is not None:
+            raise ValueError("request_ids and query_start_loc are mutually exclusive")
         self.has_request_ids = request_ids is not None
+        self.has_query_start_loc = query_start_loc is not None
         self.uses_multiquery = False
         self._device = query.device
         if request_ids is not None:
@@ -121,6 +156,15 @@ class PreparedMXFP4Indexer:
                     or request_ids.dtype != torch.int32 or request_ids.device != query.device
                     or not request_ids.is_contiguous()):
                 raise ValueError("request_ids must be contiguous int32 [rows] on the query device")
+        if query_start_loc is not None:
+            if not supports_mxfp4_query_start_loc():
+                raise ValueError("query_start_loc requires public b12x dsa.bind query_start_loc support")
+            if pages.ndim != 2 or pages.shape[0] < 1:
+                raise ValueError("query_start_loc requires a non-empty 2D page_table")
+            if (query_start_loc.ndim != 1 or query_start_loc.shape[0] != pages.shape[0] + 1
+                    or query_start_loc.dtype != torch.int32 or query_start_loc.device != query.device
+                    or not query_start_loc.is_contiguous()):
+                raise ValueError("query_start_loc must be contiguous int32 [num_requests + 1] on the query device")
         if token_pages is not None and (
             token_pages.ndim != 2
             or token_pages.shape != (query.shape[0], pages.shape[1])
@@ -148,6 +192,8 @@ class PreparedMXFP4Indexer:
             candidate_output=candidates_out, candidate_output_lengths=counts_out)
         if request_ids is not None:
             self.arguments["request_ids"] = request_ids
+        if query_start_loc is not None:
+            self.arguments["query_start_loc"] = query_start_loc
         self.plan = dsa.plan(caps, invocation=dsa.invocation_from_tensors(caps, **self.arguments))
         self.workspace = workspace
 
@@ -168,7 +214,7 @@ class PreparedMXFP4Indexer:
         register_finalizer(session, self.rebind, workspace=workspace)
 
     def _resolve_multiquery(self) -> bool:
-        if not self.has_request_ids:
+        if not (self.has_request_ids or getattr(self, "has_query_start_loc", False)):
             return False
         state = require_prepared(self.plan, "attention.dsa_indexer", self._device)
         return _state_uses_multiquery(state)
@@ -194,26 +240,39 @@ class PreparedMXFP4Indexer:
         self.token_pages = None
 
     def __call__(self, query=None, weights=None, pages=None, lengths=None, active=None, *,
-                 candidates=None, counts=None, quantized=None, request_ids=None, token_pages=None):
+                 candidates=None, counts=None, quantized=None, request_ids=None,
+                 query_start_loc=None, token_pages=None):
+        if request_ids is not None and query_start_loc is not None:
+            raise ValueError("request_ids and query_start_loc are mutually exclusive")
+        has_qstart = getattr(self, "has_query_start_loc", False)
         if self.arguments is None:
             if not self.has_request_ids and request_ids is not None:
                 raise ValueError("indexer request_ids must match the prepared contract")
+            if not has_qstart and query_start_loc is not None:
+                raise ValueError("indexer query_start_loc must match the prepared contract")
+            active_request_ids = None
+            active_query_start_loc = None
             if self.uses_multiquery:
-                if request_ids is None:
-                    raise ValueError("indexer request_ids must match the prepared contract")
-                active_pages, active_request_ids = pages, request_ids
-            elif request_ids is not None:
+                if self.has_request_ids:
+                    if request_ids is None:
+                        raise ValueError("indexer request_ids must match the prepared contract")
+                    active_pages, active_request_ids = pages, request_ids
+                else:
+                    if query_start_loc is None:
+                        raise ValueError("indexer query_start_loc must match the prepared contract")
+                    active_pages, active_query_start_loc = pages, query_start_loc
+            elif request_ids is not None or query_start_loc is not None:
                 if token_pages is not None:
-                    active_pages, active_request_ids = token_pages, None
+                    active_pages = token_pages
                 elif pages.shape[0] == 1:
-                    active_pages, active_request_ids = pages, None
+                    active_pages = pages
                 else:
                     raise ValueError(
                         "non-multiquery MXFP4 indexer requires caller-owned per-token pages "
                         "(pass token_pages or pages=token_page_table with request_ids=None)"
                     )
             else:
-                active_pages, active_request_ids = pages, None
+                active_pages = pages
             def allocate(name):
                 layout = self.layouts[name]
                 if layout is None:
@@ -228,20 +287,24 @@ class PreparedMXFP4Indexer:
             candidates_out, counts_out = allocate("candidate_output"), allocate("candidate_output_lengths")
             scratch, = (torch.empty(shape, dtype=dtype, device=query.device) for shape, dtype in self.scratch_layout)
             _select(packed, scales, weights, self.cache, active_pages, lengths, active, output, scratch,
-                    candidates, counts, candidates_out, counts_out, active_request_ids, self.plan.handle)
+                    candidates, counts, candidates_out, counts_out, active_request_ids, self.plan.handle,
+                    active_query_start_loc)
             return output if candidates_out is None else (output, candidates_out, counts_out)
         _quantize(self.query, self.packed, self.scales, self.plan.handle)
         a = self.arguments
-        if self.has_request_ids and not self.uses_multiquery:
+        if (self.has_request_ids or has_qstart) and not self.uses_multiquery:
             eager_pages = self.token_pages if self.token_pages is not None else a["page_table"]
             if eager_pages.shape[0] not in (1, self.query.shape[0]):
                 raise ValueError("non-multiquery eager MXFP4 indexer requires token_pages or broadcast page_table")
             eager_request_ids = None
+            eager_query_start_loc = None
         else:
             eager_pages = a["page_table"]
             eager_request_ids = a.get("request_ids")
+            eager_query_start_loc = a.get("query_start_loc")
         _select(self.packed, self.scales, a["query_weights"], self.cache, eager_pages,
             a["cache_lengths"], a["active_width"], self.output, self.scratch,
             a["candidate_indices"], a["candidate_lengths"], a["candidate_output"],
-            a["candidate_output_lengths"], eager_request_ids, self.plan.handle)
+            a["candidate_output_lengths"], eager_request_ids, self.plan.handle,
+            eager_query_start_loc)
         return self.output
