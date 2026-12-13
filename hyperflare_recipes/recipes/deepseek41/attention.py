@@ -786,6 +786,7 @@ class PreparedAttention:
     index_query_fused_rope = False
     index_query_dense_rope = False
     use_request_page_table = False
+    use_query_start_loc = False
     fused_mxfp8_wo = False
 
     def __init__(self, layer, weights, source, scratch, metadata, pool, rotary, *, mode,
@@ -1070,6 +1071,7 @@ class PreparedAttention:
         self.candidate_source = config.text["candidate_source_layer_id"]
         self.indexer_query_rows = indexer_query_rows_for_layer(layer, self.candidate_source)
         self.use_request_page_table = False
+        self.use_query_start_loc = False
         if "index_q" in weights:
             idx_tokens = self.shard_tokens if self.row_shard_attention else tokens
             self.index_query = QuantizedProjection(scratch.query_low[:idx_tokens], weights["index_q"],
@@ -1098,7 +1100,7 @@ class PreparedAttention:
                 not self.use_request_page_table
                 and _should_use_query_start_loc(
                     mode=mode,
-                    row_shard_attention=self.row_shard_attention,
+                    row_shard_attention=self.row_shard_attention or sharded,
                     layer=layer,
                     candidate_source=candidate_source,
                     idx_tokens=idx_tokens,
@@ -1620,13 +1622,31 @@ class PreparedAttention:
                 step = getattr(self, "indexer_query_rows", None)
                 if step is None:
                     step = indexer_query_rows_for_layer(self.layer, self.candidate_source)
+                # Bind the same multiquery contract as _run: a selector declared with request_ids or
+                # query_start_loc whose tuned state is multiquery requires that contract and the compact
+                # [requests, blocks] page table.
+                use_req_table = getattr(self, "use_request_page_table", False)
+                use_qstart_table = getattr(self, "use_query_start_loc", False)
+                multiquery = any(getattr(sel, "uses_multiquery", False) for sel in self.selectors)
+                selector_req_ids = (
+                    m.requests[:source.shape[0]].clamp(0, m.page_table.shape[0] - 1).to(torch.int32).contiguous()
+                    if use_req_table and multiquery else None
+                )
+                selector_qstart = (
+                    m.query_start_loc.to(torch.int32).contiguous() if use_qstart_table and multiquery else None
+                )
                 for ordinal, selector in enumerate(self.selectors):
                     first = ordinal * step
                     last = min(source.shape[0], first + step)
+                    use_req = use_req_table and getattr(selector, "uses_multiquery", False)
+                    use_qstart = use_qstart_table and getattr(selector, "uses_multiquery", False)
                     result = selector(index_query[first:last], index_weights[first:last],
-                        m.token_page_table[first:last], geometry.lengths[first:last], geometry.active_width,
+                        m.page_table if (use_req or use_qstart) else m.token_page_table[first:last],
+                        geometry.lengths[first:last], geometry.active_width,
                         candidates=None if self.layer <= self.candidate_source else candidates[first:last],
-                        counts=None if self.layer <= self.candidate_source else candidate_counts[first:last])
+                        counts=None if self.layer <= self.candidate_source else candidate_counts[first:last],
+                        request_ids=None if not use_req else selector_req_ids[first:last],
+                        query_start_loc=None if not use_qstart else selector_qstart)
                     if self.layer == self.candidate_source:
                         result, next_candidates, next_counts = result
                         candidate_outputs.append(next_candidates)

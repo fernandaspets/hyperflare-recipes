@@ -1139,3 +1139,98 @@ def test_should_use_query_start_loc_and_fixture_qstart_wiring(monkeypatch):
     plain_args = inputs.bind_arguments(SimpleNamespace(multiquery_dense=None, multiquery_hierarchical=None))
     assert "query_start_loc" not in plain_args
     assert plain_args["page_table"].shape == (rows, blocks)
+
+
+def test_run_prefix_binds_query_start_loc_for_multiquery_packed_prefill():
+    """The pipelined prefix path must honour the selector's declared query_start_loc contract.
+
+    A packed multi-request prefill selector declared with query_start_loc and tuned to a multiquery state raises
+    "indexer query_start_loc must match the prepared contract" if run_prefix calls it without the CSR offsets.
+    """
+    assert ds_attention.PreparedAttention.use_query_start_loc is False
+
+    tokens, num_requests, blocks = 4, 2, 16
+    calls: list[dict] = []
+
+    class _Selector:
+        cache = torch.zeros(1)
+        uses_multiquery = True
+
+        def __call__(self, iq, iw, pages, lengths, active, **kwargs):
+            calls.append(dict(pages=pages, request_ids=kwargs.get("request_ids"),
+                              query_start_loc=kwargs.get("query_start_loc")))
+            return torch.zeros((tokens, 512), dtype=torch.int32)
+
+    selector = _Selector()
+    attn = object.__new__(ds_attention.PreparedAttention)
+    attn.mode = "prefill"
+    qkv_fn = lambda src, encoded_bases=None: torch.zeros((tokens, 1792), dtype=torch.bfloat16)  # noqa: E731
+    qkv_fn.encoded_layout = None
+    attn.projections = {"qkv_a": qkv_fn}
+    attn.fused_qkv_norm_rope = False
+    attn.norm_quant = None
+    attn.query_norm = lambda x: x
+    attn.window_norm = lambda x: x
+    attn.angles = SimpleNamespace(apply=lambda wv, ang: None)
+    attn._project_q_b_with_rope = lambda *args, **kwargs: torch.zeros((tokens, 4, 4))
+    attn._project_index_q_with_rope = lambda *args: torch.zeros((tokens, 32, 128))
+    attn.index_weight = lambda source: torch.ones((tokens, 32))
+    attn.window_writer = lambda wv, slots, cache=None: None
+    attn.ratio = 2
+    attn.layer = 2
+    attn.candidate_source = 20
+    attn.global_kv = lambda src, sel0, m, geom, angles=None: "records"
+    attn.selectors = [selector]
+
+    page_table = torch.arange(num_requests * blocks, dtype=torch.int32).view(num_requests, blocks)
+    token_page_table = torch.arange(tokens * blocks, dtype=torch.int32).view(tokens, blocks)
+    metadata = SimpleNamespace(
+        page_table=page_table,
+        token_page_table=token_page_table,
+        requests=torch.tensor([0, -1, 1, 99], dtype=torch.int64),
+        query_start_loc=torch.tensor([0, 2, 4], dtype=torch.int64),
+    )
+    geometry = SimpleNamespace(lengths=torch.full((tokens,), 640, dtype=torch.int32),
+                               active_width=torch.tensor([640], dtype=torch.int32))
+    indices = SimpleNamespace(
+        angles={(False, 0): torch.zeros((tokens, 64)), (True, 0): torch.zeros((tokens, 64)),
+                (True, 2): torch.zeros((tokens, 64))},
+        window_slots=torch.arange(tokens, dtype=torch.int64),
+        compressed=lambda ratio: geometry,
+    )
+
+    def run():
+        calls.clear()
+        attn.run_prefix(torch.zeros((tokens, 16), dtype=torch.bfloat16), metadata, (None, None, None),
+                        indices=indices, window_cache=torch.empty(0))
+        assert len(calls) == 1
+        return calls[0]
+
+    # Unconfigured PreparedAttention defaults to per-token pages without CSR offsets or request_ids.
+    call = run()
+    torch.testing.assert_close(call["pages"], token_page_table, rtol=0, atol=0)
+    assert call["query_start_loc"] is None and call["request_ids"] is None
+
+    # Declared query_start_loc + multiquery state: compact [requests, blocks] table and int32 CSR offsets.
+    attn.use_query_start_loc = True
+    call = run()
+    assert call["pages"] is page_table
+    assert call["request_ids"] is None
+    assert call["query_start_loc"].dtype == torch.int32 and call["query_start_loc"].is_contiguous()
+    assert call["query_start_loc"].tolist() == [0, 2, 4]
+
+    # Non-multiquery tuned state: per-token pages without CSR offsets or request_ids.
+    selector.uses_multiquery = False
+    call = run()
+    torch.testing.assert_close(call["pages"], token_page_table, rtol=0, atol=0)
+    assert call["query_start_loc"] is None and call["request_ids"] is None
+
+    # Declared request_ids (verify/draft) + multiquery state: compact table and clamped int32 request_ids.
+    selector.uses_multiquery = True
+    attn.use_query_start_loc = False
+    attn.use_request_page_table = True
+    call = run()
+    assert call["pages"] is page_table
+    assert call["query_start_loc"] is None
+    assert call["request_ids"].dtype == torch.int32 and call["request_ids"].is_contiguous()
+    assert call["request_ids"].tolist() == [0, 0, 1, 1]
