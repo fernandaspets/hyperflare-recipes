@@ -206,3 +206,99 @@ def test_prepared_routed_experts_rejects_integrated_fused_ep_router():
             name="test.experts",
             router=SimpleNamespace(ep_local_fused=True),
         )
+
+
+def test_ep_local_capability_probes_cache_per_callable_and_respect_monkeypatch(monkeypatch):
+    import inspect
+
+    from hyperflare_recipes.components import moe as moe_mod
+
+    real_signature = inspect.signature
+    calls: list[object] = []
+
+    def _counting_signature(obj, *args, **kwargs):
+        calls.append(obj)
+        return real_signature(obj, *args, **kwargs)
+
+    def _route_without(num_tokens):
+        return num_tokens
+
+    def _route_with(num_tokens, ep_world_size=1):
+        return num_tokens, ep_world_size
+
+    def _exec_without(max_tokens):
+        return max_tokens
+
+    def _exec_with(max_tokens, ep_local_world_size=1):
+        return max_tokens, ep_local_world_size
+
+    class _UnhashableCallable:
+        __hash__ = None
+
+        def __call__(self, max_tokens, ep_local_world_size=1):
+            return max_tokens, ep_local_world_size
+
+    monkeypatch.setattr(moe_mod.inspect, "signature", _counting_signature)
+
+    monkeypatch.setattr(moe_mod.fused_moe, "RouteTopKInvocation", _route_without)
+    assert [moe_mod.supports_route_topk_ep_local() for _ in range(3)] == [False, False, False]
+    assert calls.count(_route_without) == 1
+
+    monkeypatch.setattr(moe_mod.fused_moe, "RouteTopKInvocation", _route_with)
+    assert [moe_mod.supports_route_topk_ep_local() for _ in range(3)] == [True, True, True]
+    assert calls.count(_route_with) == 1
+
+    monkeypatch.setattr(moe_mod.fused_moe, "ExecutionCapacity", _exec_without)
+    assert [moe_mod.supports_execution_ep_local() for _ in range(3)] == [False, False, False]
+    assert calls.count(_exec_without) == 1
+
+    monkeypatch.setattr(moe_mod.fused_moe, "ExecutionCapacity", _exec_with)
+    assert [moe_mod.supports_execution_ep_local() for _ in range(3)] == [True, True, True]
+    assert calls.count(_exec_with) == 1
+
+    unhashable = _UnhashableCallable()
+    monkeypatch.setattr(moe_mod.fused_moe, "ExecutionCapacity", unhashable)
+    assert moe_mod.supports_execution_ep_local() is True
+
+
+def test_prepared_routed_experts_strips_default_and_rejects_bool_ep_local_kwargs(monkeypatch):
+    from hyperflare_recipes.components import moe_sm103, tiered_moe_offload
+
+    seen: list[tuple[str, dict]] = []
+
+    def _fake_sm103(source, experts, *args, **kwargs):
+        seen.append(("sm103", kwargs))
+        return "sm103-ok"
+
+    def _fake_tiered(source, experts, *args, **kwargs):
+        seen.append(("tiered", kwargs))
+        return "tiered-ok"
+
+    monkeypatch.setattr(moe_sm103, "Sm103RoutedExperts", _fake_sm103)
+    monkeypatch.setattr(
+        tiered_moe_offload.PreparedTieredRoutedExperts,
+        "from_offloaded_scales",
+        staticmethod(_fake_tiered),
+    )
+
+    for backend_cls, tag, label in (
+        (moe_sm103.Sm103Experts, "sm103", "Sm103RoutedExperts"),
+        (tiered_moe_offload.OffloadedLayerScales, "tiered", "PreparedTieredRoutedExperts"),
+        (tiered_moe_offload.OffloadedTrellisLayer, "tiered", "PreparedTieredRoutedExperts"),
+    ):
+        fake_experts = object.__new__(backend_cls)
+        if backend_cls is not moe_sm103.Sm103Experts:
+            object.__setattr__(fake_experts, "_is_offloaded_layer_scales", True)
+        seen.clear()
+        result = PreparedRoutedExperts(
+            None,
+            fake_experts,
+            ep_local_world_size=1,
+            ep_expert_layout="contiguous",
+            extra="keep",
+        )
+        assert result == f"{tag}-ok"
+        assert seen == [(tag, {"extra": "keep"})]
+        for bad_world in (4, True, 0):
+            with pytest.raises(ValueError, match=label):
+                PreparedRoutedExperts(None, fake_experts, ep_local_world_size=bad_world)
