@@ -427,6 +427,65 @@ def _unpack_ffn_gathered(packed_full: torch.Tensor, *, hidden: int, top_k: int):
     return full_vals, full_srows, full_smma, route_ids, route_weights
 
 
+def _canonical_device(device) -> torch.device:
+    resolved = torch.device(device)
+    if resolved.type == "cuda" and resolved.index is None:
+        resolved = torch.device("cuda", torch.cuda.current_device())
+    return resolved
+
+
+def _suffix_output_scratch(examples, capacity: int, output_world: int, device):
+    """Allocate or reuse suffix-packed decoder scratch without Engram or logits."""
+    if examples is None:
+        return Scratch.allocate(
+            capacity, 0, output_world, device,
+            local_logits_rows=0, full_logits_rows=0, include_engram=False,
+        )
+    output_device = _canonical_device(device)
+    output_key = ("decoder.output_scratch", capacity, output_world, output_device)
+    if output_key not in examples:
+        # Keep suffix declaration tensors in a dedicated sub-dict so different suffix
+        # capacities share backing storage without ever aliasing encoder scratch.
+        output_examples = examples.setdefault(
+            ("decoder.output_scratch_examples", output_world, output_device), {}
+        )
+        examples[output_key] = Scratch.allocate(
+            capacity, 0, output_world, output_device,
+            local_logits_rows=0, full_logits_rows=0,
+            examples=output_examples, include_engram=False,
+        )
+    return examples[output_key]
+
+
+def _boundary_suffix_gather_tensors(examples, suffix_rows: int, world_size: int, device):
+    """Allocate or reuse DMA row-shard suffix gather buffers at `suffix_rows`."""
+    suffix_in = declaration_tensor(
+        examples, "row_shard.boundary_suffix_in", (suffix_rows, 25648), torch.bfloat16, device
+    )
+    suffix_out = declaration_tensor(
+        examples, "row_shard.boundary_suffix_out", (world_size * suffix_rows, 25648), torch.bfloat16, device
+    )
+    return suffix_in, suffix_out
+
+
+def _decoder_auxiliary_tensor(examples, shape, dtype, output_world: int, device):
+    """Allocate or reuse a planning-only decoder auxiliary declaration tensor.
+
+    `PreparedDecoder.auxiliary` is consumed only for shape/dtype/device planning
+    (`components/paged_generation.py`, `components/dspark.py`), while runtime auxiliary
+    tensors are created in `__call__`. Keeping declarations in a per-`(output_world,
+    device)` sub-dict prevents Wide and Narrow graphs from aliasing one backing, and
+    zeroing returned views preserves pre-reuse zero initialization.
+    """
+    if 0 in shape or examples is None:
+        return torch.zeros(shape, dtype=dtype, device=device)
+    aux_device = _canonical_device(device)
+    aux_examples = examples.setdefault(("decoder.auxiliary_examples", output_world, aux_device), {})
+    tensor = declaration_tensor(aux_examples, "decoder.auxiliary", shape, dtype, aux_device)
+    tensor.zero_()
+    return tensor
+
+
 class PreparedDecoderBoundary:
     """Produce complete global KV, then optionally gather the decoder's bounded replay rows."""
 
@@ -478,9 +537,9 @@ class PreparedDecoderBoundary:
                     name=name + ".boundary_norm_gather.1").functional(session=session)
             if packing is not None:
                 suffix_rows = getattr(packing, "capacity", 128)
-                suffix_in = declaration_tensor(examples, "row_shard.boundary_suffix_in", (suffix_rows, 25648), torch.bfloat16, dev)
-                suffix_out = declaration_tensor(examples, "row_shard.boundary_suffix_out",
-                                                (shard.world_size * suffix_rows, 25648), torch.bfloat16, dev)
+                suffix_in, suffix_out = _boundary_suffix_gather_tensors(
+                    examples, suffix_rows, shard.world_size, dev
+                )
                 self.suffix_gather = PreparedChunkedGatherShards(
                     suffix_in, suffix_out, runtime=runtime, session=session, coordinator=coordinator,
                     name=name + ".boundary_suffix_gather", examples=examples).functional(session=session)
@@ -3188,26 +3247,10 @@ class PreparedDecoder:
         # self.scratch exclusively, so output_scratch needs neither EngramScratch nor logits.
         if self.packing is None:
             self.output_scratch = scratch
-        elif examples is None:
-            self.output_scratch = Scratch.allocate(
-                self.packing.capacity, 0, output_world, scratch.embedding.device,
-                local_logits_rows=0, full_logits_rows=0, include_engram=False)
         else:
-            output_device = torch.device(scratch.embedding.device)
-            if output_device.type == "cuda" and output_device.index is None:
-                output_device = torch.device("cuda", torch.cuda.current_device())
-            output_key = ("decoder.output_scratch", self.packing.capacity, output_world, output_device)
-            if output_key not in examples:
-                # Keep suffix declaration tensors in a dedicated sub-dict so different suffix
-                # capacities share backing storage without ever aliasing encoder scratch.
-                output_examples = examples.setdefault(
-                    ("decoder.output_scratch_examples", output_world, output_device), {}
-                )
-                examples[output_key] = Scratch.allocate(
-                    self.packing.capacity, 0, output_world, output_device,
-                    local_logits_rows=0, full_logits_rows=0,
-                    examples=output_examples, include_engram=False)
-            self.output_scratch = examples[output_key]
+            self.output_scratch = _suffix_output_scratch(
+                examples, self.packing.capacity, output_world, scratch.embedding.device
+            )
         if suffix_runtime is not None and not _runtime_accepts(suffix_runtime, self.output_scratch.attention.output):
             suffix_runtime = None
         self.dfly2_indices = (not self.encoder_only and weights.draft is not None
@@ -3220,11 +3263,8 @@ class PreparedDecoder:
             self.auxiliary_shape = (self.output_metadata.token_ids.numel(), len(self.index_capture_layers),
                                     weights.config.draft.index_topk)
             self.auxiliary_dtype = torch.int32
-            self.auxiliary = (
-                torch.zeros(self.auxiliary_shape, dtype=torch.int32, device=metadata.positions.device)
-                if 0 in self.auxiliary_shape else
-                declaration_tensor(examples, "decoder.auxiliary", self.auxiliary_shape,
-                                   torch.int32, metadata.positions.device)
+            self.auxiliary = _decoder_auxiliary_tensor(
+                examples, self.auxiliary_shape, torch.int32, output_world, metadata.positions.device
             )
         else:
             self.index_capture_layers = ()
@@ -3235,13 +3275,9 @@ class PreparedDecoder:
             self.auxiliary_dtype = torch.bfloat16
             if self.encoder_only:
                 self.auxiliary = None
-            elif 0 in self.auxiliary_shape:
-                self.auxiliary = torch.zeros(self.auxiliary_shape, dtype=torch.bfloat16,
-                                             device=metadata.positions.device)
             else:
-                self.auxiliary = declaration_tensor(
-                    examples, "decoder.auxiliary", self.auxiliary_shape,
-                    torch.bfloat16, metadata.positions.device,
+                self.auxiliary = _decoder_auxiliary_tensor(
+                    examples, self.auxiliary_shape, torch.bfloat16, output_world, metadata.positions.device
                 )
         self.safe_tokens = torch.zeros_like(metadata.token_ids) if self.vision is not None else metadata.token_ids
         self.embedding = PreparedEmbedding(weights.embedding, self.safe_tokens, scratch.embedding,
