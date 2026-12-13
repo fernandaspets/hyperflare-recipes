@@ -26,7 +26,7 @@ Diagnostic only: ``GraphExecutor`` submits identical per-rank diagnostic steps a
 does not measure production HTTP serving throughput.
 
 Run both scopes across four GPUs with one command:
-python -m qualify.deepseek41_dp_ep --gpus 0,1,2,3 --dp-ep --max-concurrency-per-rank 64 --output /tmp/deepseek41-dp-ep.json
+python -m qualify.deepseek41_dp_ep --gpus 0,1,2,3 --dp-ep --max-concurrency-per-rank 64 --max-hidden-rel-l2 <bound> --min-hidden-cosine <bound> --output /tmp/deepseek41-dp-ep.json
 """
 
 from __future__ import annotations
@@ -67,6 +67,7 @@ CODEC_PARITY_TOLERANCES: MappingProxyType[tuple[str, str], tuple[float, float]] 
 _SHARED_SCALE = 0.25
 _INACTIVE_INPUT_FILL = 64.0
 _INACTIVE_ADDEND_FILL = 7.5
+DEEPSEEK41_CHAT_TEMPLATE_PATH = Path(__file__).resolve().parent / "assets" / "deepseek41_chat_template.jinja"
 _WRAPPER_VALUE_FLAGS = frozenset({
     "--gpus",
     "--output",
@@ -475,7 +476,12 @@ def make_local_expert_fn(
     index_tensor = torch.tensor(global_ids, dtype=torch.long, device=device)
     local_gains = gains.index_select(0, index_tensor).contiguous()
 
-    def _run(vals, ids, weights, a_scales=None):
+    def _run(vals, ids, weights, a_scales=None, live_tokens=None):
+        # PreparedLayer._run_dp_ep_ffn forwards live_tokens=ep_valid_tokens when MXFP8 scales
+        # are active so production MoE skips padded rows. This deterministic stub evaluates
+        # every row (inactive rows have ids == -1 and zero scale) without host synchronization
+        # inside CUDA graph capture.
+        del live_tokens
         if a_scales is not None:
             # EpAllToAll unpacks row-major block-32 UE8M0 scale bytes alongside float8_e4m3fn values.
             scales = (a_scales.to(torch.int32) << 23).view(torch.float32)
@@ -743,6 +749,42 @@ def _capture_on_stream(fn, *, device, stream, group):
     return graph
 
 
+def _load_combine_inputs(
+    x_single,
+    ids_single,
+    w_single,
+    add_buf,
+    live_buf,
+    nan_out,
+    x_cpu,
+    ids_cpu,
+    w_cpu,
+    live_r: int,
+) -> None:
+    """Populate pre-allocated combine replay buffers in place without temporary allocations."""
+    import torch
+
+    x_single.copy_(x_cpu)
+    ids_single.copy_(ids_cpu)
+    w_single.copy_(w_cpu)
+    add_buf.fill_(_INACTIVE_ADDEND_FILL)
+    if live_r > 0:
+        # In place: a temporary `(x_single[:live_r] * _SHARED_SCALE).to(...)` bumps CUDA
+        # allocator counters inside `_replay_and_reset`'s allocator-stability window.
+        torch.mul(x_single[:live_r], _SHARED_SCALE, out=add_buf[:live_r])
+    live_buf.fill_(live_r)
+    nan_out.fill_(float("nan"))
+
+
+def load_deepseek41_chat_template(metadata_path: Path | None = None) -> str:
+    """Load the DeepSeek V4.1 qualification chat template from checkpoint metadata or vendored asset."""
+    if metadata_path is not None:
+        checkpoint_template = Path(metadata_path) / "chat_template.jinja"
+        if checkpoint_template.is_file():
+            return checkpoint_template.read_text(encoding="utf-8")
+    return DEEPSEEK41_CHAT_TEMPLATE_PATH.read_text(encoding="utf-8")
+
+
 def _run_ep_ops_worker(rank: int, rendezvous: str, spec: EpOpsSpec, result_queue: Any) -> None:
     os.environ["GLOO_SOCKET_IFNAME"] = "lo"
     import torch
@@ -972,7 +1014,7 @@ def _run_ep_ops_worker(rank: int, rendezvous: str, spec: EpOpsSpec, result_queue
         combine_reports: dict[str, Any] = {}
         for variant, has_addend, epoch_base in (("no_addend", False, 70), ("with_addend", True, 90)):
             live_buf.fill_(spec.strip_cap)
-            add_buf.copy_((x_single * _SHARED_SCALE).to(x_single.dtype))
+            torch.mul(x_single, _SHARED_SCALE, out=add_buf)
             nan_out.zero_()
             add_arg = add_buf if has_addend else None
 
@@ -988,14 +1030,18 @@ def _run_ep_ops_worker(rank: int, rendezvous: str, spec: EpOpsSpec, result_queue
             graphs.append(combine_graph)
 
             def _load_combine(x_cpu, ids_cpu, w_cpu, live_r):
-                x_single.copy_(x_cpu)
-                ids_single.copy_(ids_cpu)
-                w_single.copy_(w_cpu)
-                add_buf.fill_(_INACTIVE_ADDEND_FILL)
-                if live_r > 0:
-                    add_buf[:live_r].copy_((x_single[:live_r] * _SHARED_SCALE).to(x_single.dtype))
-                live_buf.fill_(live_r)
-                nan_out.fill_(float("nan"))
+                _load_combine_inputs(
+                    x_single,
+                    ids_single,
+                    w_single,
+                    add_buf,
+                    live_buf,
+                    nan_out,
+                    x_cpu,
+                    ids_cpu,
+                    w_cpu,
+                    live_r,
+                )
 
             combine_reports[variant] = _replay_and_reset(
                 combine_graph, f"combine_nan_prefill_{variant}", _load_combine, lambda: nan_out, single_schedule,
@@ -1564,11 +1610,11 @@ def _load_prompts(snapshot: Path, requests_path: Path | None, *, long_prompt_tok
     from tokenizers import Tokenizer
     from transformers.utils.chat_template_utils import _compile_jinja_template
 
-    from hyperflare_recipes.recipes.deepseek41 import bootstrap
     from qualify.deepseek41_split import PROMPTS
 
-    tokenizer = Tokenizer.from_file(str(inspect_indexed_checkpoint(snapshot).metadata_path / "tokenizer.json"))
-    template = Path(bootstrap.__file__).with_name("assets").joinpath("chat_template.jinja").read_text()
+    metadata_path = inspect_indexed_checkpoint(snapshot).metadata_path
+    tokenizer = Tokenizer.from_file(str(metadata_path / "tokenizer.json"))
+    template = load_deepseek41_chat_template(metadata_path)
     render = _compile_jinja_template(template)
     if requests_path is not None:
         requests = json.loads(requests_path.read_text())

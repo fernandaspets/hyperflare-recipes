@@ -2723,7 +2723,7 @@ def create_ep_all_to_all_runtime(
     dispatch_codec: str = "mxfp8",
     combine_codec: str = "bf16",
     expert_layout: str = "interleaved",
-    num_banks: int,
+    num_banks: int = 2,
     ipc=None,
 ):
     """Create a zero-sync SM120 PCIe EP All-to-All runtime for DP-Attn + EP-MoE."""

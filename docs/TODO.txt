@@ -532,9 +532,9 @@
     single-host SM120 export passes `tests/server/test_inkling2.py`.
 
 [ ] Complete locked-environment qualification for DeepSeek V4.1 `--dp-ep`
-    (DP-Attention + EP-MoE): advance `pyproject.toml`/`uv.lock` once
-    `local-inference-lab/flashinfer#275` (`b12x.comm.pcie.EpAllToAll`),
-    `NVIDIA/hyperflare-inference#857`, and companion Helios DP-EP contract and
+    (DP-Attention + EP-MoE): verify against `pyproject.toml` once
+    `local-inference-lab/flashinfer#275` (`b12x.comm.pcie.EpAllToAll`)
+    and companion Helios DP-EP contract and
     native serving support land on upstream `main`, expose a public
     `dispatch_buffers()` accessor on `PCIeEpAllToAll` to retire private `_ep_*`
     zero-copy attribute reads in `PreparedEpAllToAll` (wrapper-synthesized

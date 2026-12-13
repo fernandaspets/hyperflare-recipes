@@ -703,9 +703,8 @@ class DeepSeek41Parameters(RecipeParameters):
                 ParameterScope.DEPLOYMENT,
                 self.effective_ep_max_local_tokens(self._effective_world_size(context)),
             ),
+            ("ep_hetero_recv_tokens", ParameterScope.DEPLOYMENT, self.ep_hetero_recv_tokens),
         ]
-        if self.ep_hetero_recv_tokens > 0:
-            entries.append(("ep_hetero_recv_tokens", ParameterScope.DEPLOYMENT, self.ep_hetero_recv_tokens))
         return tuple(entries)
 
     def manifest_parameters(self, context: ParameterContext) -> list[tuple[str, ParameterScope, Any]]:

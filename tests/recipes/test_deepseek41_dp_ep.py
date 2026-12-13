@@ -104,7 +104,7 @@ def test_dp_ep_parameters_defaults_validation_and_serialization(monkeypatch):
     assert manifest_no_hetero["dp_ep"] == (ParameterScope.DEPLOYMENT, True)
     assert manifest_no_hetero["ep_combine_codec"] == (ParameterScope.COMBINE, "bf16")
     assert manifest_no_hetero["ep_max_local_tokens"] == (ParameterScope.DEPLOYMENT, EP_MAX_LOCAL_TOKENS)
-    assert "ep_hetero_recv_tokens" not in manifest_no_hetero
+    assert manifest_no_hetero["ep_hetero_recv_tokens"] == (ParameterScope.DEPLOYMENT, 0)
 
     enabled.validate(ctx)
     with pytest.raises(UsageError, match="--dp-ep is not supported at world size 3"):
@@ -2355,7 +2355,7 @@ def test_run_dp_ep_ffn_requires_preallocated_ep_tail_live():
         )
 
 
-def test_create_ep_all_to_all_runtime_requires_explicit_num_banks():
+def test_create_ep_all_to_all_runtime_defaults_num_banks_and_forwards_explicit():
     from b12x.comm import pcie
 
     seen: list[int] = []
@@ -2365,15 +2365,6 @@ def test_create_ep_all_to_all_runtime_requires_explicit_num_banks():
         return kwargs
 
     with patch.object(pcie, "EpAllToAll", _fake_ep, create=True):
-        with pytest.raises(TypeError, match="num_banks"):
-            create_ep_all_to_all_runtime(
-                None,
-                torch.device("cpu"),
-                max_local_tokens=64,
-                hidden_size=5120,
-                local_experts=96,
-                topk=6,
-            )
         create_ep_all_to_all_runtime(
             None,
             torch.device("cpu"),
@@ -2381,6 +2372,14 @@ def test_create_ep_all_to_all_runtime_requires_explicit_num_banks():
             hidden_size=5120,
             local_experts=96,
             topk=6,
-            num_banks=EP_NUM_BANKS,
         )
-    assert seen == [EP_NUM_BANKS]
+        create_ep_all_to_all_runtime(
+            None,
+            torch.device("cpu"),
+            max_local_tokens=64,
+            hidden_size=5120,
+            local_experts=96,
+            topk=6,
+            num_banks=EP_NUM_BANKS + 1,
+        )
+    assert seen == [EP_NUM_BANKS, EP_NUM_BANKS + 1]
