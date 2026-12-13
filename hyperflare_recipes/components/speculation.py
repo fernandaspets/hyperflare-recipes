@@ -15,7 +15,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import torch
-from torch._subclasses.fake_tensor import is_fake as _is_fake_tensor
 from torch.fx.experimental.proxy_tensor import get_proxy_mode
 import triton
 import triton.language as tl
@@ -40,6 +39,33 @@ from ignition.components.sampling import (
 from ignition.components.sampling import DeviceRequestState
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.scratch import bind_scratch
+
+try:
+    from torch._subclasses import fake_tensor as _fake_tensor_mod
+except ImportError:  # pragma: no cover - defensive fallback across PyTorch versions
+    _fake_tensor_mod = None
+
+
+def _is_trace_or_fake_tensor(tensor: torch.Tensor) -> bool:
+    """Return True for fake, functional, or proxy tensors without real storage addresses.
+
+    Used only to skip the eager CPU ``data_ptr()`` aliasing check during tracing or
+    symbolic dry runs; eager CPU execution enforces the aliasing check unconditionally.
+    """
+    if get_proxy_mode() is not None:
+        return True
+    is_functional = getattr(torch, "_is_functional_tensor", None)
+    if callable(is_functional) and is_functional(tensor):
+        return True
+    if _fake_tensor_mod is not None:
+        is_fake = getattr(_fake_tensor_mod, "is_fake", None)
+        if callable(is_fake):
+            return bool(is_fake(tensor))
+        fake_cls = getattr(_fake_tensor_mod, "FakeTensor", None)
+        if fake_cls is not None and isinstance(tensor, fake_cls):
+            return True
+    return False
+
 
 INVALID_SPECULATION = 6
 TARGET_RNG_DOMAIN = 0x4D54505F56455249
@@ -2437,12 +2463,14 @@ class PreparedStochasticVerification:
                     raise RuntimeError(
                         "block-scaled draft probability reconstruction must produce a contiguous tensor"
                     )
+                # Skip data_ptr() for meta/fake/functional tensors (no distinct physical
+                # storage during tracing; eager CPU execution always enforces non-aliasing).
                 if (
                     reconstructed.numel() > 0
                     and reconstructed.device.type != "meta"
                     and draft_probs.device.type != "meta"
-                    and not _is_fake_tensor(reconstructed)
-                    and not _is_fake_tensor(draft_probs)
+                    and not _is_trace_or_fake_tensor(reconstructed)
+                    and not _is_trace_or_fake_tensor(draft_probs)
                     and reconstructed.data_ptr() == draft_probs.data_ptr()
                 ):
                     raise RuntimeError(

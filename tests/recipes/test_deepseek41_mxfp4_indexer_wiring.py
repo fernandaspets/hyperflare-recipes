@@ -383,6 +383,9 @@ def test_mxfp4_indexer_fixture_pins_shipped_96mib_interleaved_budget():
     assert single_cache.stride() == (slab_stride, 1)
     assert single_cache.untyped_storage().nbytes() <= expected_bytes
     assert int(single_pt.min()) == 0 and int(single_pt.max()) == expected_pages - 1
+    # Release the ~96 MiB single-request pool before allocating the multi-request pool
+    # so peak CPU CI memory stays bounded to one shipped cache budget at a time.
+    del single_orig, single_inputs, single_cache, single_pt
 
     multi_orig = {**base_orig, "request_ids": torch.full((rows,), -1, dtype=torch.int32)}
     multi_inputs = mxfp4_fixture.Inputs(fake_state, multi_orig)

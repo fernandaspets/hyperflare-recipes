@@ -255,3 +255,25 @@ def test_interleaved_kv_pages_parameter_manifest_and_validation():
             kernel_cache="/tmp/sm103-cache",
             sm103=sm103_cfg,
         )
+
+
+def test_assemble_reference_prepared_model_rejects_interleaved_kv_pages_early():
+    from types import SimpleNamespace
+    from hyperflare_recipes.recipes.deepseek41.bootstrap import _assemble_reference_prepared_model
+
+    # Fails immediately before touching CUDA, model, or preparation storage when
+    # a mutated or programmatic config passes interleaved_kv_pages=True.
+    with pytest.raises(ValueError, match="reference SM103 preparation does not support --interleaved-kv-pages"):
+        _assemble_reference_prepared_model(
+            model=None,
+            config=SimpleNamespace(interleaved_kv_pages=True),
+            metadata_path=None,
+            snapshot_name="",
+            identity="",
+            session=None,
+            core_storage=None,
+            sequence=None,
+            frame=None,
+            weights_bytes=0,
+            tier_bytes=0,
+        )

@@ -167,14 +167,28 @@ def test_stochastic_verification_cpu_block_scaled_guard_handles_meta_fake_and_al
     meta_out = meta_ver()
     assert meta_out.valid.device.type == "meta"
 
-    # 2. FakeTensorMode dry run must neither warn on data_ptr() nor raise.
+    # 2. FakeTensorMode dry run must neither warn on data_ptr() nor raise
+    # (both with torch._subclasses.fake_tensor.is_fake and with FakeTensor fallback).
     with FakeTensorMode():
         fake_ver = _build_verification("cpu")
         fake_ver._prepared = True
         fake_out = fake_ver()
         assert fake_out.valid.shape == (batch,)
 
-    # 3. Forced aliasing raises RuntimeError (not stripped under python -O).
+    from types import SimpleNamespace
+    from torch._subclasses.fake_tensor import FakeTensor
+
+    monkeypatch.setattr(speculation_mod, "_fake_tensor_mod", SimpleNamespace(FakeTensor=FakeTensor))
+    with FakeTensorMode():
+        fallback_ver = _build_verification("cpu")
+        fallback_ver._prepared = True
+        fallback_out = fallback_ver()
+        assert fallback_out.valid.shape == (batch,)
+
+    # 3. Real eager CPU tensors are not skipped and forced aliasing raises RuntimeError
+    # (not stripped under python -O).
+    assert not speculation_mod._is_trace_or_fake_tensor(torch.zeros((1,), dtype=torch.float32))
+
     class _AliasingTensor(torch.Tensor):
         def to(self, *args, **kwargs):
             return self
