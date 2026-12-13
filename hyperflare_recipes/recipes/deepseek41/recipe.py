@@ -167,6 +167,20 @@ class DeepSeek41Parameters(RecipeParameters):
         status_label=lambda v: None if v == "fused" else f"speculative schedule ({v})",
         in_dict=False,
     )
+    split_speculative_drafts: int = param(
+        0,
+        flag="--split-speculative-drafts",
+        group="advanced options",
+        metavar="N",
+        value_type=int,
+        scope=ParameterScope.COMBINE,
+        requires_speculation=True,
+        default_label="full draft depth",
+        help="export split packed speculative graphs with a uniform shallow draft depth N"
+             " (logical width N+1); 0 retains the configured full draft depth",
+        status_label=lambda v: f"split speculative drafts ({v})" if v else None,
+        in_dict=False,
+    )
     packed_grammar_mask: bool = param(
         False,
         flag="--packed-grammar-mask",
@@ -359,7 +373,23 @@ class DeepSeek41Parameters(RecipeParameters):
             and getattr(context, "command", None) == "export"
         )
 
+    def _split_speculative_drafts_error(self) -> str | None:
+        if type(self.split_speculative_drafts) is not int or self.split_speculative_drafts < 0:
+            return "--split-speculative-drafts must be a non-negative integer"
+        configured = 0 if self.speculation is None else self.speculation.draft_tokens
+        if self.split_speculative_drafts > configured:
+            return (
+                f"--split-speculative-drafts ({self.split_speculative_drafts}) cannot exceed"
+                f" configured draft_tokens ({configured})"
+            )
+        if self.split_speculative_drafts and self.speculative_schedule == "fused":
+            return "--split-speculative-drafts requires --speculative-schedule split or both"
+        return None
+
     def __post_init__(self):
+        split_drafts_error = self._split_speculative_drafts_error()
+        if split_drafts_error is not None:
+            raise ValueError(split_drafts_error)
         if type(self.row_shard_prefill) is not bool:
             raise TypeError("row_shard_prefill must be a boolean")
         if type(self.row_shard_attention) is not bool:
@@ -567,6 +597,9 @@ class DeepSeek41Parameters(RecipeParameters):
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
+        split_drafts_error = self._split_speculative_drafts_error()
+        if split_drafts_error is not None:
+            raise UsageError(split_drafts_error)
         if self.dp_ep:
             if "--max-concurrency" in context.explicit_flags:
                 raise UsageError(self._DP_EP_CONCURRENCY_ERROR)
@@ -821,6 +854,7 @@ class DeepSeek41Parameters(RecipeParameters):
                 max_concurrency=self.max_concurrency,
                 widths=self.speculation.widths,
                 draft_tokens=self.speculation.draft_tokens,
+                split_draft_tokens=self.split_speculative_drafts,
                 token_capacity=self.speculation.effective_token_capacity(self.max_concurrency),
                 graph_budget=self.speculation.effective_graph_budget(self.max_concurrency),
                 speculative_schedule=self.speculative_schedule,
@@ -912,6 +946,8 @@ class DeepSeek41Parameters(RecipeParameters):
             entries = [item for item in entries if item[0] != "speculation.vocabulary_parallel_sampling"]
         if self.speculative_schedule == "fused":
             entries = [item for item in entries if item[0] != "speculative_schedule"]
+        if not self.split_speculative_drafts:
+            entries = [item for item in entries if item[0] != "split_speculative_drafts"]
         if not self.packed_grammar_mask:
             entries = [item for item in entries if item[0] != "packed_grammar_mask"]
         entries.extend(self._active_dp_ep_parameters(context))
@@ -961,6 +997,8 @@ class DeepSeek41Parameters(RecipeParameters):
             }
         if self.speculative_schedule != "fused":
             result["speculative_schedule"] = self.speculative_schedule
+        if self.split_speculative_drafts:
+            result["split_speculative_drafts"] = self.split_speculative_drafts
         if self.packed_grammar_mask:
             result["packed_grammar_mask"] = True
         for key, _, value in self._active_dp_ep_parameters(context):
