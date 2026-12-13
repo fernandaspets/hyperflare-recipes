@@ -17,7 +17,7 @@ pytestmark = pytest.mark.skipif(os.environ.get("FLARE_RUN_CUDA_TESTS") != "1",
     reason="requires an explicitly assigned CUDA device")
 
 
-def _fixture(batch, width, dtype, *, vocab=10000, offset=0, prefix_masks=False):
+def _fixture(batch, width, dtype, *, vocab=10000, offset=0, prefix_masks=False, packed_grammar_mask=False):
     generator = torch.Generator().manual_seed(932 + batch * 10 + width)
     capacity = max(4, batch)
     state = DeviceRequestState.allocate("cuda:0", vocab_size=vocab, capacity=capacity)
@@ -39,7 +39,17 @@ def _fixture(batch, width, dtype, *, vocab=10000, offset=0, prefix_masks=False):
     logits = torch.randn((batch, width, vocab), generator=generator).to(dtype).cuda()
     masks = state.grammar_mask[:, None].expand(-1, 8, -1).clone() if prefix_masks else None
     counts = torch.full((capacity,), 2, dtype=torch.int32, device="cuda:0") if prefix_masks else None
-    options = dict(prefix_offset=offset, grammar_masks=masks, grammar_mask_count=counts)
+    packed_mask = (
+        torch.full((batch, max(8, width + offset), (vocab + 31) // 32), -1, dtype=torch.int32, device="cuda:0")
+        if packed_grammar_mask
+        else None
+    )
+    options = dict(
+        prefix_offset=offset,
+        grammar_masks=masks,
+        grammar_mask_count=counts,
+        packed_grammar_mask=packed_mask,
+    )
     reference = UnfusedSpeculativeDistributions(logits, state, slots, epochs, live, candidates, **options)
     candidate = PreparedSpeculativeDistributions(logits, state, slots, epochs, live, candidates, **options)
     return reference, candidate
@@ -369,3 +379,29 @@ def test_conditional_score_request_and_width_boundaries(batch, width):
     reference, candidate = _fixture(batch, width, dtype, vocab=256,
         offset=1 if width == 7 else 0, prefix_masks=width == 8)
     _check_scores(reference, candidate)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("offset", [0, 1])
+def test_conditional_score_packed_grammar_mask_disjoint_transitions(dtype, offset):
+    reference, candidate = _fixture(
+        4, 4, dtype, vocab=256, offset=offset, packed_grammar_mask=True,
+    )
+    candidate.candidates.fill_(7)
+    candidate.slots.copy_(torch.tensor([3, 0, 2, 1], dtype=torch.int32, device="cuda:0"))
+    candidate.generations.fill_(7)
+    # Row 0 -> slot 3 (grammar_enabled=1) has a 2-D position-0 mask allowing only token 4,
+    # while packed_grammar_mask allows disjoint tokens at each verification position (4, 37, 70, 103, 136).
+    candidate.state.grammar_enabled.copy_(torch.tensor([0, 1, 0, 1], dtype=torch.int32, device="cuda:0"))
+    candidate.state.grammar_mask.zero_()
+    candidate.state.grammar_mask[3, 0] = 1 << 4
+    candidate.packed_grammar_mask.zero_()
+    for pos, tok in enumerate((4, 37, 70, 103, 136)):
+        candidate.packed_grammar_mask[0, pos, tok // 32] = 1 << (tok % 32)
+    # Row 1 -> slot 0 (grammar_enabled=0) still enforces packed_grammar_mask unconditionally.
+    candidate.packed_grammar_mask[1, :, 0] = 1 << 9
+    # Rows 2 and 3 allow all tokens via -1.
+    candidate.packed_grammar_mask[2:].fill_(-1)
+    _check_scores(reference, candidate)
+    assert candidate.valid[0].all()
+    assert candidate.valid[1].all()

@@ -203,15 +203,16 @@ def _score_tiles(
         value -= (count > 0).to(tl.float32) * presence
         value -= count.to(tl.float32) * frequency
     value = tl.div_rn(value, tl.where(temperature > 0, temperature, 1.0))
-    if tl.load(GrammarEnabled + slot) != 0:
-        allowed = tl.load(Grammar + slot * mask_stride + global_id // 32, present, other=0)
-        present &= ((allowed >> (global_id % 32)) & 1) != 0
     if GRAMMAR_WIDTH:
         # Compact logit rows and request slots can differ from the proposal row;
-        # index conditional per-position allowances strictly by request_row.
+        # index conditional per-position allowances strictly by request_row,
+        # replacing the 2-D position-0 slot mask across all verification positions.
         words: tl.constexpr = (VOCAB + 31) // 32
         plane = (request_row.to(tl.int64) * GRAMMAR_WIDTH + position) * words
         allowed = tl.load(PackedGrammar + plane + global_id // 32, present, other=0)
+        present &= ((allowed >> (global_id % 32)) & 1) != 0
+    elif tl.load(GrammarEnabled + slot) != 0:
+        allowed = tl.load(Grammar + slot * mask_stride + global_id // 32, present, other=0)
         present &= ((allowed >> (global_id % 32)) & 1) != 0
     value = tl.where(present, value, -float("inf"))
     invalid = tl.sum(((value != value) | (value == float("inf"))).to(tl.int32), 0) != 0
@@ -261,7 +262,6 @@ def _score_tiles_markov_batched(
     TopK,
     Grammar,
     GrammarEnabled,
-    PackedGrammar,
     Seeds,
     Offsets,
     Limits,
@@ -493,7 +493,6 @@ def _finish_distribution(
     HAS_CONFIDENCE: tl.constexpr = False,
     HAS_INDICES: tl.constexpr = False,
     HAS_GATE: tl.constexpr = False,
-    GRAMMAR_WIDTH: tl.constexpr = 0,
 ):
     if HAS_GATE:
         if tl.load(Gate) == 0:
