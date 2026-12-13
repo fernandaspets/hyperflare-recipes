@@ -842,6 +842,75 @@ def _choose_ep_strip_tokens(tokens: int, ep_cap: int) -> int:
     return cap
 
 
+_DP_EP_HETERO_ENVELOPE_MIN_TOKENS = 2048
+_DP_EP_SMALL_M_BENCH_TOKENS = 256
+_DP_EP_HETERO_M128_BENCH_FLOOR_TOKENS = 1024
+_DP_EP_M128_MIN_ROUTED_ROWS = 2048
+_DP_EP_M128_ROWS_PER_EXPERT = 32
+
+
+def _dp_ep_benchmark_live_tokens(
+    *,
+    world_size: int,
+    max_local_tokens: int,
+    max_ep_tokens: int,
+    num_experts: int,
+    top_k: int,
+) -> int | None:
+    """Resolve the P5 ``benchmark_live_tokens`` representative for DP-EP routed experts.
+
+    Under HeteroSplit (``max_ep_tokens >= 2048 > ep_nom_tokens``), coalescing every
+    small-M decode/verify/proposal graph up to ``1024`` forces P5 to benchmark C64-class
+    shapes (e.g. ``T <= 96``, ``ep_nom <= 384``) at ``6,144`` dense routed rows
+    (``64`` rows/expert), locking ``dynamic_tile_m=128`` and ``csf_inline_scales=False``
+    (unconditional full-expert ``mode=3`` scale expansion across all 96 experts every
+    layer). Split the HeteroSplit benchmark floor at the SM120 wide-intermediate
+    prequantized M128 routed-row crossover (``max(32 * num_experts, 2048)``, matching
+    ``b12x.moe.fused_moe._impl._heuristic_moe_decode_config``):
+
+    - Shapes at or above the M128 crossover (Target ``T >= 128`` / ``ep_nom >= 512``,
+      including C128-C1024, ``terminal_prefill`` 128-token suffixes, and wide packed
+      prefill; Draft ``proposal{64,128,256}x6``) retain the ``1024`` floor
+      (preserving C225/Aider, wide prefill gains, and warm P5 cache hits).
+    - Shapes strictly below the M128 crossover (Target ``T <= 96`` / ``ep_nom <= 384``,
+      covering all C64 verify/decode graphs; Draft ``proposal{1..32}x6``) coalesce
+      onto a single SM-saturating small-M band capped at ``256`` tokens (strictly
+      below the M128 crossover), keeping ``dynamic_tile_m=64`` and inline CSF scales
+      while adding only 2 P5 obligations (1 Target + 1 Draft) across the full catalog.
+
+    Returns ``None`` when ``ep_bench_target >= max_ep_tokens`` (full-capacity tuning).
+    """
+    for label, value in (
+        ("world_size", world_size),
+        ("max_local_tokens", max_local_tokens),
+        ("max_ep_tokens", max_ep_tokens),
+        ("num_experts", num_experts),
+        ("top_k", top_k),
+    ):
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            raise ValueError(f"{label} must be a positive integer")
+
+    ep_nom_tokens = world_size * max_local_tokens
+    if max_ep_tokens <= ep_nom_tokens:
+        return None
+    if max_ep_tokens < _DP_EP_HETERO_ENVELOPE_MIN_TOKENS:
+        return ep_nom_tokens
+
+    m128_crossover_rows = max(
+        _DP_EP_M128_ROWS_PER_EXPERT * num_experts,
+        _DP_EP_M128_MIN_ROUTED_ROWS,
+    )
+    if ep_nom_tokens * top_k >= m128_crossover_rows:
+        ep_bench_target = min(
+            max_ep_tokens,
+            max(ep_nom_tokens, _DP_EP_HETERO_M128_BENCH_FLOOR_TOKENS),
+        )
+    else:
+        small_m_cap = max(1, (m128_crossover_rows - 1) // top_k)
+        ep_bench_target = min(max_ep_tokens, _DP_EP_SMALL_M_BENCH_TOKENS, small_m_cap)
+    return ep_bench_target if max_ep_tokens > ep_bench_target else None
+
+
 def filter_local_ep_routes(
     route_ids: torch.Tensor,
     route_weights: torch.Tensor,
@@ -1755,18 +1824,12 @@ class PreparedLayer:
                     source.dtype,
                     source.device,
                 )
-                ep_nom_tokens = self.ep_a2a.world_size * self.ep_a2a.max_local_tokens
-                # Under HeteroSplit (max_ep_tokens >= 2048 > ep_nom_tokens), benchmarking
-                # small decode/verify graphs at uniform ep_nom_tokens (256..512) locks
-                # dynamic_tile_m=64, losing 4.1..9.2% per layer on skewed routing and every
-                # hetero wave; floor the benchmark live count at 1024 (M128 crossover).
-                ep_bench_target = (
-                    min(self.ep_a2a.max_ep_tokens, max(ep_nom_tokens, 1024))
-                    if self.ep_a2a.max_ep_tokens >= 2048
-                    else ep_nom_tokens
-                )
-                ep_benchmark_live_tokens = (
-                    ep_bench_target if self.ep_a2a.max_ep_tokens > ep_bench_target else None
+                ep_benchmark_live_tokens = _dp_ep_benchmark_live_tokens(
+                    world_size=self.ep_a2a.world_size,
+                    max_local_tokens=self.ep_a2a.max_local_tokens,
+                    max_ep_tokens=self.ep_a2a.max_ep_tokens,
+                    num_experts=weights.experts.experts.num_experts,
+                    top_k=int(s.router.ids.shape[1]),
                 )
                 self.experts = PreparedRoutedExperts(
                     ep_source,
