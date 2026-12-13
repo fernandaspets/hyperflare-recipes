@@ -1669,9 +1669,10 @@ def test_dp_ep_rejects_ambiguous_max_concurrency_and_requires_per_rank_flag(tmp_
     with pytest.raises(UsageError, match="--max-concurrency-per-rank requires --dp-ep"):
         RECIPE.parameters.resolve(args_no_dpep, None, RECIPE.checkpoints[0].alias, ctx)
 
-    for bad in ("0", "65"):
+    limit = RECIPE.parameters.max_concurrency_limit
+    for bad in ("0", str(limit + 1)):
         args_bad, ctx = _parse_deepseek41_cli(["--dp-ep", "--max-concurrency-per-rank", bad])
-        with pytest.raises(UsageError, match="--max-concurrency-per-rank .* 1 through 64"):
+        with pytest.raises(UsageError, match=rf"--max-concurrency-per-rank .* 1 through {limit}"):
             RECIPE.parameters.resolve(args_bad, None, RECIPE.checkpoints[0].alias, ctx)
 
     # Config-file max_concurrency is also rejected unless --max-concurrency-per-rank is explicit.
@@ -1749,7 +1750,7 @@ def test_dp_ep_max_concurrency_per_rank_python_and_subgroup_propagation():
 
     with pytest.raises(ValueError, match="--max-concurrency-per-rank requires --dp-ep"):
         DeepSeek41Parameters(dp_ep=False, max_concurrency_per_rank=16)
-    for bad in (0, -4, 65, True):
+    for bad in (0, -4, RECIPE.parameters.max_concurrency_limit + 1, True):
         with pytest.raises(ValueError, match="max_concurrency_per_rank must be an integer"):
             DeepSeek41Parameters(dp_ep=True, max_concurrency_per_rank=bad)
 

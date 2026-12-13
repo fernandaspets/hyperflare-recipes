@@ -252,9 +252,11 @@ class PreparedParallelDraftRound:
         forwards = o.forwards if forwards is None else forwards
         self.rows = torch.arange(b, device=device)
         self.draft_positions = torch.arange(w - 1, device=device) if self.vocabulary_parallel else None
+        meta_examples = getattr(o, "metadata_examples", None)
         self.metadata = Metadata.allocate(
             tokens, b, blocks, device, samples=b * w, max_query_tokens=w,
             steering=getattr(o.inputs, "steering_scales", None) is not None,
+            examples=meta_examples,
         )
         from .parallel import TensorParallelShard
 
@@ -262,7 +264,7 @@ class PreparedParallelDraftRound:
         self.validator = prepare_batch(
             o.inputs,
             o.requests,
-            Metadata.allocate(b, b, blocks, device),
+            Metadata.allocate(b, b, blocks, device, examples=meta_examples),
             mode="decode",
             shard=batch_shard,
             pool=o.pool,
@@ -309,7 +311,11 @@ class PreparedParallelDraftRound:
             workspace=o.workspace,
         )
         block = o.block_size
-        self.draft_metadata = Metadata.allocate(b * block, b, blocks, device, samples=b * block)
+        self.draft_metadata = (
+            None
+            if w == 1 or not generate_proposals
+            else Metadata.allocate(b * block, b, blocks, device, samples=b * block, examples=meta_examples)
+        )
         if w == 1 or not generate_proposals:
             self.draft = None
         else:
@@ -625,6 +631,7 @@ class PreparedParallelDraftRound:
                 token_limits=o.inputs.query_lengths[:b],
                 workspace=None,
                 dummy=self.verification_dummy,
+                consume_inputs=True,
             )
             verify.prepare()
             prepare_sampling_broadcasts(broadcast_proposals, verify, collectives=o.collectives, session=o.session,

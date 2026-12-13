@@ -744,6 +744,8 @@ def test_prepare_rank_post_tune_cleanup_without_narrow_catalog(monkeypatch, tmp_
     seen_scratch_examples: list[object] = []
 
     class _FakeScratch:
+        logits_dtype = torch.float32
+
         @staticmethod
         def allocate(*args, examples=None, **kwargs):
             seen_scratch_examples.append(examples)
@@ -896,7 +898,9 @@ def test_prepare_rank_post_tune_cleanup_without_narrow_catalog(monkeypatch, tmp_
     with pytest.raises(_ReachedCapture):
         bs.prepare_rank(tmp_path, cfg, rank=0, group=None, core_storage=core_storage)
 
-    assert seen_scratch_examples == [None, None]
+    assert len(seen_scratch_examples) == 2
+    assert seen_scratch_examples[0] is seen_scratch_examples[1]
+    assert seen_scratch_examples[0] == {}
     assert len(arena_box) == 1 and arena_box[0].released is True
 
 
@@ -1098,6 +1102,8 @@ def test_prepare_rank_narrow_collective_slab_bytes_supports_mapping(monkeypatch,
         return sentinels
 
     class _FakeScratch:
+        logits_dtype = torch.float32
+
         @staticmethod
         def allocate(*args, **kwargs):
             return SimpleNamespace(rows=lambda *a, **kw: SimpleNamespace())
