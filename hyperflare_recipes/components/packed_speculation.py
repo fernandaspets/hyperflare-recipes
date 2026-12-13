@@ -49,6 +49,10 @@ class PreparedPackedSpeculativeRound:
         if (s.batch != t.batch or s.owner.inputs is not t.owner.inputs
                 or s.owner.requests is not t.owner.requests or not 1 < s.width <= t.width):
             raise ValueError("packed rounds require matching proposal and target inputs")
+        if (getattr(s, "probability_dtype", torch.float32) != getattr(t, "probability_dtype", torch.float32)
+                or (getattr(s, "probability_scale_shape", None) is not None)
+                != (getattr(t, "probability_scale_shape", None) is not None)):
+            raise ValueError("packed rounds require matching proposal and target probability contracts")
         o, b = s.owner, s.batch
         query_lengths = _validate_prefix_limits(o, b, prefix_limits)
         _validate_confidence_output(o, s.width, confidence_output)
@@ -99,7 +103,8 @@ class PreparedPackedSpeculativeRound:
             & (o.inputs.row_generations[:batch] == o.requests.generation[safe]) & (o.requests.status[safe] == 2))
         submitted = (torch.arange(batch, device=slots.device) < o.inputs.live_rows) & ~finished
         o.inputs.query_lengths[:batch].copy_(self.prefix_limits[:batch])
-        probabilities = torch.empty(s.probability_shape, dtype=torch.float32, device=slots.device)
+        prob_dtype = getattr(s, "probability_dtype", torch.float32)
+        probabilities = torch.empty(s.probability_shape, dtype=prob_dtype, device=slots.device)
         can_defer = bool(getattr(self, "_can_defer_early_prefetch", False))
         if can_defer:
             proposal = s.propose(advance_rng=False, probabilities=probabilities, defer_early_embed_prefetch=True)
@@ -136,6 +141,11 @@ class PreparedPackedSpeculativeRound:
         if pad:
             tile_masses = (None if proposal.tile_masses is None
                            else torch.nn.functional.pad(proposal.tile_masses, (0, 0, 0, pad)))
+            prob_block_scales = (
+                None
+                if getattr(proposal, "probability_block_scales", None) is None
+                else torch.nn.functional.pad(proposal.probability_block_scales, (0, 0, 0, pad))
+            )
             conf_padded = torch.nn.functional.pad(confidence, (0, pad))
             proposal = replace(proposal, active=proposal.active & admitted,
                 candidates=torch.nn.functional.pad(proposal.candidates, (0, pad)),
@@ -143,7 +153,8 @@ class PreparedPackedSpeculativeRound:
                 valid=torch.nn.functional.pad(proposal.valid, (0, pad)),
                 tile_masses=tile_masses,
                 confidence=conf_padded,
-                early_embed_prefetched=early_prefetched)
+                early_embed_prefetched=early_prefetched,
+                probability_block_scales=prob_block_scales)
             probabilities = torch.nn.functional.pad(probabilities, (0, 0, 0, pad))
         else:
             proposal = replace(
@@ -178,6 +189,7 @@ class SplitProposalStorage:
     proposal_batch: torch.Tensor
     tile_masses: torch.Tensor | None = None
     rotary_offsets: torch.Tensor | None = None
+    probability_block_scales: torch.Tensor | None = None
 
     @property
     def nbytes(self) -> int:
@@ -200,6 +212,7 @@ class SplitProposalStorage:
                 self.proposal_batch,
                 self.tile_masses,
                 self.rotary_offsets,
+                self.probability_block_scales,
             )
             if tensor is not None
         )
@@ -214,6 +227,8 @@ class SplitProposalStorage:
         device,
         mass_blocks: int | None = None,
         has_rotary_offsets: bool = False,
+        probability_dtype: torch.dtype = torch.float32,
+        scale_blocks: int | None = None,
     ) -> "SplitProposalStorage":
         if type(max_batch) is not int or max_batch < 1:
             raise ValueError("split proposal storage requires a positive maximum batch capacity")
@@ -223,9 +238,17 @@ class SplitProposalStorage:
             raise ValueError("split proposal storage requires a positive vocabulary shard width")
         if mass_blocks is not None and (type(mass_blocks) is not int or mass_blocks < 1):
             raise ValueError("split proposal storage tile mass block count must be positive")
+        if probability_dtype not in (torch.float32, torch.bfloat16):
+            raise ValueError("split proposal storage probabilities must be float32 or bfloat16")
+        if scale_blocks is not None and (type(scale_blocks) is not int or scale_blocks < 1):
+            raise ValueError("split proposal storage scale block count must be positive")
+        if (probability_dtype == torch.bfloat16) != (scale_blocks is not None):
+            raise ValueError("bfloat16 split proposal storage requires scale_blocks and vice versa")
+        if scale_blocks is not None and mass_blocks is not None:
+            raise ValueError("block-scaled split proposal storage cannot be combined with tile masses")
         depth = max_width - 1
         return cls(
-            probabilities=torch.zeros((max_batch, depth, vocab_shard), dtype=torch.float32, device=device),
+            probabilities=torch.zeros((max_batch, depth, vocab_shard), dtype=probability_dtype, device=device),
             candidates=torch.zeros((max_batch, max_width), dtype=torch.int64, device=device),
             drafts=torch.zeros((max_batch, depth), dtype=torch.int64, device=device),
             valid=torch.zeros((max_batch, depth), dtype=torch.bool, device=device),
@@ -247,6 +270,11 @@ class SplitProposalStorage:
                 torch.zeros((max_batch,), dtype=torch.int64, device=device)
                 if has_rotary_offsets
                 else None
+            ),
+            probability_block_scales=(
+                None
+                if scale_blocks is None
+                else torch.zeros((max_batch, depth, scale_blocks), dtype=torch.float32, device=device)
             ),
         )
 
@@ -294,6 +322,18 @@ class PreparedSplitProposalRound:
                 or storage.probabilities.shape[0] < b or storage.probabilities.shape[1] < s.width - 1
                 or storage.drafts.shape[0] < b or storage.drafts.shape[1] < s.width - 1):
             raise ValueError("split proposal storage must cover batch and proposal width")
+        expected_prob_dtype = getattr(s, "probability_dtype", torch.float32)
+        expected_scale_shape = getattr(s, "probability_scale_shape", None)
+        if storage.probabilities.dtype != expected_prob_dtype:
+            raise ValueError("split proposal storage probabilities dtype must match proposal source")
+        if (storage.probability_block_scales is not None) != (expected_scale_shape is not None):
+            raise ValueError("split proposal storage block scales must match proposal source")
+        if expected_scale_shape is not None:
+            bs = storage.probability_block_scales
+            if (bs.ndim != 3 or bs.shape[0] < b or bs.shape[1] < s.width - 1
+                    or bs.shape[2] != expected_scale_shape[2] or bs.dtype != torch.float32
+                    or bs.device != device or not bs.is_contiguous()):
+                raise ValueError("split proposal storage block scales must cover batch and proposal width")
         _validate_split_cohort_storage(storage, b, device)
         if packed_grammar_drafts is not None and (
                 packed_grammar_drafts.shape != (b, s.width - 1)
@@ -336,16 +376,40 @@ class PreparedSplitProposalRound:
             & (generations == o.requests.generation[safe]) & (o.requests.status[safe] == 2))
         submitted = (torch.arange(batch, device=slots.device) < live_rows) & ~finished
         o.inputs.query_lengths[:batch].copy_(self.prefix_limits[:batch])
-        write_direct = st.probabilities.shape[1] == depth and st.probabilities.is_contiguous()
+        prob_dtype = getattr(s, "probability_dtype", torch.float32)
+        scale_shape = getattr(s, "probability_scale_shape", None)
+        write_direct = (
+            st.probabilities.shape[1] == depth
+            and st.probabilities.is_contiguous()
+            and st.probabilities.dtype == prob_dtype
+        )
         probabilities = (
             st.probabilities[:batch]
             if write_direct
-            else torch.empty(s.probability_shape, dtype=torch.float32, device=slots.device)
+            else torch.empty(s.probability_shape, dtype=prob_dtype, device=slots.device)
         )
+        write_scales_direct = (
+            scale_shape is not None
+            and st.probability_block_scales is not None
+            and st.probability_block_scales.shape[1] == depth
+            and st.probability_block_scales.is_contiguous()
+        )
+        scale_kwargs = {}
+        if scale_shape is not None:
+            scale_kwargs["probability_block_scales"] = (
+                st.probability_block_scales[:batch]
+                if write_scales_direct
+                else torch.empty(scale_shape, dtype=torch.float32, device=slots.device)
+            )
         if getattr(self, "_can_defer_early_prefetch", False):
-            proposal = s.propose(advance_rng=False, probabilities=probabilities, defer_early_embed_prefetch=True)
+            proposal = s.propose(
+                advance_rng=False,
+                probabilities=probabilities,
+                defer_early_embed_prefetch=True,
+                **scale_kwargs,
+            )
         else:
-            proposal = s.propose(advance_rng=False, probabilities=probabilities)
+            proposal = s.propose(advance_rng=False, probabilities=probabilities, **scale_kwargs)
         s.commit_draft_rng(proposal=proposal)
         confidence = proposal.confidence if self.confidence_head is None else self.confidence_head(proposal)
         source_valid = (proposal.active & torch.isfinite(confidence).all(1)
@@ -358,6 +422,10 @@ class PreparedSplitProposalRound:
                 0, self.confidence_output.shape[1] - batch)).unsqueeze(0))
         if not write_direct:
             st.probabilities[:batch, :depth].copy_(probabilities)
+        if (st.probability_block_scales is not None
+                and getattr(proposal, "probability_block_scales", None) is not None
+                and not write_scales_direct):
+            st.probability_block_scales[:batch, :depth].copy_(proposal.probability_block_scales)
         st.candidates[:batch, :width].copy_(proposal.candidates)
         if self.packed_grammar_drafts is None:
             st.drafts[:batch, :depth].copy_(proposal.drafts)
@@ -408,6 +476,18 @@ class PreparedSplitVerifyRound:
                 or storage.confidence.device != device or storage.confidence.stride(0) <= 0
                 or storage.confidence.stride(1) != 1):
             raise ValueError("split verify storage must cover batch and proposal width")
+        expected_prob_dtype = getattr(t, "probability_dtype", torch.float32)
+        expected_scale_shape = getattr(t, "probability_scale_shape", None)
+        if storage.probabilities.dtype != expected_prob_dtype:
+            raise ValueError("split verify storage probabilities dtype must match target")
+        if (storage.probability_block_scales is not None) != (expected_scale_shape is not None):
+            raise ValueError("split verify storage block scales must match target")
+        if expected_scale_shape is not None:
+            bs = storage.probability_block_scales
+            if (bs.ndim != 3 or bs.shape[0] < b or bs.shape[1] < prop_d
+                    or bs.shape[2] != expected_scale_shape[2] or bs.dtype != torch.float32
+                    or bs.device != device or not bs.is_contiguous()):
+                raise ValueError("split verify storage block scales must cover batch and proposal width")
         _validate_split_cohort_storage(storage, b, device)
         self.target, self.prefix_limits, self.storage = t, prefix_limits, storage
         self.proposal_width = proposal_width
@@ -474,6 +554,11 @@ class PreparedSplitVerifyRound:
             valid = st.valid[:batch, :eff_d].contiguous()
             probabilities = st.probabilities[:batch, :eff_d].contiguous()
             tile_masses = None if st.tile_masses is None else st.tile_masses[:batch, :eff_d].contiguous()
+            prob_block_scales = (
+                None
+                if st.probability_block_scales is None
+                else st.probability_block_scales[:batch, :eff_d].contiguous()
+            )
             proposal_confidence = confidence[:, :eff_d].contiguous()
         else:
             # Generic component fallback when target width exceeds proposal width; DeepSeek V4.1 has eff_d <= prop_d.
@@ -484,6 +569,11 @@ class PreparedSplitVerifyRound:
             probabilities = torch.nn.functional.pad(st.probabilities[:batch, :prop_d], (0, 0, 0, pad))
             tile_masses = (None if st.tile_masses is None else
                            torch.nn.functional.pad(st.tile_masses[:batch, :prop_d], (0, 0, 0, pad)))
+            prob_block_scales = (
+                None
+                if st.probability_block_scales is None
+                else torch.nn.functional.pad(st.probability_block_scales[:batch, :prop_d], (0, 0, 0, pad))
+            )
             proposal_confidence = torch.nn.functional.pad(confidence, (0, pad))
         rotary_offsets = None if st.rotary_offsets is None else st.rotary_offsets[:batch]
         proposal = DraftProposalState(
@@ -498,5 +588,6 @@ class PreparedSplitVerifyRound:
             rotary_offsets=rotary_offsets,
             tile_masses=tile_masses,
             confidence=proposal_confidence,
+            probability_block_scales=prob_block_scales,
         )
         return t.verify(admitted, probabilities=probabilities, proposal=proposal)

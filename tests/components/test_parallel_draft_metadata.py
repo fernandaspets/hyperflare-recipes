@@ -320,7 +320,7 @@ def test_markov_proposals_selects_batched8_through_32_and_pre_resolves_batch_one
         assert sop.options["num_warps"] == expected_warps
 
 
-@pytest.mark.parametrize("batch,expected_fused", [(1, True), (2, True), (4, True), (8, True), (16, True), (32, True)])
+@pytest.mark.parametrize("batch,expected_fused", [(1, True), (2, True), (4, True), (6, True), (8, True), (16, True), (32, True)])
 def test_parallel_draft_round_enables_fused_markov_for_batches_16_and_32(monkeypatch, batch, expected_fused):
     import hyperflare_recipes.components.markov_sampling as ms
     import hyperflare_recipes.components.parallel_draft as pd

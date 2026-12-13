@@ -28,7 +28,7 @@ from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.triton import launch_triton, prepare_triton
 from ignition.preparation.tuning import register_finalizer
 from .draft_sampling import _selected_row
-from .speculation import _geometry, _metadata, _tensor
+from .speculation import MARKOV_SCALE_BLOCK, _geometry, _metadata, _tensor
 
 # Counter word three separates token-wise noise from scalar proposal draws.
 GUMBEL_COUNTER_DOMAIN = tl.constexpr(0x47554D42)
@@ -300,6 +300,7 @@ def _finish_markov_row(
     BLOCKS: tl.constexpr,
     CAPACITY: tl.constexpr,
     BLOCK: tl.constexpr,
+    BLOCK_SCALED: tl.constexpr = False,
 ):
     score = (
         tl.load(Base + row * base_row_stride + STEP * base_step_stride + token, inside, other=0.0).to(tl.float32) + bias
@@ -330,14 +331,28 @@ def _finish_markov_row(
     score = tl.where(inside, score, -float("inf"))
     score_max = tl.max(score, 0)
     finite_max = (score_max == score_max) & (tl.abs(score_max) < float("inf"))
-    exponential = tl.exp(score - tl.where(finite_max, score_max, 0.0))
+    safe_score_max = tl.where(finite_max, score_max, 0.0)
+    exponential = tl.exp(score - safe_score_max)
     partial = (row * DEPTH + STEP) * BLOCKS + block
     tl.store(LseMax + partial, score_max)
-    tl.store(LseSum + partial, tl.sum(exponential, 0))
     tl.store(Bad + partial, tl.sum((inside & ((score != score) | (score == float("inf")))).to(tl.int32), 0) != 0)
-    tl.store(Scores + (row * DEPTH + STEP) * V + token, score, inside)
+    if BLOCK_SCALED:
+        exp_safe = tl.where(
+            inside & finite_max & (exponential == exponential) & (exponential < float("inf")),
+            exponential,
+            0.0,
+        )
+        exp_bf16 = exp_safe.to(tl.bfloat16)
+        exp_q = exp_bf16.to(tl.float32)
+        tl.store(LseSum + partial, tl.sum(exp_q, 0))
+        tl.store(Scores + (row * DEPTH + STEP) * V + token, exp_bf16, inside)
+        sample_score = tl.where(exp_q > 0.0, safe_score_max + tl.log(exp_q), -float("inf"))
+    else:
+        tl.store(LseSum + partial, tl.sum(exponential, 0))
+        tl.store(Scores + (row * DEPTH + STEP) * V + token, score, inside)
+        sample_score = score
     draw = tl.load(Offsets + row) + 4 * STEP
-    noised = score + _token_noise(tl.load(Seeds + row), draw, token)
+    noised = sample_score + _token_noise(tl.load(Seeds + row), draw, token)
     noised = tl.where(inside & (noised == noised), noised, -float("inf"))
     index = tl.argmax(noised, 0, tie_break_left=True)
     tl.store(Maximum + row * BLOCKS + block, tl.max(noised, 0))
@@ -395,6 +410,7 @@ def _reduce_lse_kernel(
     Valid,
     OutMax,
     OutTotal,
+    BlockScales,
     Slots,
     Generations,
     LiveRows,
@@ -407,14 +423,21 @@ def _reduce_lse_kernel(
     CAPACITY: tl.constexpr,
     BATCH: tl.constexpr,
     RUNNING: tl.constexpr,
+    WRITE_BLOCK_SCALES: tl.constexpr = False,
 ):
     row, step = tl.program_id(0), tl.program_id(1)
+    partial = tl.arange(0, PAD)
     if ACTIVE_DEPTH < DEPTH:
         if step >= ACTIVE_DEPTH:
             tl.store(Tokens + row * DEPTH + step, 0)
             tl.store(Valid + row * DEPTH + step, False)
+            if WRITE_BLOCK_SCALES:
+                tl.store(
+                    BlockScales + (row * DEPTH + step) * BLOCKS + partial,
+                    tl.zeros((PAD,), dtype=tl.float32),
+                    partial < BLOCKS,
+                )
             return
-    partial = tl.arange(0, PAD)
     maxima = tl.load(LseMax + (row * DEPTH + step) * BLOCKS + partial, partial < BLOCKS, other=-float("inf"))
     sums = tl.load(LseSum + (row * DEPTH + step) * BLOCKS + partial, partial < BLOCKS, other=0.0)
     bad = tl.load(Bad + (row * DEPTH + step) * BLOCKS + partial, partial < BLOCKS, other=0)
@@ -430,6 +453,12 @@ def _reduce_lse_kernel(
     tl.store(OutMax + row * DEPTH + step, maximum)
     tl.store(OutTotal + row * DEPTH + step, total)
     tl.store(Valid + row * DEPTH + step, valid)
+    if WRITE_BLOCK_SCALES:
+        safe_max = tl.where(valid, maximum, 0.0)
+        safe_total = tl.where(valid, total, 1.0)
+        scale_diff = tl.where(valid & (partial < BLOCKS) & (maxima == maxima), maxima - safe_max, -float("inf"))
+        scales = tl.where(valid & (partial < BLOCKS), tl.exp(scale_diff) / safe_total, 0.0)
+        tl.store(BlockScales + (row * DEPTH + step) * BLOCKS + partial, scales, partial < BLOCKS)
     if step == ACTIVE_DEPTH - 1:
         token_valid = scores_valid if ACTIVE_DEPTH < DEPTH else valid
         tl.store(Tokens + row * DEPTH + step, tl.where(token_valid, _previous(Maximum, Arg, row, BLOCKS, PAD), 0))
@@ -524,6 +553,7 @@ def _markov_step_batched(
     BLOCK: tl.constexpr,
     CHUNK: tl.constexpr,
     FP8: tl.constexpr,
+    BLOCK_SCALED: tl.constexpr = False,
 ):
     block = tl.program_id(0)
     r0 = tl.program_id(1) * 2
@@ -571,13 +601,13 @@ def _markov_step_batched(
         r0, p0, b0, Base, Tokens, Scores, LseMax, LseSum, Bad, Maximum, Arg,
         Seeds, Offsets, Histogram, Slots, Params, Grammar, GrammarEnabled,
         base_row_stride, base_step_stride, hist_stride, mask_stride,
-        block, token, inside, V, DEPTH, STEP, BLOCKS, CAPACITY, BLOCK,
+        block, token, inside, V, DEPTH, STEP, BLOCKS, CAPACITY, BLOCK, BLOCK_SCALED,
     )
     _finish_markov_row(
         r1, p1, b1, Base, Tokens, Scores, LseMax, LseSum, Bad, Maximum, Arg,
         Seeds, Offsets, Histogram, Slots, Params, Grammar, GrammarEnabled,
         base_row_stride, base_step_stride, hist_stride, mask_stride,
-        block, token, inside, V, DEPTH, STEP, BLOCKS, CAPACITY, BLOCK,
+        block, token, inside, V, DEPTH, STEP, BLOCKS, CAPACITY, BLOCK, BLOCK_SCALED,
     )
 
 
@@ -624,6 +654,7 @@ def _markov_step_batched4(
     BLOCK: tl.constexpr,
     CHUNK: tl.constexpr,
     FP8: tl.constexpr,
+    BLOCK_SCALED: tl.constexpr = False,
 ):
     block = tl.program_id(0)
     token = block * BLOCK + tl.arange(0, BLOCK)
@@ -696,25 +727,25 @@ def _markov_step_batched4(
         0, p0, b0, Base, Tokens, Scores, LseMax, LseSum, Bad, Maximum, Arg,
         Seeds, Offsets, Histogram, Slots, Params, Grammar, GrammarEnabled,
         base_row_stride, base_step_stride, hist_stride, mask_stride,
-        block, token, inside, V, DEPTH, STEP, BLOCKS, CAPACITY, BLOCK,
+        block, token, inside, V, DEPTH, STEP, BLOCKS, CAPACITY, BLOCK, BLOCK_SCALED,
     )
     _finish_markov_row(
         1, p1, b1, Base, Tokens, Scores, LseMax, LseSum, Bad, Maximum, Arg,
         Seeds, Offsets, Histogram, Slots, Params, Grammar, GrammarEnabled,
         base_row_stride, base_step_stride, hist_stride, mask_stride,
-        block, token, inside, V, DEPTH, STEP, BLOCKS, CAPACITY, BLOCK,
+        block, token, inside, V, DEPTH, STEP, BLOCKS, CAPACITY, BLOCK, BLOCK_SCALED,
     )
     _finish_markov_row(
         2, p2, b2, Base, Tokens, Scores, LseMax, LseSum, Bad, Maximum, Arg,
         Seeds, Offsets, Histogram, Slots, Params, Grammar, GrammarEnabled,
         base_row_stride, base_step_stride, hist_stride, mask_stride,
-        block, token, inside, V, DEPTH, STEP, BLOCKS, CAPACITY, BLOCK,
+        block, token, inside, V, DEPTH, STEP, BLOCKS, CAPACITY, BLOCK, BLOCK_SCALED,
     )
     _finish_markov_row(
         3, p3, b3, Base, Tokens, Scores, LseMax, LseSum, Bad, Maximum, Arg,
         Seeds, Offsets, Histogram, Slots, Params, Grammar, GrammarEnabled,
         base_row_stride, base_step_stride, hist_stride, mask_stride,
-        block, token, inside, V, DEPTH, STEP, BLOCKS, CAPACITY, BLOCK,
+        block, token, inside, V, DEPTH, STEP, BLOCKS, CAPACITY, BLOCK, BLOCK_SCALED,
     )
 
 
@@ -761,6 +792,7 @@ def _markov_step_batched8(
     BLOCK: tl.constexpr,
     CHUNK: tl.constexpr,
     FP8: tl.constexpr,
+    BLOCK_SCALED: tl.constexpr = False,
 ):
     block = tl.program_id(0)
     row_base = tl.program_id(1) * 8
@@ -849,7 +881,7 @@ def _markov_step_batched8(
                 row_base + r_idx, pr, br, Base, Tokens, Scores, LseMax, LseSum, Bad, Maximum, Arg,
                 Seeds, Offsets, Histogram, Slots, Params, Grammar, GrammarEnabled,
                 base_row_stride, base_step_stride, hist_stride, mask_stride,
-                block, token, inside, V, DEPTH, STEP, BLOCKS, CAPACITY, BLOCK,
+                block, token, inside, V, DEPTH, STEP, BLOCKS, CAPACITY, BLOCK, BLOCK_SCALED,
             )
     else:
         for r_idx in tl.static_range(8):
@@ -867,7 +899,7 @@ def _markov_step_batched8(
                 row_base + r_idx, pr, br, Base, Tokens, Scores, LseMax, LseSum, Bad, Maximum, Arg,
                 Seeds, Offsets, Histogram, Slots, Params, Grammar, GrammarEnabled,
                 base_row_stride, base_step_stride, hist_stride, mask_stride,
-                block, token, inside, V, DEPTH, STEP, BLOCKS, CAPACITY, BLOCK,
+                block, token, inside, V, DEPTH, STEP, BLOCKS, CAPACITY, BLOCK, BLOCK_SCALED,
             )
 
 
@@ -915,6 +947,7 @@ def _markov_step_tiled_2d(
     CHUNK: tl.constexpr,
     FP8: tl.constexpr,
     ROW_TILE: tl.constexpr,
+    BLOCK_SCALED: tl.constexpr = False,
 ):
     """Vectorized 2D Markov transition step with row-tile-first grid for L2 Head reuse.
 
@@ -1004,17 +1037,31 @@ def _markov_step_tiled_2d(
     score = tl.where(inside[:, None], score, -float("inf"))
     score_max = tl.max(score, axis=0)
     finite_max = (score_max == score_max) & (tl.abs(score_max) < float("inf"))
-    exponential = tl.exp(score - tl.where(finite_max, score_max, 0.0)[None, :])
+    safe_score_max = tl.where(finite_max, score_max, 0.0)
+    exponential = tl.exp(score - safe_score_max[None, :])
     partial = (rows * DEPTH + STEP) * BLOCKS + block
     tl.store(LseMax + partial, score_max, mask=row_live)
-    tl.store(LseSum + partial, tl.sum(exponential, axis=0), mask=row_live)
     bad = tl.sum((inside[:, None] & ((score != score) | (score == float("inf")))).to(tl.int32), axis=0) != 0
     tl.store(Bad + partial, bad, mask=row_live)
     score_ptrs = Scores + (rows_i64[None, :] * DEPTH + STEP) * V + token[:, None]
-    tl.store(score_ptrs, score, mask=mask2d, eviction_policy="evict_first")
+    if BLOCK_SCALED:
+        exp_safe = tl.where(
+            inside[:, None] & finite_max[None, :] & (exponential == exponential) & (exponential < float("inf")),
+            exponential,
+            0.0,
+        )
+        exp_bf16 = exp_safe.to(tl.bfloat16)
+        exp_q = exp_bf16.to(tl.float32)
+        tl.store(LseSum + partial, tl.sum(exp_q, axis=0), mask=row_live)
+        tl.store(score_ptrs, exp_bf16, mask=mask2d, eviction_policy="evict_first")
+        sample_score = tl.where(exp_q > 0.0, safe_score_max[None, :] + tl.log(exp_q), -float("inf"))
+    else:
+        tl.store(LseSum + partial, tl.sum(exponential, axis=0), mask=row_live)
+        tl.store(score_ptrs, score, mask=mask2d, eviction_policy="evict_first")
+        sample_score = score
     draw = tl.load(Offsets + rows, mask=row_live, other=0) + 4 * STEP
     seeds = tl.load(Seeds + rows, mask=row_live, other=0)
-    noised = score + _token_noise(seeds[None, :], draw[None, :], token[:, None])
+    noised = sample_score + _token_noise(seeds[None, :], draw[None, :], token[:, None])
     noised = tl.where(inside[:, None] & (noised == noised), noised, -float("inf"))
     noised_max, noised_idx = tl.max(noised, axis=0, return_indices=True, return_indices_tie_break_left=True)
     tl.store(Maximum + rows * BLOCKS + block, noised_max, mask=row_live)
@@ -1065,6 +1112,7 @@ def _markov_step(
     CHUNK: tl.constexpr,
     FP8: tl.constexpr,
     PRE_RESOLVED: tl.constexpr = False,
+    BLOCK_SCALED: tl.constexpr = False,
 ):
     block, row = tl.program_id(0), tl.program_id(1)
     token = block * BLOCK + tl.arange(0, BLOCK)
@@ -1137,14 +1185,28 @@ def _markov_step(
     score = tl.where(inside, score, -float("inf"))
     score_max = tl.max(score, 0)
     finite_max = (score_max == score_max) & (tl.abs(score_max) < float("inf"))
-    exponential = tl.exp(score - tl.where(finite_max, score_max, 0.0))
+    safe_score_max = tl.where(finite_max, score_max, 0.0)
+    exponential = tl.exp(score - safe_score_max)
     partial = (row * DEPTH + STEP) * BLOCKS + block
     tl.store(LseMax + partial, score_max)
-    tl.store(LseSum + partial, tl.sum(exponential, 0))
     tl.store(Bad + partial, tl.sum((inside & ((score != score) | (score == float("inf")))).to(tl.int32), 0) != 0)
-    tl.store(Scores + (row * DEPTH + STEP) * V + token, score, inside)
+    if BLOCK_SCALED:
+        exp_safe = tl.where(
+            inside & finite_max & (exponential == exponential) & (exponential < float("inf")),
+            exponential,
+            0.0,
+        )
+        exp_bf16 = exp_safe.to(tl.bfloat16)
+        exp_q = exp_bf16.to(tl.float32)
+        tl.store(LseSum + partial, tl.sum(exp_q, 0))
+        tl.store(Scores + (row * DEPTH + STEP) * V + token, exp_bf16, inside)
+        sample_score = tl.where(exp_q > 0.0, safe_score_max + tl.log(exp_q), -float("inf"))
+    else:
+        tl.store(LseSum + partial, tl.sum(exponential, 0))
+        tl.store(Scores + (row * DEPTH + STEP) * V + token, score, inside)
+        sample_score = score
     draw = tl.load(Offsets + row) + 4 * STEP
-    noised = score + _token_noise(tl.load(Seeds + row), draw, token)
+    noised = sample_score + _token_noise(tl.load(Seeds + row), draw, token)
     noised = tl.where(inside & (noised == noised), noised, -float("inf"))
     index = tl.argmax(noised, 0, tie_break_left=True)
     tl.store(Maximum + row * BLOCKS + block, tl.max(noised, 0))
@@ -1253,6 +1315,7 @@ class PreparedMarkovProposals:
         workspace=None,
         proposal_capacity=None,
         tile_masses=None,
+        block_scales=None,
     ):
         if base.ndim != 3 or tokens.ndim != 2:
             raise ValueError("fused Markov logits require request, draft and vocabulary dimensions")
@@ -1288,15 +1351,24 @@ class PreparedMarkovProposals:
         if requests.vocab_size != vocab:
             raise ValueError("fused Markov vocabulary must match request state")
         _metadata(requests, slots, generations, live_rows, batch, base.device)
+        self.block = MARKOV_SCALE_BLOCK
+        scale_blocks = triton.cdiv(vocab, self.block)
+        if block_scales is not None and tile_masses is not None:
+            raise ValueError("block-scaled Markov proposals cannot be combined with tile_masses")
+        self.block_scaled = block_scales is not None
+        prob_dtype = torch.bfloat16 if self.block_scaled else torch.float32
         for tensor, shape, dtype, name in (
             (pending, (batch,), torch.int64, "pending"),
             (tokens, (batch, depth), torch.int64, "proposal tokens"),
-            (probabilities, (batch, depth, vocab), torch.float32, "proposal probabilities"),
+            (probabilities, (batch, depth, vocab), prob_dtype, "proposal probabilities"),
             (valid, (batch, depth), torch.bool, "proposal validity"),
             (seeds, (batch,), torch.int64, "proposal seeds"),
             (offsets, (batch,), torch.int64, "proposal offsets"),
         ):
             _tensor(tensor, shape, dtype, base.device, name)
+        if block_scales is not None:
+            _tensor(block_scales, (batch, depth, scale_blocks), torch.float32, base.device, "proposal block scales")
+        self.block_scales = block_scales
         self.base, self.embedding, self.head, self.pending = (base, embedding, head, pending)
         self.head_values, self.head_scale = values, scale
         if fp8:
@@ -1310,7 +1382,6 @@ class PreparedMarkovProposals:
         self.state, self.slots, self.generations, self.live_rows = (requests, slots, generations, live_rows)
         self.seeds, self.offsets = seeds, offsets
         self.batch, self.depth, self.vocab = batch, depth, vocab
-        self.block = 128
         self.scratch = bind_scratch(self.scratch_layout(batch, depth, vocab, block=self.block), device=base.device, workspace=workspace)
         self.kernels = None
 
@@ -1338,6 +1409,7 @@ class PreparedMarkovProposals:
             BLOCK=block,
             CHUNK=chunk,
             FP8=is_fp8,
+            BLOCK_SCALED=self.block_scaled,
             num_warps=step_warps,
             enable_fp_fusion=False,
         )
@@ -1454,6 +1526,7 @@ class PreparedMarkovProposals:
                     self.valid,
                     s["out_max"],
                     s["out_total"],
+                    self.block_scales if self.block_scaled else s["out_total"],
                     self.slots,
                     self.generations,
                     self.live_rows,
@@ -1468,30 +1541,35 @@ class PreparedMarkovProposals:
                 CAPACITY=self.state.capacity,
                 BATCH=b,
                 RUNNING=RUNNING,
+                WRITE_BLOCK_SCALES=self.block_scaled,
                 num_warps=4,
                 enable_fp_fusion=False,
             )
-            norm_blocks = triton.cdiv(v, 256)
-            self.norm_op = prepare_triton(
-                _normalize_fast,
-                (
-                    self.probabilities,
-                    s["out_max"],
-                    s["out_total"],
-                    self.valid,
-                    self.tile_masses,
-                ),
-                (norm_blocks, b, d),
-                V=v,
-                DEPTH=d,
-                ACTIVE_DEPTH=self.active_depth,
-                BLOCK=256,
-                BLOCKS=norm_blocks,
-                HAS_MASSES=self.has_masses,
-                num_warps=4,
-                enable_fp_fusion=False,
-            )
-            kernels.extend((self.reduce_lse_op, self.norm_op))
+            if self.block_scaled:
+                self.norm_op = None
+                kernels.append(self.reduce_lse_op)
+            else:
+                norm_blocks = triton.cdiv(v, 256)
+                self.norm_op = prepare_triton(
+                    _normalize_fast,
+                    (
+                        self.probabilities,
+                        s["out_max"],
+                        s["out_total"],
+                        self.valid,
+                        self.tile_masses,
+                    ),
+                    (norm_blocks, b, d),
+                    V=v,
+                    DEPTH=d,
+                    ACTIVE_DEPTH=self.active_depth,
+                    BLOCK=256,
+                    BLOCKS=norm_blocks,
+                    HAS_MASSES=self.has_masses,
+                    num_warps=4,
+                    enable_fp_fusion=False,
+                )
+                kernels.extend((self.reduce_lse_op, self.norm_op))
         else:
             self.reduce_lse_op = None
             self.norm_op = prepare_triton(
@@ -1543,19 +1621,28 @@ class PreparedMarkovProposals:
                                 else value for index, value in enumerate(kernel.args))
         if self.reduce_lse_op is not None:
             self.reduce_lse_op.args = tuple(
-                None if index < 9 else value for index, value in enumerate(self.reduce_lse_op.args)
+                None if index < 10 else value for index, value in enumerate(self.reduce_lse_op.args)
             )
-            self.norm_op.args = (None, None, None, None, None)
+            if self.norm_op is not None:
+                self.norm_op.args = (None, None, None, None, None)
         else:
             self.norm_op.args = tuple(None if index < 8 else value for index, value in enumerate(self.norm_op.args))
         self.base = self.pending = self.tokens = self.probabilities = self.valid = None
-        self.seeds = self.offsets = self.tile_masses = None
+        self.seeds = self.offsets = self.tile_masses = self.block_scales = None
         self.scratch = None
         return self
 
-    def run(self, base, pending, tokens, probabilities, valid, seeds, offsets, *, tile_masses=None):
+    def run(self, base, pending, tokens, probabilities, valid, seeds, offsets, *, tile_masses=None, block_scales=None):
         if (tile_masses is not None) != self.has_masses:
             raise ValueError("proposal tile masses must match the prepared contract")
+        if (block_scales is not None) != self.block_scaled:
+            raise ValueError("proposal block scales must match the prepared contract")
+        if self.block_scaled:
+            if probabilities.dtype != torch.bfloat16:
+                raise ValueError("block-scaled Markov proposals require BF16 probabilities")
+            expected_scales = (self.batch, self.depth, triton.cdiv(self.vocab, self.block))
+            if block_scales.dtype != torch.float32 or tuple(block_scales.shape) != expected_scales:
+                raise ValueError("proposal block scales must match the prepared FP32 [batch, depth, blocks] shape")
         scratch = {name: torch.empty(shape, dtype=dtype, device=base.device)
                    for name, (shape, dtype) in self.local_layout.items()}
         for step, (rop, operation) in enumerate(zip(self.resolve_ops, self.step_ops, strict=True)):
@@ -1575,18 +1662,20 @@ class PreparedMarkovProposals:
         if self.reduce_lse_op is not None:
             rl = self.reduce_lse_op
             rl_args = list(rl.args)
-            rl_args[:9] = (scratch["lse_max"], scratch["lse_sum"], scratch["bad"],
+            rl_args[:10] = (scratch["lse_max"], scratch["lse_sum"], scratch["bad"],
                 scratch["maxima"][last], scratch["arguments"][last], tokens, valid,
-                scratch["out_max"], scratch["out_total"])
+                scratch["out_max"], scratch["out_total"],
+                block_scales if self.block_scaled else scratch["out_total"])
             launch_triton(rl.kernel, rl.compiled, tuple(rl_args), rl.grid, **rl.options)
-            no = self.norm_op
-            launch_triton(
-                no.kernel,
-                no.compiled,
-                (probabilities, scratch["out_max"], scratch["out_total"], valid, tile_masses),
-                no.grid,
-                **no.options,
-            )
+            if self.norm_op is not None:
+                no = self.norm_op
+                launch_triton(
+                    no.kernel,
+                    no.compiled,
+                    (probabilities, scratch["out_max"], scratch["out_total"], valid, tile_masses),
+                    no.grid,
+                    **no.options,
+                )
         else:
             operation = self.norm_op
             args = list(operation.args)

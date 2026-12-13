@@ -208,6 +208,37 @@ def prepare_sampling_broadcasts(proposals, verification, *, collectives, session
             coordinator=collectives["coordinator"], name=f"{name}.{suffix}")
 
 
+def _can_fuse_markov_proposals(
+    owner,
+    batch: int,
+    width: int,
+    *,
+    sparse_verification: bool,
+    vocabulary_parallel: bool,
+    selector=None,
+    has_markov: bool = True,
+) -> bool:
+    """Return True when full-vocabulary Markov proposals can run in fused Triton kernels."""
+    from .markov_sampling import RowScaledFP8MarkovWeight
+
+    draft_weights = getattr(getattr(owner, "weights", None), "draft", None)
+    head = getattr(draft_weights, "markov_head", None)
+    return bool(
+        not sparse_verification
+        and not vocabulary_parallel
+        and (batch == 1 or batch % 2 == 0)
+        and width > 1
+        and getattr(owner, "block_proposal_broadcast", False)
+        and getattr(owner, "markov_runtime", None) is None
+        and selector is None
+        and has_markov
+        and (
+            (isinstance(head, torch.Tensor) and head.dtype == torch.bfloat16 and head.is_contiguous())
+            or isinstance(head, RowScaledFP8MarkovWeight)
+        )
+    )
+
+
 @dataclass(frozen=True)
 class DraftProposalState:
     before: torch.Tensor
@@ -225,6 +256,7 @@ class DraftProposalState:
     support_ids: torch.Tensor | None = None
     support_probabilities: torch.Tensor | None = None
     early_embed_prefetched: bool = False
+    probability_block_scales: torch.Tensor | None = None
 
 
 class PreparedParallelDraftRound:
@@ -417,14 +449,31 @@ class PreparedParallelDraftRound:
         self.candidates = torch.zeros((b, w), dtype=torch.int64, device=device)
         self.drafts = torch.zeros((b, w - 1), dtype=torch.int64, device=device)
 
+        from .markov_sampling import MARKOV_SCALE_BLOCK
+
         local_vocab = o.scratch.local_logits.shape[-1] if self.vocabulary_parallel else o.requests.vocab_size
+        can_fuse_markov = self._can_fuse_markov()
+        self.block_scaled_probabilities = bool(
+            getattr(o, "block_scaled_probabilities", False) and can_fuse_markov
+        )
+        self.probability_dtype = torch.bfloat16 if self.block_scaled_probabilities else torch.float32
+        self.probability_scale_shape = (
+            (b, w - 1, (local_vocab + MARKOV_SCALE_BLOCK - 1) // MARKOV_SCALE_BLOCK)
+            if self.block_scaled_probabilities
+            else None
+        )
         self.probability_shape = (b, w - 1, local_vocab)
         self.draft_mass_shape = (b, w - 1, (local_vocab + 255) // 256)
         self.target_mass_shape = (b, w, (local_vocab + 255) // 256)
         self.logits = (torch.zeros((b, 1, local_vocab), dtype=torch.float32, device=device)
                        if generate_proposals and not self.vocabulary_parallel else None)
         self.probabilities = (None if self.sparse_verification
-                              else torch.zeros(self.probability_shape, dtype=torch.float32, device=device))
+                              else torch.zeros(self.probability_shape, dtype=self.probability_dtype, device=device))
+        self.probability_block_scales = (
+            torch.zeros(self.probability_scale_shape, dtype=torch.float32, device=device)
+            if self.block_scaled_probabilities
+            else None
+        )
         self.draft_tile_masses = (torch.zeros(self.draft_mass_shape, dtype=torch.float32, device=device)
                                   if self.vocabulary_parallel else None)
         self.distribution_confidence = (self.vocabulary_parallel and self.draft is not None
@@ -438,6 +487,22 @@ class PreparedParallelDraftRound:
         self.operations = None
         self.proposal_block = None
         self.full_proposal = None
+
+    def _can_fuse_markov(self) -> bool:
+        """Return whether this round (or its paired proposal round) fuses Markov proposals."""
+        return _can_fuse_markov_proposals(
+            self.owner,
+            self.batch,
+            self.width,
+            sparse_verification=self.sparse_verification,
+            vocabulary_parallel=self.vocabulary_parallel,
+            selector=self.selector if self.generate_proposals else None,
+            has_markov=(
+                self.markov is not None
+                if self.generate_proposals
+                else getattr(getattr(self.owner, "forwards", None), "markov", None) is not None
+            ),
+        )
 
     def prepare(self):
         if self.operations is not None:
@@ -561,15 +626,10 @@ class PreparedParallelDraftRound:
                     filter_batch=filter_batch,
                 )
         head = getattr(getattr(o.weights, "draft", None), "markov_head", None)
-        from .markov_sampling import RowScaledFP8MarkovWeight
 
-        # Full-vocabulary transition fusion shares transition weight loads across b=1,2,4 and 8-row batches.
-        fuse_markov = (not sparse_verification and (b in (1, 2, 4) or (b >= 8 and b % 8 == 0))
-            and w > 1 and self.generate_proposals
-            and getattr(o, "block_proposal_broadcast", False) and o.markov_runtime is None
-            and self.selector is None and self.markov is not None
-            and ((isinstance(head, torch.Tensor) and head.dtype == torch.bfloat16 and head.is_contiguous())
-                 or isinstance(head, RowScaledFP8MarkovWeight)))
+        # Full-vocabulary transition fusion shares transition weight loads across b=1 and even batches.
+        fuse_markov = self.generate_proposals and self._can_fuse_markov()
+        use_block_scaled = bool(getattr(self, "block_scaled_probabilities", False))
         use_compact_walk = (
             sparse_verification and not self.proposal_only and w > 1 and self.generate_proposals
             and not fuse_markov and getattr(o, "block_proposal_broadcast", False)
@@ -645,11 +705,17 @@ class PreparedParallelDraftRound:
                 base = draft_logits_example.view(b, w - 1, -1)
             else:
                 base = draft_logits_example.view(b, -1, draft_logits_example.shape[-1])[:, o.logit_offset:o.logit_offset + w - 1]
+            markov_kwargs = (
+                {"block_scales": self.probability_block_scales}
+                if use_block_scaled
+                else {}
+            )
             self.full_proposal = PreparedMarkovProposals(base, o.weights.draft.markov_embedding, head,
                 self.markov_token, self.drafts, self.probabilities, self.valid, o.requests,
                 o.inputs.row_slot_ids[:b], o.inputs.row_generations[:b], o.inputs.live_rows,
                 self.seed, self.base_offset, workspace=None,
-                proposal_capacity=min(w - 1, self.target_token_capacity - 1))
+                proposal_capacity=min(w - 1, self.target_token_capacity - 1),
+                **markov_kwargs)
             self.full_proposal.prepare()
             runtime = getattr(o, "result_runtime", None)
             if runtime is None:
@@ -737,6 +803,8 @@ class PreparedParallelDraftRound:
                 dict(sample_indices=self.metadata.sample_indices, sample_limits=self.metadata.lengths)
                 if compact_target_probs else ({} if chunk_batch is None else dict(chunk_batch=chunk_batch))
             )
+            if use_block_scaled:
+                verify_index_kwargs["draft_block_scales"] = self.probability_block_scales
             verify = PreparedStochasticVerification(
                 self.probabilities,
                 self.drafts,
@@ -862,7 +930,7 @@ class PreparedParallelDraftRound:
         self.rows = self.draft_positions = None
         for name in ("draft_inputs", "markov_token", "before", "active", "candidates", "drafts",
                      "valid", "seed", "offset", "base_offset", "sampled", "logits", "probabilities",
-                     "draft_tile_masses", "draft_confidence"):
+                     "probability_block_scales", "draft_tile_masses", "draft_confidence"):
             setattr(self, name, None)
 
     def _prepare_vocabulary_parallel(self):
@@ -1047,12 +1115,13 @@ class PreparedParallelDraftRound:
         )
 
     def _round(self):
+        prob_dtype = getattr(self, "probability_dtype", torch.float32)
         probabilities = (
             None
             if self.sparse_verification
             else torch.empty(
                 self.probability_shape,
-                dtype=torch.float32,
+                dtype=prob_dtype,
                 device=self.owner.requests.histogram.device,
             )
         )
@@ -1079,12 +1148,32 @@ class PreparedParallelDraftRound:
             values[f"commit.{field}"] = getattr(committed, field)
         return values
 
-    def propose(self, advance_rng=True, allowed=None, *, probabilities, defer_early_embed_prefetch=False):
+    def propose(
+        self,
+        advance_rng=True,
+        allowed=None,
+        *,
+        probabilities,
+        probability_block_scales=None,
+        defer_early_embed_prefetch=False,
+    ):
         if not self.generate_proposals:
             raise RuntimeError("verification-only preparation cannot generate proposals")
         o, b, w = self.owner, self.batch, self.width
         _, proposals, _, _ = self.operations
         device = o.requests.histogram.device
+        use_block_scaled = bool(getattr(self, "block_scaled_probabilities", False))
+        if probability_block_scales is not None and not use_block_scaled:
+            raise ValueError("probability_block_scales requires block_scaled_probabilities")
+        draft_block_scales = (
+            None
+            if not use_block_scaled
+            else (
+                torch.empty(self.probability_scale_shape, dtype=torch.float32, device=device)
+                if probability_block_scales is None
+                else probability_block_scales
+            )
+        )
         from hyperflare_recipes.components.paged_batch import RotaryBatch
         from hyperflare_recipes.components.sm103_inkling2_seams_kernel import loaded_if_ready
 
@@ -1275,7 +1364,13 @@ class PreparedParallelDraftRound:
                 else:
                     base = (draft_logits if getattr(self.draft, "logit_pre_sliced", False)
                             else draft_logits[:, o.logit_offset:o.logit_offset + w - 1])
-                    self.full_proposal.run(base, markov_token, drafts, probabilities, valid, seed, base_offset)
+                    if use_block_scaled:
+                        self.full_proposal.run(
+                            base, markov_token, drafts, probabilities, valid, seed, base_offset,
+                            block_scales=draft_block_scales,
+                        )
+                    else:
+                        self.full_proposal.run(base, markov_token, drafts, probabilities, valid, seed, base_offset)
                 positions = torch.arange(w - 1, device=device)
                 valid = valid & active[:, None] & (positions[None, :] < limits[:, None] - 1)
                 sampled = drafts[:, -1]
@@ -1424,6 +1519,7 @@ class PreparedParallelDraftRound:
             offsets, draft_tile_masses, confidence=draft_confidence,
             support_ids=draft_support_ids, support_probabilities=draft_support_probs,
             early_embed_prefetched=early_embed_prefetched,
+            probability_block_scales=draft_block_scales,
         )
         if advance_rng and self.draft is not None and not fused_commit:
             self.commit_draft_rng(proposal=proposal)
@@ -1505,6 +1601,11 @@ class PreparedParallelDraftRound:
         elif getattr(self, "overlap_context_main", False):
             pending_context = self.context.start_prepare_main(auxiliary, anchors=(logits,))
         limit_kwargs = {} if token_limits is None else {"token_limits": query_limits}
+        draft_scale_kwargs = (
+            {"draft_block_scales": proposal.probability_block_scales}
+            if getattr(proposal, "probability_block_scales", None) is not None
+            else {}
+        )
         committed = None
         if self.vocabulary_parallel:
             target_tile_masses = torch.empty(self.target_mass_shape, dtype=torch.float32, device=logits.device)
@@ -1570,7 +1671,7 @@ class PreparedParallelDraftRound:
                 acc_slice = verify.run_chunk(
                     verify_scratch, probabilities, target_scratch["probabilities"], target_scratch["valid"],
                     row_offset=b0, out=acceptance, drafts=proposal.drafts, draft_valid=proposal.valid,
-                    **limit_kwargs,
+                    **draft_scale_kwargs, **limit_kwargs,
                 )
                 if staged_logprobs is not None:
                     staged_logprobs.stage_chunk(chunk_logits, acc_slice.token_ids, b0, staged, lp_scratch)
@@ -1606,6 +1707,7 @@ class PreparedParallelDraftRound:
                 "sample_indices": metadata.sample_indices,
                 "sample_limits": metadata.lengths,
                 **({"consume_inputs": True} if consume_inputs else {}),
+                **draft_scale_kwargs,
             }
             acceptance = verify.run(
                 verify_scratch, probabilities, logits, target_scratch["valid"],
@@ -1642,6 +1744,7 @@ class PreparedParallelDraftRound:
                     "sample_indices": metadata.sample_indices,
                     "sample_limits": metadata.lengths,
                     **({"consume_inputs": True} if consume_inputs else {}),
+                    **draft_scale_kwargs,
                 }
             elif use_compact:
                 target.run(target_scratch, logits, candidates=proposal.drafts,
@@ -1649,7 +1752,10 @@ class PreparedParallelDraftRound:
                 verify_kwargs = {"consume_inputs": True} if consume_inputs else {}
             else:
                 target.run(target_scratch, logits.view(b, w, -1), candidates=proposal.drafts, **limit_kwargs)
-                verify_kwargs = {"consume_inputs": True} if consume_inputs else {}
+                verify_kwargs = {
+                    **({"consume_inputs": True} if consume_inputs else {}),
+                    **draft_scale_kwargs,
+                }
             acceptance = verify.run(verify_scratch, probabilities, target_scratch["probabilities"],
                 target_scratch["valid"], disjoint=True, drafts=proposal.drafts, draft_valid=proposal.valid,
                 **verify_kwargs, **limit_kwargs)

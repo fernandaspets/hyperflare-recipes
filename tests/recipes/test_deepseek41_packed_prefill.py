@@ -170,6 +170,76 @@ def test_deepseek41_packed_prefill_decoder_rejects_lanes_above_128(monkeypatch, 
             session=None, name="packed-wide", workspace=None,
         )
 
+def test_split_proposal_storage_aliases_narrow_probabilities_onto_wide():
+    from hyperflare_recipes.components.packed_speculation import SplitProposalStorage
+
+    wide = bootstrap._allocate_split_proposal_storage(
+        SplitProposalStorage,
+        128,
+        8,
+        129280,
+        device="cpu",
+        existing_storages=(),
+    )
+    narrow = bootstrap._allocate_split_proposal_storage(
+        SplitProposalStorage,
+        32,
+        8,
+        32320,
+        device="cpu",
+        existing_storages=(wide,),
+    )
+    assert narrow.probabilities.shape == (32, 7, 32320)
+    assert narrow.probabilities.dtype == torch.float32
+    assert narrow.probabilities.is_contiguous()
+    assert narrow.probabilities.data_ptr() == wide.probabilities.data_ptr()
+    # Metadata buffers remain independent between wide and narrow catalogs.
+    assert narrow.drafts.data_ptr() != wide.drafts.data_ptr()
+    assert narrow.candidates.data_ptr() != wide.candidates.data_ptr()
+
+    # Block-scaled BF16 wide storage aliases both narrow FP32 VP probabilities (raw byte view)
+    # and narrow BF16 full-vocab probabilities + FP32 block scales.
+    wide_bf16 = bootstrap._allocate_split_proposal_storage(
+        SplitProposalStorage,
+        64,
+        8,
+        129280,
+        device="cpu",
+        probability_dtype=torch.bfloat16,
+        scale_blocks=1010,
+        existing_storages=(),
+    )
+    narrow_vp = bootstrap._allocate_split_proposal_storage(
+        SplitProposalStorage,
+        32,
+        8,
+        32320,
+        device="cpu",
+        mass_blocks=127,
+        existing_storages=(wide_bf16,),
+    )
+    assert narrow_vp.probabilities.shape == (32, 7, 32320)
+    assert narrow_vp.probabilities.dtype == torch.float32
+    assert narrow_vp.probabilities.is_contiguous()
+    assert narrow_vp.probabilities.data_ptr() == wide_bf16.probabilities.data_ptr()
+    assert narrow_vp.probability_block_scales is None
+
+    narrow_bf16 = bootstrap._allocate_split_proposal_storage(
+        SplitProposalStorage,
+        16,
+        8,
+        129280,
+        device="cpu",
+        probability_dtype=torch.bfloat16,
+        scale_blocks=1010,
+        existing_storages=(wide_bf16,),
+    )
+    assert narrow_bf16.probabilities.dtype == torch.bfloat16
+    assert narrow_bf16.probabilities.data_ptr() == wide_bf16.probabilities.data_ptr()
+    assert narrow_bf16.probability_block_scales is not None
+    assert narrow_bf16.probability_block_scales.data_ptr() == wide_bf16.probability_block_scales.data_ptr()
+    assert narrow_bf16.drafts.data_ptr() != wide_bf16.drafts.data_ptr()
+
 
 def test_packed_prefill_swa_window_matches_solo_at_128_and_diverges_above_128():
     """At length <= 128, packed SWA window indices match solo suffix replay; > 128 resets replay_start."""

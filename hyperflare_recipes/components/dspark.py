@@ -66,6 +66,7 @@ class SpeculativePreparation:
         rng=None,
         generation=None,
         offset=None,
+        block_scaled_probabilities: bool = False,
     ):
         self.forwards = forwards
         self.page_tokens = page_tokens
@@ -82,6 +83,7 @@ class SpeculativePreparation:
         # Only sampling uses the result channel; model forwards receive the collectives above.
         self.result_runtime = result_runtime
         self.block_proposal_broadcast = block_proposal_broadcast
+        self.block_scaled_probabilities = bool(block_scaled_probabilities)
         device = pool.backing.device
         self.rng = SpeculativeRngState.allocate(device, capacity=requests.capacity) if rng is None else rng
         self.generation = torch.zeros_like(requests.generation) if generation is None else generation

@@ -673,29 +673,35 @@ def _split_proposal_storage_bytes(
     *,
     vocabulary_parallel_sampling: bool = False,
     has_rotary_offsets: bool = False,  # Generic SplitProposalStorage support; False for DeepSeek V4.1.
+    block_scaled_probabilities: bool = False,
 ) -> int:
     """Exact per-catalog device bytes allocated by ``SplitProposalStorage.allocate``."""
     if max_batch <= 0 or max_width < 2 or vocab_shard <= 0:
         return 0
     depth = max_width - 1
+    use_block_scaled = block_scaled_probabilities and not vocabulary_parallel_sampling
+    prob_elem_bytes = 2 if use_block_scaled else 4
     total = (
-        max_batch * depth * vocab_shard * 4          # probabilities (float32)
-        + max_batch * max_width * 8                  # candidates (int64)
-        + max_batch * depth * 8                      # drafts (int64)
-        + max_batch * depth                          # valid (bool)
-        + max_batch * 8                              # before (int64)
-        + max_batch                                  # active (bool)
-        + max_batch * depth * 4                      # confidence (float32)
-        + max_batch * 8                              # slots (int64)
-        + max_batch * 8                              # generations (int64)
-        + max_batch                                  # submitted (bool)
-        + max_batch                                  # source_valid (bool)
-        + 4                                          # live_rows (int32[1])
-        + 4                                          # proposal_batch (int32[1])
+        max_batch * depth * vocab_shard * prob_elem_bytes  # probabilities (bfloat16 or float32)
+        + max_batch * max_width * 8                        # candidates (int64)
+        + max_batch * depth * 8                            # drafts (int64)
+        + max_batch * depth                                # valid (bool)
+        + max_batch * 8                                    # before (int64)
+        + max_batch                                        # active (bool)
+        + max_batch * depth * 4                            # confidence (float32)
+        + max_batch * 8                                    # slots (int64)
+        + max_batch * 8                                    # generations (int64)
+        + max_batch                                        # submitted (bool)
+        + max_batch                                        # source_valid (bool)
+        + 4                                                # live_rows (int32[1])
+        + 4                                                # proposal_batch (int32[1])
     )
     if vocabulary_parallel_sampling:
         mass_blocks = (vocab_shard + 255) // 256
         total += max_batch * depth * mass_blocks * 4
+    elif use_block_scaled:
+        scale_blocks = (vocab_shard + 127) // 128
+        total += max_batch * depth * scale_blocks * 4
     if has_rotary_offsets:
         total += max_batch * 8
     return total
@@ -715,6 +721,7 @@ def split_speculative_storage_bytes(
     dp_ep: bool = False,
     dp_ep_narrow_max_fleet_concurrency: int = 0,
     narrow_vocabulary_parallel_sampling: bool = False,
+    block_scaled_probabilities: bool = False,
     text=TEXT_GEOMETRY,
 ) -> int:
     """Persistent per-rank device bytes for split proposal bridge storage and shared packed grammar masks.
@@ -736,14 +743,27 @@ def split_speculative_storage_bytes(
     )
     wide_max_batch = max((batch for batch, _ in wide_shapes), default=0)
     wide_vp = vocabulary_parallel_sampling and not dp_ep and effective_world > 1
+    wide_block_scaled = block_scaled_probabilities and not wide_vp
     wide_vocab_shard = (
         _padded_partition_width(vocab, effective_world, alignment=64) if wide_vp else vocab
     )
+    wide_has_storage = wide_max_batch > 0
     total = _split_proposal_storage_bytes(
         wide_max_batch,
         logical_width,
         wide_vocab_shard,
         vocabulary_parallel_sampling=wide_vp,
+        block_scaled_probabilities=wide_block_scaled,
+    ) if wide_has_storage else 0
+    wide_probs_bytes = (
+        wide_max_batch * (logical_width - 1) * wide_vocab_shard * (2 if wide_block_scaled else 4)
+        if wide_has_storage
+        else 0
+    )
+    wide_scales_bytes = (
+        wide_max_batch * (logical_width - 1) * ((wide_vocab_shard + 127) // 128) * 4
+        if (wide_has_storage and wide_block_scaled)
+        else 0
     )
     narrow_max_batch = 0
     if dp_ep and dp_ep_narrow_max_fleet_concurrency > 0:
@@ -755,17 +775,34 @@ def split_speculative_storage_bytes(
         )
         narrow_max_batch = max((batch for batch, _ in narrow_shapes), default=0)
         narrow_vp = narrow_vocabulary_parallel_sampling and effective_world > 1
+        narrow_block_scaled = block_scaled_probabilities and not narrow_vp
         narrow_vocab_shard = (
             _padded_partition_width(vocab, effective_world, alignment=64)
             if narrow_vp
             else vocab
         )
-        total += _split_proposal_storage_bytes(
-            narrow_max_batch,
-            logical_width,
-            narrow_vocab_shard,
-            vocabulary_parallel_sampling=narrow_vp,
-        )
+        if narrow_max_batch > 0:
+            narrow_bytes = _split_proposal_storage_bytes(
+                narrow_max_batch,
+                logical_width,
+                narrow_vocab_shard,
+                vocabulary_parallel_sampling=narrow_vp,
+                block_scaled_probabilities=narrow_block_scaled,
+            )
+            narrow_probs_bytes = (
+                narrow_max_batch * (logical_width - 1) * narrow_vocab_shard * (2 if narrow_block_scaled else 4)
+            )
+            narrow_scales_bytes = (
+                narrow_max_batch * (logical_width - 1) * ((narrow_vocab_shard + 127) // 128) * 4
+                if narrow_block_scaled
+                else 0
+            )
+            if wide_probs_bytes >= narrow_probs_bytes:
+                # Matches _allocate_split_proposal_storage aliasing narrow probabilities onto wide.
+                narrow_bytes -= narrow_probs_bytes
+            if narrow_scales_bytes > 0 and wide_scales_bytes >= narrow_scales_bytes:
+                narrow_bytes -= narrow_scales_bytes
+            total += narrow_bytes
     if packed_grammar_mask:
         max_split_batch = max(wide_max_batch, narrow_max_batch)
         if max_split_batch > 0:
