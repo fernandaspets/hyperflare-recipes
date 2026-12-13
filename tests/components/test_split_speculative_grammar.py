@@ -431,6 +431,29 @@ def test_unfused_reference_matches_prepared_scores_with_packed_grammar_mask():
         )
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("offset", [0, 1])
+def test_disjoint_packed_grammar_mask_cuda_test_logic_on_cpu(dtype, offset):
+    from tests.components import test_conditional_scores_cuda as cuda_scores
+
+    def check_scores_cpu(reference, candidate, *, mutations=True):
+        before = cuda_scores._request_snapshot(candidate.state)
+        for phase in range(4 if mutations else 1):
+            cuda_scores._apply_score_mutation(candidate, phase)
+            eager_safe, eager_params = reference.prepare_scores()
+            safe, params = candidate.prepare_scores()
+            cuda_scores._exact(safe, eager_safe)
+            cuda_scores._exact(params, eager_params)
+            assert params.shape == (candidate.slots.numel(), 6)
+            for name in ("scores", "maximum", "valid", "packed_top_k", "packed_top_p"):
+                cuda_scores._exact(getattr(candidate, name), getattr(reference, name))
+            cuda_scores._assert_request_unchanged(candidate.state, before)
+
+    cuda_scores._run_disjoint_packed_grammar_mask_case(
+        dtype, offset, device="cpu", check_scores=check_scores_cpu,
+    )
+
+
 def test_packed_plane_distribution_validation_and_parallel_draft_guards():
     op, _, logits = _packed_distribution_case(True)
     slot_3d = torch.full((4, WIDTH, WORDS), -1, dtype=torch.int32)
