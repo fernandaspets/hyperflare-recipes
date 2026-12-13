@@ -178,15 +178,17 @@ def test_stochastic_verification_cpu_block_scaled_guard_handles_meta_fake_and_al
     from types import SimpleNamespace
     from torch._subclasses.fake_tensor import FakeTensor
 
-    monkeypatch.setattr(speculation_mod, "_fake_tensor_mod", SimpleNamespace(FakeTensor=FakeTensor))
-    with FakeTensorMode():
-        fallback_ver = _build_verification("cpu")
-        fallback_ver._prepared = True
-        fallback_out = fallback_ver()
-        assert fallback_out.valid.shape == (batch,)
+    with monkeypatch.context() as mp:
+        mp.setattr(speculation_mod, "_fake_tensor_mod", SimpleNamespace(FakeTensor=FakeTensor))
+        with FakeTensorMode():
+            fallback_ver = _build_verification("cpu")
+            fallback_ver._prepared = True
+            fallback_out = fallback_ver()
+            assert fallback_out.valid.shape == (batch,)
 
     # 3. Real eager CPU tensors are not skipped and forced aliasing raises RuntimeError
-    # (not stripped under python -O).
+    # (not stripped under python -O), including when _fake_tensor_mod is unavailable
+    # (ImportError fallback).
     assert not speculation_mod._is_trace_or_fake_tensor(torch.zeros((1,), dtype=torch.float32))
 
     class _AliasingTensor(torch.Tensor):
@@ -199,6 +201,15 @@ def test_stochastic_verification_cpu_block_scaled_guard_handles_meta_fake_and_al
     real_ver.draft_probs = torch.full((batch, width - 1, vocab), 1.0 / vocab).as_subclass(_AliasingTensor)
     with pytest.raises(RuntimeError, match="aliased caller storage"):
         real_ver()
+
+    with monkeypatch.context() as mp:
+        mp.setattr(speculation_mod, "_fake_tensor_mod", None)
+        assert not speculation_mod._is_trace_or_fake_tensor(torch.zeros((1,), dtype=torch.float32))
+        meta_no_fake_ver = _build_verification("meta")
+        meta_no_fake_ver._prepared = True
+        assert meta_no_fake_ver().valid.device.type == "meta"
+        with pytest.raises(RuntimeError, match="aliased caller storage"):
+            real_ver()
 
 
 @pytest.mark.skipif(

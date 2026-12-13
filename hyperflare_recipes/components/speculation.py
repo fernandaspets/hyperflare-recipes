@@ -2463,8 +2463,10 @@ class PreparedStochasticVerification:
                     raise RuntimeError(
                         "block-scaled draft probability reconstruction must produce a contiguous tensor"
                     )
-                # Skip data_ptr() for meta/fake/functional tensors (no distinct physical
-                # storage during tracing; eager CPU execution always enforces non-aliasing).
+                # Skip data_ptr() for meta, fake, functional, and proxy-mode tensors
+                # (including real tensors observed under an active proxy mode during
+                # tracing; eager CPU execution without proxy mode always enforces
+                # non-aliasing).
                 if (
                     reconstructed.numel() > 0
                     and reconstructed.device.type != "meta"
