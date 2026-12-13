@@ -817,11 +817,13 @@ def test_local_expert_fn_accepts_live_tokens_in_mxfp8_layer_replay():
         expose_valid_tokens=True,
     )
     ep_op = PreparedEpAllToAll(rt, max_local_tokens=strip_cap, hidden_size=hidden, topk=topk, dispatch_codec="mxfp8")
+    assert ep_op.ep_valid_tokens is rt.ep_valid_tokens
 
     base_fn = qual.make_local_expert_fn(total_experts, rank=0, world_size=1, expert_layout="interleaved", device="cpu")
 
     def _checking_experts(vals, ids, weights, a_scales=None, live_tokens=None):
-        out_with_live = base_fn(vals, ids, weights, a_scales=a_scales, live_tokens=rt.ep_valid_tokens)
+        assert live_tokens is ep_op.ep_valid_tokens
+        out_with_live = base_fn(vals, ids, weights, a_scales=a_scales, live_tokens=live_tokens)
         out_without_live = base_fn(vals, ids, weights, a_scales=a_scales)
         assert torch.equal(out_with_live, out_without_live)
         return out_with_live
