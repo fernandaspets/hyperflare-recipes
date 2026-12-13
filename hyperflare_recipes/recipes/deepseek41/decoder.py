@@ -139,7 +139,7 @@ class Scratch:
             )
 
         residual = alloc("scratch.residual", (tokens, 4, 5120))
-        engram_residual = alloc("scratch.engram_residual", (tokens, 4, 5120))
+        engram_residual = alloc("scratch.engram_residual", (tokens, 4, 5120)) if include_engram else residual
         pre_mix = alloc("scratch.pre_mix", (tokens, 4), torch.float32)
         attn_mix = alloc("scratch.attn_mix", (tokens, 4), torch.float32)
         attention_hc = alloc_mhc("attention_hc")
@@ -478,9 +478,8 @@ class PreparedDecoderBoundary:
                     name=name + ".boundary_norm_gather.1").functional(session=session)
             if packing is not None:
                 suffix_rows = getattr(packing, "capacity", 128)
-                suffix_key = "" if suffix_rows == 128 else f".{suffix_rows}"
-                suffix_in = declaration_tensor(examples, f"row_shard.boundary_suffix_in{suffix_key}", (suffix_rows, 25648), torch.bfloat16, dev)
-                suffix_out = declaration_tensor(examples, f"row_shard.boundary_suffix_out{suffix_key}",
+                suffix_in = declaration_tensor(examples, "row_shard.boundary_suffix_in", (suffix_rows, 25648), torch.bfloat16, dev)
+                suffix_out = declaration_tensor(examples, "row_shard.boundary_suffix_out",
                                                 (shard.world_size * suffix_rows, 25648), torch.bfloat16, dev)
                 self.suffix_gather = PreparedChunkedGatherShards(
                     suffix_in, suffix_out, runtime=runtime, session=session, coordinator=coordinator,
@@ -3185,20 +3184,29 @@ class PreparedDecoder:
             self.packing = PreparedDecoderSuffix(metadata)
         self.output_metadata = metadata if self.packing is None else self.packing.metadata
         output_world = 1 if self.dp_ep else weights.shard.world_size
-        suffix_include_engram = not self.ep_local_only
+        # Suffix packing forbids Engram at index >= decoder_start and _prepare_head reads
+        # self.scratch exclusively, so output_scratch needs neither EngramScratch nor logits.
         if self.packing is None:
             self.output_scratch = scratch
         elif examples is None:
             self.output_scratch = Scratch.allocate(
-                self.packing.capacity, scratch.hidden.shape[0], output_world, scratch.embedding.device,
-                include_engram=suffix_include_engram)
+                self.packing.capacity, 0, output_world, scratch.embedding.device,
+                local_logits_rows=0, full_logits_rows=0, include_engram=False)
         else:
-            output_key = ("decoder.output_scratch", self.packing.capacity, scratch.hidden.shape[0],
-                          output_world, scratch.embedding.device, suffix_include_engram)
+            output_device = torch.device(scratch.embedding.device)
+            if output_device.type == "cuda" and output_device.index is None:
+                output_device = torch.device("cuda", torch.cuda.current_device())
+            output_key = ("decoder.output_scratch", self.packing.capacity, output_world, output_device)
             if output_key not in examples:
+                # Keep suffix declaration tensors in a dedicated sub-dict so different suffix
+                # capacities share backing storage without ever aliasing encoder scratch.
+                output_examples = examples.setdefault(
+                    ("decoder.output_scratch_examples", output_world, output_device), {}
+                )
                 examples[output_key] = Scratch.allocate(
-                    self.packing.capacity, scratch.hidden.shape[0], output_world, scratch.embedding.device,
-                    include_engram=suffix_include_engram)
+                    self.packing.capacity, 0, output_world, output_device,
+                    local_logits_rows=0, full_logits_rows=0,
+                    examples=output_examples, include_engram=False)
             self.output_scratch = examples[output_key]
         if suffix_runtime is not None and not _runtime_accepts(suffix_runtime, self.output_scratch.attention.output):
             suffix_runtime = None
@@ -3212,7 +3220,12 @@ class PreparedDecoder:
             self.auxiliary_shape = (self.output_metadata.token_ids.numel(), len(self.index_capture_layers),
                                     weights.config.draft.index_topk)
             self.auxiliary_dtype = torch.int32
-            self.auxiliary = torch.zeros(self.auxiliary_shape, dtype=torch.int32, device=metadata.positions.device)
+            self.auxiliary = (
+                torch.zeros(self.auxiliary_shape, dtype=torch.int32, device=metadata.positions.device)
+                if 0 in self.auxiliary_shape else
+                declaration_tensor(examples, "decoder.auxiliary", self.auxiliary_shape,
+                                   torch.int32, metadata.positions.device)
+            )
         else:
             self.index_capture_layers = ()
             self.aux_layers = () if (self.encoder_only or weights.draft is None) else weights.config.draft.target_layers
@@ -3220,7 +3233,16 @@ class PreparedDecoder:
                 raise ValueError("bounded decoder feedback requires draft target layers after its global-KV boundary")
             self.auxiliary_shape = (0, 0) if self.encoder_only else (self.output_metadata.token_ids.numel(), len(self.aux_layers) * 5120)
             self.auxiliary_dtype = torch.bfloat16
-            self.auxiliary = None if self.encoder_only else torch.zeros(self.auxiliary_shape, dtype=torch.bfloat16, device=metadata.positions.device)
+            if self.encoder_only:
+                self.auxiliary = None
+            elif 0 in self.auxiliary_shape:
+                self.auxiliary = torch.zeros(self.auxiliary_shape, dtype=torch.bfloat16,
+                                             device=metadata.positions.device)
+            else:
+                self.auxiliary = declaration_tensor(
+                    examples, "decoder.auxiliary", self.auxiliary_shape,
+                    torch.bfloat16, metadata.positions.device,
+                )
         self.safe_tokens = torch.zeros_like(metadata.token_ids) if self.vision is not None else metadata.token_ids
         self.embedding = PreparedEmbedding(weights.embedding, self.safe_tokens, scratch.embedding,
             num_rows=metadata.live_counts[:1], session=session, name=name + ".embedding").functional(session=session, dynamic_inputs=True)
