@@ -13,7 +13,7 @@ import torch
 
 from hyperflare_recipes.components.paged_batch import Metadata
 from hyperflare_recipes.components.parallel import TensorParallelShard
-from hyperflare_recipes.recipes.deepseek41 import decoder
+from hyperflare_recipes.recipes.deepseek41 import bootstrap, decoder
 from hyperflare_recipes.recipes.deepseek41.config import DFly2Config, ModelConfig
 from hyperflare_recipes.recipes.deepseek41.decoder import PreparedDecoderBoundary, Scratch
 from hyperflare_recipes.recipes.deepseek41.pool import ContinuationPool
@@ -44,6 +44,8 @@ def _overlap(left: torch.Tensor, right: torch.Tensor) -> bool:
 
 
 def _make_stub_decoder_env(monkeypatch, *, draft_config=None, has_draft=False):
+    head_calls: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
+
     class FakeLayer:
         def __init__(self, index, layer_weights, tables, layer_scratch, layer_metadata, *args, **kwargs):
             self.index = index
@@ -61,6 +63,16 @@ def _make_stub_decoder_env(monkeypatch, *, draft_config=None, has_draft=False):
             self.target = target
             self.packing = packing
 
+    class FakeVocabProjection:
+        def __init__(self, hidden, head, local_logits, output, **kwargs):
+            self.hidden = hidden
+            self.local_logits = local_logits
+            self.output = output
+            head_calls.append((hidden, local_logits, output))
+
+        def functional(self, **kwargs):
+            return self
+
     monkeypatch.setattr(decoder, "PreparedTableRequests", lambda *args, **kwargs: None)
     monkeypatch.setattr(
         decoder, "PreparedEmbedding", lambda *args, **kwargs: SimpleNamespace(functional=lambda **kw: None)
@@ -68,8 +80,8 @@ def _make_stub_decoder_env(monkeypatch, *, draft_config=None, has_draft=False):
     monkeypatch.setattr(decoder, "Rotary", lambda *args, **kwargs: None)
     monkeypatch.setattr(decoder, "PreparedLayer", FakeLayer)
     monkeypatch.setattr(decoder, "PreparedDecoderBoundary", FakeBoundary)
+    monkeypatch.setattr(decoder, "PreparedVocabularyProjection", FakeVocabProjection)
     monkeypatch.setattr(decoder, "register_finalizer", lambda *args, **kwargs: None)
-    monkeypatch.setattr(decoder.PreparedDecoder, "_prepare_head", lambda *args, **kwargs: None)
 
     model_cfg = ModelConfig(
         {
@@ -102,6 +114,7 @@ def _make_stub_decoder_env(monkeypatch, *, draft_config=None, has_draft=False):
         embedding=torch.zeros((16, 5120), dtype=torch.bfloat16),
         norm=torch.ones(5120, dtype=torch.bfloat16),
         head=torch.zeros((16, 5120), dtype=torch.bfloat16),
+        head_calls=head_calls,
     )
     return weights, pool
 
@@ -126,10 +139,18 @@ def test_scratch_allocate_no_engram_reuses_residual_and_slices_cleanly():
     assert sliced.hidden.shape == (0, 5120)
 
 
+@pytest.mark.parametrize("order", ["descending", "ascending_unseeded", "ascending_preseeded"])
 @pytest.mark.parametrize("dp_ep,expected_world,max_shared_mb", [(True, 1, 460.0), (False, 4, 350.0)])
 def test_wide_packed_prefill_output_scratch_omits_engram_logits_and_shares_storage(
-    monkeypatch, dp_ep, expected_world, max_shared_mb
+    monkeypatch, dp_ep, expected_world, max_shared_mb, order
 ):
+    """Validate suffix output_scratch sharing across descending, unseeded ascending, and pre-seeded ascending orders.
+
+    `bootstrap.prepare` constructs solo `terminal_prefill` (cap 128) followed by `packed_prefill_shapes()`
+    in ascending suffix-capacity order (256 -> 512 -> 1024). Without pre-seeding, ascending declaration
+    allocates separate slabs per capacity; with `_preseed_decoder_suffix_examples`, ascending production
+    order realizes the exact same single-slab footprint as descending declaration.
+    """
     weights, pool = _make_stub_decoder_env(monkeypatch)
     examples: dict = {}
 
@@ -139,13 +160,35 @@ def test_wide_packed_prefill_output_scratch_omits_engram_logits_and_shares_stora
         2048, 16, expected_world, "cpu", candidate_tokens=128, examples=examples
     )
 
-    shapes = (
-        ("w_b8_w256_p2048", 8, 256, 2048, 1024),
-        ("w_b4_w512_p2048", 4, 512, 2048, 512),
-        ("w_b2_w1024_p2048", 2, 1024, 2048, 256),
-        ("solo_2048", 1, 2048, 2048, 128),
-        ("solo_256_diff_samples", 1, 256, 256, 128),
-    )
+    if order == "descending":
+        shapes = (
+            ("w_b8_w256_p2048", 8, 256, 2048, 1024),
+            ("w_b4_w512_p2048", 4, 512, 2048, 512),
+            ("w_b2_w1024_p2048", 2, 1024, 2048, 256),
+            ("solo_2048", 1, 2048, 2048, 128),
+            ("solo_256_diff_samples", 1, 256, 256, 128),
+        )
+    else:
+        # Production order: solo terminal_prefill (128) then WIDE_PACKED_PREFILL_CANDIDATES (256, 512, 1024).
+        shapes = (
+            ("solo_256_diff_samples", 1, 256, 256, 128),
+            ("solo_2048", 1, 2048, 2048, 128),
+            ("w_b2_w1024_p2048", 2, 1024, 2048, 256),
+            ("w_b4_w512_p2048", 4, 512, 2048, 512),
+            ("w_b8_w256_p2048", 8, 256, 2048, 1024),
+        )
+        if order == "ascending_preseeded":
+            max_suffix_cap, max_aux_rows = bootstrap._preseed_decoder_suffix_examples(
+                examples,
+                prefill_capacities=(128, 256, 2048),
+                packed_prefill_shapes=((2, 1024, 2048), (4, 512, 2048), (8, 256, 2048)),
+                decoder_start=weights.config.decoder_start,
+                output_world=expected_world,
+                world_size=weights.shard.world_size,
+                device="cpu",
+            )
+            assert (max_suffix_cap, max_aux_rows) == (1024, 0)
+
     decoders = {}
     for name, batch, req_tokens, packed_tokens, expected_cap in shapes:
         meta = Metadata.allocate(packed_tokens, batch, 10, "cpu", max_query_tokens=req_tokens)
@@ -181,7 +224,8 @@ def test_wide_packed_prefill_output_scratch_omits_engram_logits_and_shares_stora
     full_tensors = tuple(_flatten_scratch_tensors(prefill_storage))
     largest_tensors = tuple(_flatten_scratch_tensors(largest))
     for name, _, _, _, expected_cap in shapes:
-        out = decoders[name].output_scratch
+        dec = decoders[name]
+        out = dec.output_scratch
         assert out.engram is None
         assert out.engram_residual is out.residual
         assert out.embedding.shape == (expected_cap, 5120)
@@ -193,18 +237,28 @@ def test_wide_packed_prefill_output_scratch_omits_engram_logits_and_shares_stora
         assert len(out_tensors) == len(largest_tensors)
         for cur, top in zip(out_tensors, largest_tensors, strict=True):
             assert cur.is_contiguous()
-            if cur.nbytes > 0:
+            if cur.nbytes > 0 and order != "ascending_unseeded":
                 assert cur.data_ptr() == top.data_ptr()
                 assert cur.untyped_storage()._cdata == top.untyped_storage()._cdata
         assert all(not _overlap(cur, enc) for cur in out_tensors for enc in full_tensors)
+        # Real _prepare_head ran: head_hidden and local_logits must read encoder scratch, never output_scratch.
+        assert dec.head_hidden.nbytes > 0
+        assert dec.local_logits.nbytes > 0
+        assert all(not _overlap(dec.head_hidden, cur) for cur in out_tensors)
+        assert all(not _overlap(dec.local_logits, cur) for cur in out_tensors)
 
     all_output_tensors = [
         t for name, _, _, _, _ in shapes for t in _flatten_scratch_tensors(decoders[name].output_scratch)
     ]
     shared_bytes = _unique_storage_bytes(all_output_tensors)
     single_1024_bytes = _unique_storage_bytes(largest_tensors)
-    assert shared_bytes == single_1024_bytes
-    assert shared_bytes < max_shared_mb * 1e6
+    if order == "ascending_unseeded":
+        # Ascending without pre-seeding allocates 128 + 256 + 512 + 1024 = 1.875x single slab.
+        assert shared_bytes > single_1024_bytes
+        assert shared_bytes < 1.90 * single_1024_bytes
+    else:
+        assert shared_bytes == single_1024_bytes
+        assert shared_bytes < max_shared_mb * 1e6
 
     # Unshared path (`examples=None`) still strips dead Engram and logits without aliasing shared examples.
     meta_solo = Metadata.allocate(2048, 2, 10, "cpu", max_query_tokens=1024)
@@ -476,4 +530,171 @@ def test_decoder_auxiliary_shares_declaration_tensor_for_dspark_and_dfly2(monkey
         assert aux.untyped_storage()._cdata == top_dfly2.untyped_storage()._cdata
 
     del dspark_aux, dfly2_aux, storage, examples, dfly2_examples
+    gc.collect()
+
+
+def test_decoder_auxiliary_isolates_wide_and_narrow_and_zeroes_on_reuse(monkeypatch):
+    """Wide/Narrow auxiliary declarations stay in separate `(output_world, device)` sub-dicts and zero on reuse."""
+    dspark_draft_cfg = SimpleNamespace(target_layers=(24, 28, 32, 36))
+    weights, pool = _make_stub_decoder_env(monkeypatch, draft_config=dspark_draft_cfg, has_draft=True)
+    examples: dict = {}
+    wide_storage = Scratch.allocate(2048, 8, 1, "cpu", candidate_tokens=128)
+    narrow_storage = Scratch.allocate(2048, 8, 4, "cpu", candidate_tokens=128)
+
+    meta_512 = Metadata.allocate(2048, 4, 10, "cpu", max_query_tokens=512)
+    wide_512 = decoder.PreparedDecoder(
+        weights, None, wide_storage.rows(2048, 4), meta_512, pool, mode="prefill",
+        runtime=None, vocabulary_runtime=None, coordinator=None, session=None,
+        name="wide_512", workspace=None, examples=examples, dp_ep=True, ep_runtime=object(),
+    )
+    narrow_512 = decoder.PreparedDecoder(
+        weights, None, narrow_storage.rows(2048, 4), meta_512, pool, mode="prefill",
+        runtime=None, vocabulary_runtime=None, coordinator=None, session=None,
+        name="narrow_512", workspace=None, examples=examples, dp_ep=False,
+    )
+    assert wide_512.auxiliary.shape == (512, 4 * 5120)
+    assert narrow_512.auxiliary.shape == (512, 4 * 5120)
+    assert (
+        wide_512.auxiliary.untyped_storage()._cdata
+        != narrow_512.auxiliary.untyped_storage()._cdata
+    )
+
+    # Pollute the backing view and verify subsequent smaller-capacity reuse zeroes the returned view.
+    wide_512.auxiliary.fill_(3.0)
+    meta_256 = Metadata.allocate(2048, 2, 10, "cpu", max_query_tokens=1024)
+    wide_256 = decoder.PreparedDecoder(
+        weights, None, wide_storage.rows(2048, 2), meta_256, pool, mode="prefill",
+        runtime=None, vocabulary_runtime=None, coordinator=None, session=None,
+        name="wide_256", workspace=None, examples=examples, dp_ep=True, ep_runtime=object(),
+    )
+    assert wide_256.auxiliary.shape == (256, 4 * 5120)
+    assert wide_256.auxiliary.untyped_storage()._cdata == wide_512.auxiliary.untyped_storage()._cdata
+    assert torch.count_nonzero(wide_256.auxiliary).item() == 0
+
+    del wide_512, narrow_512, wide_256, wide_storage, narrow_storage, examples
+    gc.collect()
+
+
+@pytest.mark.parametrize(
+    "dp_ep,vocabulary_parallel,compact_logits",
+    [(True, False, False), (True, False, True), (False, False, False), (False, True, False)],
+)
+def test_prepare_head_reads_encoder_scratch_never_output_scratch(
+    monkeypatch, dp_ep, vocabulary_parallel, compact_logits
+):
+    """Pin that real `PreparedDecoder._prepare_head` reads `self.scratch`, never `output_scratch`."""
+    weights, pool = _make_stub_decoder_env(monkeypatch)
+    output_world = 1 if dp_ep else weights.shard.world_size
+    examples: dict = {}
+    prefill_storage = Scratch.allocate(
+        2048, 8, output_world, "cpu", candidate_tokens=128, examples=examples
+    )
+    meta = Metadata.allocate(2048, 8, 10, "cpu", max_query_tokens=256)
+    dec = decoder.PreparedDecoder(
+        weights,
+        None,
+        prefill_storage.rows(2048, 8),
+        meta,
+        pool,
+        mode="prefill",
+        runtime=None,
+        vocabulary_runtime=None,
+        coordinator=None,
+        session=None,
+        name="head_check",
+        workspace=None,
+        examples=examples,
+        encoder_only=False,
+        vocabulary_parallel=vocabulary_parallel,
+        compact_logits=compact_logits,
+        dp_ep=dp_ep,
+        ep_runtime=object() if dp_ep else None,
+    )
+    assert dec.packing is not None and dec.packing.capacity == 1024
+    assert dec.output_scratch.hidden.shape == (0, 5120)
+    assert dec.output_scratch.local_logits.numel() == 0
+    assert dec.output_scratch.logits.numel() == 0
+
+    assert len(weights.head_calls) == 1
+    proj_hidden, proj_local, proj_output = weights.head_calls[0]
+    assert dec.head_hidden.shape == (8, 5120)
+    assert proj_hidden.data_ptr() == prefill_storage.hidden.data_ptr()
+    assert proj_local.data_ptr() == prefill_storage.local_logits.data_ptr()
+    assert proj_output.nbytes > 0
+    assert dec.local_logits.nbytes > 0
+
+    out_tensors = tuple(_flatten_scratch_tensors(dec.output_scratch))
+    for head_tensor in (dec.head_hidden, dec.local_logits, proj_hidden, proj_local, proj_output):
+        assert all(not _overlap(head_tensor, out_t) for out_t in out_tensors)
+
+    del dec, prefill_storage, examples
+    gc.collect()
+
+
+def test_bootstrap_preseed_enables_single_slab_sharing_in_ascending_order(monkeypatch):
+    """Verify `bootstrap._preseed_decoder_suffix_examples` collapses ascending declarations across all 3 families."""
+    dspark_draft_cfg = SimpleNamespace(target_layers=(24, 28, 32))
+    weights, pool = _make_stub_decoder_env(monkeypatch, draft_config=dspark_draft_cfg, has_draft=True)
+
+    # 1. Export 2 Option A (`wide_packed_prefill=False`): suffix cap stays 128; aux covers 2048 without boundary pre-seed.
+    opt_a_examples: dict = {}
+    opt_a_caps = bootstrap._preseed_decoder_suffix_examples(
+        opt_a_examples,
+        prefill_capacities=(128, 256, 512, 1024, 2048, 4096),
+        packed_prefill_shapes=((4, 128, 512), (8, 128, 1024), (16, 128, 1024), (16, 128, 2048)),
+        decoder_start=20,
+        output_world=1,
+        world_size=4,
+        device="cpu",
+        draft_config=dspark_draft_cfg,
+        packed_speculative_shapes=((64, 384), (256, 1536)),
+        preseed_boundary_suffix=False,
+    )
+    assert opt_a_caps == (128, 2048)
+    assert ("row_shard.boundary_suffix_in", torch.bfloat16, torch.device("cpu")) not in opt_a_examples
+    assert ("decoder.output_scratch", 128, 1, torch.device("cpu")) in opt_a_examples
+
+    # 2. Export 3 (`wide_packed_prefill=True`, production ascending order): pre-seeding collapses
+    #    output_scratch + auxiliary + (when row_shard_dma) boundary_suffix to one slab each.
+    examples: dict = {}
+    preseed_caps = bootstrap._preseed_decoder_suffix_examples(
+        examples,
+        prefill_capacities=(128, 256, 512, 1024, 2048, 4096),
+        packed_prefill_shapes=((2, 1024, 2048), (4, 512, 2048), (8, 256, 2048)),
+        decoder_start=20,
+        output_world=4,
+        world_size=4,
+        device="cpu",
+        draft_config=dspark_draft_cfg,
+        preseed_boundary_suffix=True,
+    )
+    assert preseed_caps == (1024, 1024)
+
+    storage = Scratch.allocate(2048, 8, 4, "cpu", candidate_tokens=128)
+    ascending_shapes = ((1, 2048, 2048, 128), (2, 1024, 2048, 256), (4, 512, 2048, 512), (8, 256, 2048, 1024))
+    decs = []
+    for batch, req_tokens, packed_tokens, expected_cap in ascending_shapes:
+        meta = Metadata.allocate(packed_tokens, batch, 10, "cpu", max_query_tokens=req_tokens)
+        dec = decoder.PreparedDecoder(
+            weights, None, storage.rows(packed_tokens, batch), meta, pool, mode="prefill",
+            runtime=None, vocabulary_runtime=None, coordinator=None, session=None,
+            name=f"asc_{expected_cap}", workspace=None, examples=examples, dp_ep=False,
+        )
+        assert dec.packing.capacity == expected_cap
+        decs.append(dec)
+
+    top_out = decs[-1].output_scratch
+    top_aux = decs[-1].auxiliary
+    assert top_aux.shape == (1024, 3 * 5120)
+    for dec in decs:
+        assert dec.output_scratch.embedding.untyped_storage()._cdata == top_out.embedding.untyped_storage()._cdata
+        assert dec.auxiliary.untyped_storage()._cdata == top_aux.untyped_storage()._cdata
+
+    boundary_in_1024, boundary_out_1024 = decoder._boundary_suffix_gather_tensors(examples, 1024, 4, "cpu")
+    for cap in (128, 256, 512, 1024):
+        b_in, b_out = decoder._boundary_suffix_gather_tensors(examples, cap, 4, "cpu")
+        assert b_in.untyped_storage()._cdata == boundary_in_1024.untyped_storage()._cdata
+        assert b_out.untyped_storage()._cdata == boundary_out_1024.untyped_storage()._cdata
+
+    del decs, storage, examples, opt_a_examples
     gc.collect()
