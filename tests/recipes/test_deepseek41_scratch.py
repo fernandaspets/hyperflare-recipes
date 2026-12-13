@@ -664,12 +664,20 @@ def test_decoder_shares_verification_staging_and_suffix_output_scratch(monkeypat
     shared_suffix = prefill_decoders[1024].output_scratch
     assert prefill_decoders[256].output_scratch is shared_suffix
     assert shared_suffix.embedding.shape == (128, 5120)
+    assert shared_suffix.engram is None
+    assert shared_suffix.engram_residual is shared_suffix.residual
+    assert shared_suffix.hidden.shape == (0, 5120)
+    assert shared_suffix.local_logits.numel() == 0
+    assert shared_suffix.logits.numel() == 0
     assert prefill_decoders[128].packing is None
     assert prefill_decoders[128].output_scratch.embedding.data_ptr() == prefill_storage.embedding.data_ptr()
-    for suffix_tensor, full_tensor in zip(
-        _flatten_scratch_tensors(shared_suffix), _flatten_scratch_tensors(prefill_storage), strict=True
-    ):
-        assert not _overlap(suffix_tensor, full_tensor)
+    suffix_tensors = tuple(_flatten_scratch_tensors(shared_suffix))
+    full_tensors = tuple(_flatten_scratch_tensors(prefill_storage))
+    assert all(
+        not _overlap(suffix_tensor, full_tensor)
+        for suffix_tensor in suffix_tensors
+        for full_tensor in full_tensors
+    )
 
     tp256_layers = [(idx, scr) for name, idx, scr, _ in layer_records if name.startswith("tp_256.")]
     assert len(tp256_layers) == 40
