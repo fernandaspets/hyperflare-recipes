@@ -393,10 +393,25 @@ def test_packed_grammar_mask_publishes_drafts_and_binds_only_split_verifiers(reg
     assert mask.dtype == torch.int32 and mask.is_contiguous() and not mask.any()
     known_spec_inputs = prep_contract.text_inputs("speculative")
     assert "packed_grammar_mask" not in known_spec_inputs
+    contracts = {
+        entry["graph"]: entry
+        for entry in prep_contract.graph_contracts(
+            {name: sig for name, _, sig in records},
+            {"speculative": known_spec_inputs},
+            continuation=prep_contract.state_view("state_pool", 64),
+            pending=prep_contract.state_view("request_pending_token", 8),
+        )
+    }
     for name, forward, signature in records:
         batch = signature.batch_capacity
         assert "packed_grammar_drafts" not in signature.inputs
         assert ("packed_grammar_mask" in signature.inputs) == name.startswith("packed-verify")
+        contract_buffers = {entry["buffer"] for entry in contracts[name]["inputs"]}
+        # packed_grammar_mask is a transport-level ExecutionManifest input_binding (like logprob_*),
+        # intentionally omitted from ModelContract.graphs[].inputs to keep the Protobuf schema unchanged.
+        assert "packed_grammar_mask" not in contract_buffers
+        assert "packed_grammar_drafts" not in contract_buffers
+        assert contract_buffers <= set(signature.inputs)
         if name.startswith("packed-proposal"):
             assert forward.grammar_drafts.data_ptr() == drafts.data_ptr()
             assert forward.grammar_drafts.shape == (batch, depth)
