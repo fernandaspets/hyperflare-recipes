@@ -35,11 +35,11 @@ class Inputs:
         num_requests = int(a["page_table"].shape[0])
         has_request_map = a.get("request_ids") is not None or a.get("query_start_loc") is not None
         distinct_request_pages = has_request_map and num_requests > 1
+        budget_pages = max(1, _MAX_BENCHMARK_CACHE_BYTES // cache_row_bytes)
         if distinct_request_pages:
-            max_pool_pages = max(pages, num_requests, _MAX_BENCHMARK_CACHE_BYTES // cache_row_bytes)
-            pool_pages = min(num_requests * pages, max_pool_pages)
+            pool_pages = min(num_requests * pages, budget_pages)
         else:
-            pool_pages = pages
+            pool_pages = min(pages, budget_pages)
         a["index_k_cache"] = torch.empty_strided(
             (pool_pages, page_bytes), cache_stride, dtype=torch.uint8, device=device
         )
@@ -53,7 +53,7 @@ class Inputs:
         self.expanded_page_table = None
         rows = int(a["q_mxfp4"].shape[0])
         if distinct_request_pages:
-            step = pool_pages // num_requests
+            step = max(1, pool_pages // num_requests)
             req_bases = torch.arange(num_requests, dtype=torch.int32, device=device) * step
             a["page_table"].copy_(
                 (req_bases[:, None] + torch.arange(pages, dtype=torch.int32, device=device)[None]) % pool_pages
@@ -67,7 +67,7 @@ class Inputs:
             if num_requests != rows:
                 self.expanded_page_table = a["page_table"][row_reqs.long()].contiguous()
         else:
-            a["page_table"].copy_(torch.arange(pages, dtype=torch.int32, device=device)[None])
+            a["page_table"].copy_(torch.arange(pages, dtype=torch.int32, device=device)[None] % pool_pages)
             if a.get("request_ids") is not None:
                 a["request_ids"].zero_()
             if a.get("query_start_loc") is not None:

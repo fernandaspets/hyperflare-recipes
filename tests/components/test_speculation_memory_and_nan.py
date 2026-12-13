@@ -51,6 +51,87 @@ def test_stochastic_verification_inplace_mask_omits_safe_prob_copies():
     assert verification.dummy is None
 
 
+@pytest.mark.parametrize("vocab", [64, 70])
+def test_stochastic_verification_cpu_block_scaled_reconstruction_is_non_aliasing(monkeypatch, vocab):
+    """CPU block-scaled draft reconstruction matches reference and never aliases caller draft_probs."""
+    from hyperflare_recipes.components import speculation as speculation_mod
+
+    batch, width, scale_block = 2, 3, 32
+    scale_blocks = (vocab + scale_block - 1) // scale_block
+    torch.manual_seed(4100 + vocab)
+
+    requests = DeviceRequestState.allocate("cpu", vocab_size=vocab, capacity=4)
+    requests.status[:batch] = 1
+    requests.generation[:batch] = 1
+    rng = SpeculativeRngState.allocate("cpu", capacity=4)
+    rng.generation[:batch] = 1
+
+    # Construct normalized block-scaled BF16 draft probabilities and FP32 block scales.
+    raw = torch.rand((batch, width - 1, vocab), dtype=torch.float32) + 0.05
+    raw = raw / raw.sum(dim=-1, keepdim=True)
+    scales = torch.empty((batch, width - 1, scale_blocks), dtype=torch.float32)
+    scaled_bf16 = torch.empty((batch, width - 1, vocab), dtype=torch.bfloat16)
+    for blk in range(scale_blocks):
+        lo = blk * scale_block
+        hi = min(vocab, lo + scale_block)
+        block_max = raw[..., lo:hi].amax(dim=-1, keepdim=True).clamp_min(1e-6)
+        scales[..., blk] = block_max.squeeze(-1)
+        scaled_bf16[..., lo:hi] = (raw[..., lo:hi] / block_max).to(torch.bfloat16)
+    # Renormalize scales so reconstructed mass == 1.0 within tolerance.
+    recon_ref = scaled_bf16.float() * scales.repeat_interleave(scale_block, dim=-1)[..., :vocab]
+    scales = scales / recon_ref.sum(dim=-1, keepdim=True)
+    recon_ref = scaled_bf16.float() * scales.repeat_interleave(scale_block, dim=-1)[..., :vocab]
+
+    draft_ids = torch.zeros((batch, width - 1), dtype=torch.int64)
+    target_probs = recon_ref.new_full((batch, width, vocab), 1.0 / vocab)
+    slots = torch.arange(batch, dtype=torch.int32)
+    generations = torch.ones(batch, dtype=torch.int64)
+    live_rows = torch.tensor([batch], dtype=torch.int32)
+
+    captured_draft_probs: list[torch.Tensor] = []
+
+    def _stub_verify_chain(draft_p, ids, target_p, indep, emitted, *, seed, offset):
+        captured_draft_probs.append(draft_p.clone())
+        emitted.fill_(width - 1)
+        return torch.zeros((batch, width), dtype=torch.int64), indep, emitted
+
+    monkeypatch.setattr(speculation_mod, "verify_chain", _stub_verify_chain)
+
+    verification = PreparedStochasticVerification(
+        scaled_bf16,
+        draft_ids,
+        target_probs,
+        requests,
+        slots,
+        generations,
+        live_rows,
+        rng=rng,
+        draft_block_scales=scales,
+        draft_scale_block=scale_block,
+    )
+    verification._prepared = True
+    bf16_before = scaled_bf16.clone()
+    out_bf16 = verification()
+    assert out_bf16.valid.all()
+    assert torch.equal(scaled_bf16, bf16_before), "BF16 draft_probs mutated in place"
+    assert torch.equal(captured_draft_probs[-1], recon_ref)
+
+    # Even if a caller/future invariant changes draft_prob_dtype to FP32, the
+    # in-place `.mul_` must copy first and leave caller storage untouched.
+    fp32_caller = scaled_bf16.float().contiguous()
+    fp32_before = fp32_caller.clone()
+    assert not torch.equal(fp32_before, recon_ref), "scales must alter values so aliasing is observable"
+
+    verification.draft_prob_dtype = torch.float32
+    verification.draft_probs = fp32_caller
+    out_fp32 = verification()
+    assert out_fp32.valid.all()
+    assert torch.equal(fp32_caller, fp32_before), (
+        "FP32 draft_probs aliased and mutated in place"
+    )
+    assert torch.equal(captured_draft_probs[-1], recon_ref)
+
+
 @pytest.mark.skipif(
     os.environ.get("FLARE_RUN_CUDA_TESTS") != "1" or not torch.cuda.is_available(),
     reason="requires FLARE_RUN_CUDA_TESTS=1 and CUDA",

@@ -266,6 +266,82 @@ def test_mxfp4_indexer_validates_request_ids_and_fixture_bind_arguments(monkeypa
     )
 
 
+def test_mxfp4_indexer_fixture_bounds_interleaved_wide_cache_both_branches(monkeypatch):
+    """Both distinct-request and single-request fixture branches honor _MAX_BENCHMARK_CACHE_BYTES."""
+    slab_stride = 113_920
+    page_size = 64
+    page_bytes = page_size * 68
+    wide_pages = 16_384
+    rows = 8
+    req_count = 4
+
+    # Use a small synthetic cap proportional to slab_stride so the test executes
+    # instantaneously on CPU while exercising wide_pages >> budget_pages.
+    budget_pages = 12
+    monkeypatch.setattr(mxfp4_fixture, "_MAX_BENCHMARK_CACHE_BYTES", budget_pages * slab_stride)
+
+    interleaved_proto = torch.empty((2, slab_stride), dtype=torch.uint8)[:, :page_bytes]
+    assert interleaved_proto.stride() == (slab_stride, 1)
+
+    fake_state = SimpleNamespace(
+        caps=SimpleNamespace(max_page_table_width=wide_pages, page_size=page_size),
+        quantize_query=lambda q, q_mxfp4, q_scales: None,
+        write_index_keys=lambda k, index_k_cache, slot_mapping: None,
+    )
+    base_orig = dict(
+        q_mxfp4=torch.empty((rows, 32, 64), dtype=torch.uint8),
+        q_scales=torch.empty((rows, 32, 4), dtype=torch.uint8),
+        query_weights=torch.empty((rows, 32), dtype=torch.float32),
+        index_k_cache=interleaved_proto,
+        page_table=torch.empty((req_count, wide_pages), dtype=torch.int32),
+        cache_lengths=torch.empty((rows,), dtype=torch.int32),
+        active_width=torch.empty((1,), dtype=torch.int32),
+        output_indices=torch.empty((rows, 512), dtype=torch.int32),
+        candidate_indices=None,
+        candidate_lengths=None,
+        candidate_output=None,
+        candidate_output_lengths=None,
+    )
+
+    # 1. Single-request / shared-table branch (no request_ids or query_start_loc):
+    #    must cap pool_pages to budget_pages and wrap page_table modulo pool_pages.
+    single_orig = {**base_orig, "page_table": torch.empty((rows, wide_pages), dtype=torch.int32)}
+    single_inputs = mxfp4_fixture.Inputs(fake_state, single_orig)
+    single_cache = single_inputs.arguments["index_k_cache"]
+    single_pt = single_inputs.arguments["page_table"]
+    assert single_cache.shape == (budget_pages, page_bytes)
+    assert single_cache.stride() == (slab_stride, 1)
+    assert single_cache.untyped_storage().nbytes() <= budget_pages * slab_stride
+    assert int(single_pt.min()) == 0 and int(single_pt.max()) == budget_pages - 1
+    expected_single = (torch.arange(wide_pages, dtype=torch.int32) % budget_pages)[None].expand(rows, -1)
+    torch.testing.assert_close(single_pt, expected_single, rtol=0, atol=0)
+
+    # 2. Multi-request branch with wide_pages >> budget_pages >= num_requests:
+    #    must cap pool_pages to budget_pages (not wide_pages) while keeping
+    #    zero cross-request page collisions at every column.
+    multi_orig = {**base_orig, "request_ids": torch.full((rows,), -1, dtype=torch.int32)}
+    multi_inputs = mxfp4_fixture.Inputs(fake_state, multi_orig)
+    multi_cache = multi_inputs.arguments["index_k_cache"]
+    multi_pt = multi_inputs.arguments["page_table"]
+    assert multi_cache.shape == (budget_pages, page_bytes)
+    assert multi_cache.stride() == (slab_stride, 1)
+    assert multi_cache.untyped_storage().nbytes() <= budget_pages * slab_stride
+    assert int(multi_pt.min()) == 0 and int(multi_pt.max()) == budget_pages - 1
+    for col in (0, 1, budget_pages - 1, budget_pages, wide_pages - 1):
+        assert len(set(multi_pt[:, col].tolist())) == req_count
+
+    # 3. Extreme budget where budget_pages < num_requests still respects budget
+    #    and spreads request bases via step=max(1, pool_pages // num_requests).
+    monkeypatch.setattr(mxfp4_fixture, "_MAX_BENCHMARK_CACHE_BYTES", 2 * slab_stride)
+    tight_inputs = mxfp4_fixture.Inputs(fake_state, multi_orig)
+    tight_cache = tight_inputs.arguments["index_k_cache"]
+    tight_pt = tight_inputs.arguments["page_table"]
+    assert tight_cache.shape == (2, page_bytes)
+    assert tight_cache.untyped_storage().nbytes() <= 2 * slab_stride
+    assert int(tight_pt.min()) == 0 and int(tight_pt.max()) == 1
+    assert tight_pt[:, 0].tolist() == [0, 1, 0, 1]
+
+
 def test_layer_indexer_query_rows_dense_2048_hierarchical_512_and_attention_wiring(monkeypatch):
     assert ds_attention.HIERARCHICAL_INDEXER_QUERY_ROWS == 512
     assert ds_attention.PreparedAttention.use_request_page_table is False

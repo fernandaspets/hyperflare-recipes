@@ -100,6 +100,15 @@ class ContinuationPool(PagedStateStorage):
     @classmethod
     def allocate(cls, config, slots, pages, device, *, storage=None, maximum_pages=None, maximum_rows=None,
                  backed_slots=None, dspark=False, dfly2=False, interleaved_kv_pages=False):
+        """Allocate continuation rows and compressed KV page backing.
+
+        When ``interleaved_kv_pages=True``, ``pool.pages`` remains keyed by the
+        eight logical plane names (``layer{L}.{latent,index}_page``) as strided
+        views into ``pool.kv_slab``, while ``pool.layout`` exposes only the
+        single physical slab region ``INTERLEAVED_KV_SLAB_NAME`` (``"kv_pages"``).
+        Callers that pair tensors with ``pool.layout.region(name)`` must iterate
+        ``pool.partial_pages()`` rather than ``pool.pages``.
+        """
         if type(interleaved_kv_pages) is not bool:
             raise TypeError("interleaved_kv_pages must be a boolean")
         layout = continuation_layout(
@@ -127,6 +136,12 @@ class ContinuationPool(PagedStateStorage):
                    backing.pages, backing.reserved_backing, config)
 
     def partial_pages(self):
+        """Return ``(layout_region_name, storage_tensor)`` pairs for snapshot transfer.
+
+        In interleaved mode this yields only ``(INTERLEAVED_KV_SLAB_NAME, self.kv_slab)``,
+        matching ``self.layout.region(INTERLEAVED_KV_SLAB_NAME)`` instead of the
+        eight logical plane names in ``self.pages``.
+        """
         if self.kv_slab is not None:
             return ((INTERLEAVED_KV_SLAB_NAME, self.kv_slab),)
         return super().partial_pages()
