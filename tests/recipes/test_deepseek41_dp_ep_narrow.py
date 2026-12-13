@@ -134,7 +134,7 @@ def test_dp_ep_narrow_parameters_validation_serialization_and_weight_budget(monk
         vocabulary_parallel_sampling=True,
     )
     assert expected_w4_weights == 1_365_065_728
-    assert expected_w4_coll == 287_651_328
+    assert expected_w4_coll == 287_913_728
     assert dual_bytes - base_bytes == expected_w4_weights + expected_w4_coll
 
     for dh_quant in ("nvfp4", "mxfp8"):
@@ -1249,3 +1249,34 @@ def test_prepare_rank_narrow_collective_slab_bytes_supports_mapping(monkeypatch,
     assert tuple(r for r in model.resources if id(r) in sentinel_ids) == expected_resources
     assert tuple(r for r in model.close_resources if id(r) in sentinel_ids) == expected_close
 
+
+def test_narrow_catalog_sizing_shared_between_config_and_bootstrap(monkeypatch):
+    from hyperflare_recipes.recipes.deepseek41.config import NarrowCatalogSizing, narrow_catalog_sizing
+
+    monkeypatch.setattr(DeepSeek41Parameters, "_pcie_ep_all_to_all_available", staticmethod(lambda: True))
+
+    params = DeepSeek41Parameters(
+        dp_ep=True,
+        max_concurrency_per_rank=64,
+        dp_ep_narrow_max_fleet_concurrency=8,
+        packed_prefill=True,
+        prefill_chunk=4096,
+        speculation=_spec(),
+    )
+    cfg = PreparationConfig(parameters=params, devices=(0, 1, 2, 3))
+    direct = narrow_catalog_sizing(
+        max_fleet_concurrency=8,
+        prefill_chunk=4096,
+        packed_prefill=True,
+        speculation=True,
+        widths=params.speculation.widths,
+        draft_tokens=params.speculation.draft_tokens,
+        token_capacity=cfg.speculative_token_capacity,
+        graph_budget=cfg.speculative_graph_budget,
+    )
+    assert isinstance(cfg.narrow_sizing, NarrowCatalogSizing)
+    assert cfg.narrow_sizing == direct
+    assert cfg.narrow_max_batch == direct.max_batch
+    assert cfg.narrow_pcie_all_reduce_tokens == direct.pcie_all_reduce_tokens
+    assert cfg.narrow_packed_prefill_shapes == direct.packed_prefill_shapes
+    assert cfg.narrow_packed_speculative_shapes == direct.packed_speculative_shapes

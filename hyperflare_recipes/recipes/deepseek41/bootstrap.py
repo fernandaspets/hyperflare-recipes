@@ -82,9 +82,10 @@ from .attention import HIERARCHICAL_INDEXER_QUERY_ROWS, INDEXER_QUERY_ROWS
 from .config import (
     DFly2Config,
     EP_NUM_BANKS,
+    NarrowCatalogSizing,
     narrow_batch_capacities,
+    narrow_catalog_sizing,
     narrow_packed_speculative_shapes,
-    narrow_pcie_all_reduce_tokens as _narrow_pcie_all_reduce_tokens,
     narrow_prefill_capacities,
 )
 from .decoder import PreparedDecoder, Scratch, DraftScratch
@@ -593,81 +594,68 @@ class PreparationConfig(BasePreparationConfig):
         return max(self.speculative_widths) if self.dspark else 1
 
     @property
-    def narrow_batch_capacities(self) -> tuple[int, ...]:
+    def narrow_sizing(self) -> NarrowCatalogSizing | None:
         if not self.dp_ep_narrow_enabled:
-            return ()
-        return tuple(reversed(narrow_batch_capacities(self.dp_ep_narrow_max_fleet_concurrency)))
+            return None
+        return narrow_catalog_sizing(
+            max_fleet_concurrency=self.dp_ep_narrow_max_fleet_concurrency,
+            prefill_chunk=self.prefill_chunk_size,
+            prefill_capacities=self.prefill_capacities,
+            packed_prefill=self.packed_prefill,
+            speculation=self.dspark,
+            widths=self.speculative_widths,
+            draft_tokens=self.draft_tokens,
+            draft_block_size=self.draft_block_size,
+            token_capacity=self.speculative_token_capacity,
+            graph_budget=self.speculative_graph_budget,
+        )
+
+    @property
+    def narrow_batch_capacities(self) -> tuple[int, ...]:
+        sizing = self.narrow_sizing
+        return () if sizing is None else tuple(reversed(sizing.batch_capacities))
 
     @property
     def narrow_max_batch(self) -> int:
-        return max(self.narrow_batch_capacities, default=0)
+        sizing = self.narrow_sizing
+        return 0 if sizing is None else sizing.max_batch
 
     @property
     def narrow_prefill_capacities(self) -> tuple[int, ...]:
-        if not self.dp_ep_narrow_enabled:
-            return ()
-        return narrow_prefill_capacities(self.prefill_capacities, self.prefill_chunk_size)
+        sizing = self.narrow_sizing
+        return () if sizing is None else sizing.prefill_capacities
 
     @property
     def narrow_packed_prefill_shapes(self) -> tuple[tuple[int, int, int], ...]:
-        if not self.dp_ep_narrow_enabled:
-            return ()
-        allowed_tokens = set(self.narrow_prefill_capacities)
-        candidates = _packed_prefill_shapes(
-            enabled=self.packed_prefill,
-            max_active=self.dp_ep_narrow_max_fleet_concurrency,
-            request_capacity=self.narrow_max_batch,
-            prefill_chunk_size=self.prefill_chunk_size,
-        )
-        return tuple(shape for shape in candidates if shape[2] in allowed_tokens)
+        sizing = self.narrow_sizing
+        return () if sizing is None else sizing.packed_prefill_shapes
 
     @property
     def narrow_speculative_shapes(self) -> tuple[tuple[int, int], ...]:
-        if not self.dp_ep_narrow_enabled or not self.dspark:
+        sizing = self.narrow_sizing
+        if sizing is None or not self.dspark:
             return ()
-        return tuple((batch, 1) for batch in narrow_batch_capacities(self.dp_ep_narrow_max_fleet_concurrency))
+        return tuple((batch, 1) for batch in sizing.batch_capacities)
 
     @property
     def narrow_packed_speculative_shapes(self) -> tuple[tuple[int, int], ...]:
-        if not self.dp_ep_narrow_enabled or not self.draft_tokens:
-            return ()
-        return narrow_packed_speculative_shapes(
-            self.dp_ep_narrow_max_fleet_concurrency,
-            max(self.speculative_widths),
-            self.speculative_token_capacity,
-            self.speculative_graph_budget,
-        )
+        sizing = self.narrow_sizing
+        return () if sizing is None else sizing.packed_speculative_shapes
 
     @property
     def narrow_decode_tokens(self) -> int:
-        if not self.dp_ep_narrow_enabled:
-            return 0
-        return max(
-            self.narrow_max_batch,
-            max((tokens for _, tokens in self.narrow_packed_speculative_shapes), default=0),
-        )
+        sizing = self.narrow_sizing
+        return 0 if sizing is None else sizing.decode_tokens
 
     @property
     def narrow_all_reduce_tokens(self) -> int:
-        if not self.dp_ep_narrow_enabled:
-            return 0
-        return max(
-            self.narrow_decode_tokens,
-            self.narrow_max_batch * self.draft_block_size,
-            *(capacity for capacity in self.narrow_prefill_capacities if capacity < 512),
-        )
+        sizing = self.narrow_sizing
+        return 0 if sizing is None else sizing.all_reduce_tokens
 
     @property
     def narrow_pcie_all_reduce_tokens(self) -> int:
-        if not self.dp_ep_narrow_enabled:
-            return 0
-        return _narrow_pcie_all_reduce_tokens(
-            narrow_max_batch=self.narrow_max_batch,
-            narrow_all_reduce_tokens=self.narrow_all_reduce_tokens,
-            narrow_packed_speculative_shapes=self.narrow_packed_speculative_shapes,
-            narrow_prefill_capacities=self.narrow_prefill_capacities,
-            narrow_packed_prefill_shapes=self.narrow_packed_prefill_shapes,
-        )
+        sizing = self.narrow_sizing
+        return 0 if sizing is None else sizing.pcie_all_reduce_tokens
 
 
 def _packed_proposal_depth(batch: int, packed_tokens: int, max_drafts: int) -> int:
@@ -976,35 +964,39 @@ def _narrow_collective_runtimes(
     _, local_vocab = TensorParallelShard(0, world).padded_partition(129280, alignment=64)
     if coordinator is not None and coordinator.spans_hosts:
         raise ValueError("--dp-ep narrow collectives require single-host PCIe GPUs")
+    sizing = config.narrow_sizing
+    assert sizing is not None
     ipc = core_storage.peer_storage
     collective = create_all_reduce_runtime(
-        group, device, max_tokens=config.narrow_pcie_all_reduce_tokens, hidden_size=5120, ipc=ipc
+        group, device, max_tokens=sizing.pcie_all_reduce_tokens, hidden_size=5120, ipc=ipc
     )
-    prefill_max = max((c for c in config.narrow_prefill_capacities if c >= 512), default=0)
     prefill = (
         create_dma_all_reduce_runtime(
-            group, device, max_tokens=prefill_max, hidden_size=5120, ipc=ipc
+            group, device, max_tokens=sizing.dma_prefill_max_tokens, hidden_size=5120, ipc=ipc
         )
-        if prefill_max > 0 else None
+        if sizing.dma_prefill_max_tokens > 0 else None
     )
+    eff_verification_samples = max(verification_samples, sizing.verification_samples)
+    eff_prefill_samples = max(max_prefill_samples, sizing.max_prefill_samples)
+    eff_packed_prefill_tokens = max(max_packed_prefill_tokens, sizing.max_packed_prefill_tokens)
     sampling = logprob = None
     if narrow_vp:
-        vocab_rows = max(max_prefill_samples, narrow_batch, 1)
+        vocab_rows = max(sizing.vocab_rows_vp, eff_prefill_samples)
         vocabulary = create_all_gather_runtime(
             group, device, max_rows=vocab_rows,
             columns=local_vocab * world * 2, ipc=ipc,
         )
         draft_vocabulary = None
         sampling = create_all_gather_runtime(
-            group, device, max_rows=verification_samples,
+            group, device, max_rows=eff_verification_samples,
             columns=64 * world, ipc=ipc,
         )
         logprob = create_all_gather_runtime(
-            group, device, max_rows=verification_samples,
+            group, device, max_rows=eff_verification_samples,
             columns=512 * world, ipc=ipc,
         )
     else:
-        sample_rows = max(verification_samples, narrow_batch * config.draft_block_size, max_prefill_samples)
+        sample_rows = max(sizing.sample_rows_non_vp, eff_verification_samples, eff_prefill_samples)
         vocabulary = create_all_gather_runtime(
             group, device, max_rows=sample_rows,
             columns=local_vocab * world * 2, ipc=ipc,
@@ -1020,7 +1012,7 @@ def _narrow_collective_runtimes(
     context = (
         create_all_gather_runtime(
             group, device,
-            max_rows=max(128, config.narrow_decode_tokens, max_packed_prefill_tokens),
+            max_rows=max(sizing.context_rows, eff_packed_prefill_tokens),
             columns=5120, ipc=ipc,
         )
         if config.dspark and 5120 % (world * 64) == 0 else None

@@ -459,13 +459,124 @@ def _dcp_all_gather_slab_bytes(world_size: int, max_rows: int, columns: int) -> 
     local_elements = (total_heads // world_size) * 64
     exchange_words = (
         min(8192 if world_size == 8 else 4096, max_rows * local_elements // 2)
-        if world_size in (2, 4, 8) and local_elements <= 16384
+        if world_size in (2, 3, 4) or (world_size == 8 and local_elements <= 16384)
         else 0
     )
     exchange_chunks = (exchange_words + 63) // 64
     slot_bytes += exchange_chunks * world_size * 64 * 8
     counter_bytes = _align_up(exchange_chunks * 4, _IPC_SLAB_ALIGNMENT) if exchange_chunks else 0
     return _align_up(_IPC_SIGNAL_BYTES_ESTIMATE, _IPC_SLAB_ALIGNMENT) + 2 * slot_bytes + counter_bytes
+
+
+@dataclass(frozen=True)
+class NarrowCatalogSizing:
+    """Torch-free narrow catalog geometry shared by planning budgets and runtime allocation."""
+
+    batch_capacities: tuple[int, ...]
+    max_batch: int
+    prefill_capacities: tuple[int, ...]
+    packed_prefill_shapes: tuple[tuple[int, int, int], ...]
+    packed_speculative_shapes: tuple[tuple[int, int], ...]
+    decode_tokens: int
+    all_reduce_tokens: int
+    pcie_all_reduce_tokens: int
+    dma_prefill_max_tokens: int
+    verification_samples: int
+    max_prefill_samples: int
+    max_packed_prefill_tokens: int
+    vocab_rows_vp: int
+    sample_rows_non_vp: int
+    context_rows: int
+
+
+def narrow_catalog_sizing(
+    *,
+    max_fleet_concurrency: int,
+    prefill_chunk: int,
+    prefill_capacities: tuple[int, ...] | None = None,
+    packed_prefill: bool = False,
+    speculation: bool = True,
+    widths: tuple[int, ...] = (1, 2, 3, 4, 5, 6, 7, 8),
+    draft_tokens: int = 7,
+    draft_block_size: int | None = None,
+    token_capacity: int | None = None,
+    graph_budget: int | None = None,
+) -> NarrowCatalogSizing:
+    """Derive all narrow catalog shape and collective row bounds without importing torch."""
+    from hyperflare_recipes.components.packed_prefill import packed_prefill_shapes
+    from hyperflare_recipes.components.prefill_capacity import aligned_prefill_capacities
+
+    batches = narrow_batch_capacities(max_fleet_concurrency)
+    max_batch = max(batches)
+    base_prefills = (
+        aligned_prefill_capacities(prefill_chunk, alignment=None)
+        if prefill_capacities is None
+        else tuple(prefill_capacities)
+    )
+    narrow_prefills = narrow_prefill_capacities(base_prefills, prefill_chunk)
+    allowed_prefill = set(narrow_prefills)
+    narrow_packed_prefills = tuple(
+        shape
+        for shape in packed_prefill_shapes(
+            enabled=packed_prefill,
+            max_active=max_fleet_concurrency,
+            request_capacity=max_batch,
+            prefill_chunk_size=prefill_chunk,
+        )
+        if shape[2] in allowed_prefill
+    )
+    max_width = max(widths) if speculation and widths else 1
+    draft_block = (max(1, draft_tokens) if speculation else 1) if draft_block_size is None else int(draft_block_size)
+    narrow_spec_shapes = (
+        narrow_packed_speculative_shapes(
+            max_fleet_concurrency,
+            max_width,
+            token_capacity,
+            graph_budget,
+        )
+        if speculation and draft_tokens > 0 and max_width > 1
+        else ()
+    )
+    decode_tokens = max(
+        max_batch,
+        max((tokens for _, tokens in narrow_spec_shapes), default=0),
+    )
+    all_reduce_tokens = max(
+        decode_tokens,
+        max_batch * draft_block,
+        *(cap for cap in narrow_prefills if cap < 512),
+    )
+    pcie_ar_tokens = narrow_pcie_all_reduce_tokens(
+        narrow_max_batch=max_batch,
+        narrow_all_reduce_tokens=all_reduce_tokens,
+        narrow_packed_speculative_shapes=narrow_spec_shapes,
+        narrow_prefill_capacities=narrow_prefills,
+        narrow_packed_prefill_shapes=narrow_packed_prefills,
+    )
+    dma_prefill_max = max((cap for cap in narrow_prefills if cap >= 512), default=0)
+    verification_samples = max_batch * max_width
+    max_prefill_samples = max((batch for batch, _, _ in narrow_packed_prefills), default=1)
+    max_packed_prefill_tokens = max((packed for _, _, packed in narrow_packed_prefills), default=0)
+    vocab_rows_vp = max(max_prefill_samples, max_batch, 1)
+    sample_rows_non_vp = max(verification_samples, max_batch * draft_block, max_prefill_samples)
+    context_rows = max(128, decode_tokens, max_packed_prefill_tokens)
+    return NarrowCatalogSizing(
+        batch_capacities=batches,
+        max_batch=max_batch,
+        prefill_capacities=narrow_prefills,
+        packed_prefill_shapes=narrow_packed_prefills,
+        packed_speculative_shapes=narrow_spec_shapes,
+        decode_tokens=decode_tokens,
+        all_reduce_tokens=all_reduce_tokens,
+        pcie_all_reduce_tokens=pcie_ar_tokens,
+        dma_prefill_max_tokens=dma_prefill_max,
+        verification_samples=verification_samples,
+        max_prefill_samples=max_prefill_samples,
+        max_packed_prefill_tokens=max_packed_prefill_tokens,
+        vocab_rows_vp=vocab_rows_vp,
+        sample_rows_non_vp=sample_rows_non_vp,
+        context_rows=context_rows,
+    )
 
 
 def dp_ep_narrow_collective_bytes(
@@ -491,81 +602,41 @@ def dp_ep_narrow_collective_bytes(
     """
     if world_size < 2 or max_fleet_concurrency <= 0:
         return 0
-    from hyperflare_recipes.components.packed_prefill import packed_prefill_shapes
-    from hyperflare_recipes.components.prefill_capacity import (
-        aligned_prefill_capacities,
-    )
-
     hidden = text["hidden_size"]
-    narrow_max_batch = max(narrow_batch_capacities(max_fleet_concurrency))
-    narrow_prefills = narrow_prefill_capacities(
-        aligned_prefill_capacities(prefill_chunk, alignment=None),
-        prefill_chunk,
-    )
-    allowed_prefill = set(narrow_prefills)
-    narrow_packed_prefills = tuple(
-        shape
-        for shape in packed_prefill_shapes(
-            enabled=packed_prefill,
-            max_active=max_fleet_concurrency,
-            request_capacity=narrow_max_batch,
-            prefill_chunk_size=prefill_chunk,
-        )
-        if shape[2] in allowed_prefill
+    sizing = narrow_catalog_sizing(
+        max_fleet_concurrency=max_fleet_concurrency,
+        prefill_chunk=prefill_chunk,
+        packed_prefill=packed_prefill,
+        speculation=speculation,
+        widths=widths,
+        draft_tokens=draft_tokens,
+        token_capacity=token_capacity,
+        graph_budget=graph_budget,
     )
     max_width = max(widths) if speculation and widths else 1
-    draft_block = max(1, draft_tokens) if speculation else 1
-    narrow_spec_shapes = (
-        narrow_packed_speculative_shapes(
-            max_fleet_concurrency,
-            max_width,
-            token_capacity,
-            graph_budget,
-        )
-        if speculation and draft_tokens > 0 and max_width > 1
-        else ()
-    )
-    decode_tokens = max(
-        narrow_max_batch,
-        max((tokens for _, tokens in narrow_spec_shapes), default=0),
-    )
-    all_reduce_tokens = max(
-        decode_tokens,
-        narrow_max_batch * draft_block,
-        *(cap for cap in narrow_prefills if cap < 512),
-    )
-    pcie_ar_tokens = narrow_pcie_all_reduce_tokens(
-        narrow_max_batch=narrow_max_batch,
-        narrow_all_reduce_tokens=all_reduce_tokens,
-        narrow_packed_speculative_shapes=narrow_spec_shapes,
-        narrow_prefill_capacities=narrow_prefills,
-        narrow_packed_prefill_shapes=narrow_packed_prefills,
-    )
     base_shards = world_size if world_size in (4, 8) else 1
     eager_storage_shards = base_shards + 2 * (world_size - 1)
-    ar_payload = pcie_ar_tokens * hidden * 2
+    ar_payload = sizing.pcie_all_reduce_tokens * hidden * 2
     total = _align_up(_IPC_SIGNAL_BYTES_ESTIMATE, _IPC_SLAB_ALIGNMENT) + 2 * _align_up(
         ar_payload * eager_storage_shards, _IPC_SLAB_ALIGNMENT
     )
-    prefill_max = max((cap for cap in narrow_prefills if cap >= 512), default=0)
-    if prefill_max > 0:
-        shard_cap = _align_up((prefill_max * hidden * 2 + world_size - 1) // world_size, _IPC_SLAB_ALIGNMENT)
+    if sizing.dma_prefill_max_tokens > 0:
+        shard_cap = _align_up(
+            (sizing.dma_prefill_max_tokens * hidden * 2 + world_size - 1) // world_size,
+            _IPC_SLAB_ALIGNMENT,
+        )
         total += _DMA_FLAG_SLOTS * _DMA_FLAG_STRIDE + 2 * (world_size - 1) * shard_cap
     local_vocab = _padded_partition_width(text["vocab_size"], world_size, alignment=64)
-    verification_samples = narrow_max_batch * max_width
-    max_prefill_samples = max((batch for batch, _, _ in narrow_packed_prefills), default=1)
-    max_packed_prefill_tokens = max((packed for _, _, packed in narrow_packed_prefills), default=0)
     if vocabulary_parallel_sampling:
-        vocab_rows = max(max_prefill_samples, narrow_max_batch, 1)
-        total += _dcp_all_gather_slab_bytes(world_size, vocab_rows, local_vocab * world_size * 2)
-        total += _dcp_all_gather_slab_bytes(world_size, verification_samples, 64 * world_size)
-        total += _dcp_all_gather_slab_bytes(world_size, verification_samples, 512 * world_size)
+        total += _dcp_all_gather_slab_bytes(world_size, sizing.vocab_rows_vp, local_vocab * world_size * 2)
+        total += _dcp_all_gather_slab_bytes(world_size, sizing.verification_samples, 64 * world_size)
+        total += _dcp_all_gather_slab_bytes(world_size, sizing.verification_samples, 512 * world_size)
     else:
-        sample_rows = max(verification_samples, narrow_max_batch * draft_block, max_prefill_samples)
-        total += _dcp_all_gather_slab_bytes(world_size, sample_rows, local_vocab * world_size * 2)
+        total += _dcp_all_gather_slab_bytes(world_size, sizing.sample_rows_non_vp, local_vocab * world_size * 2)
         if speculation:
-            total += _dcp_all_gather_slab_bytes(world_size, sample_rows, local_vocab * world_size)
+            total += _dcp_all_gather_slab_bytes(world_size, sizing.sample_rows_non_vp, local_vocab * world_size)
     if speculation:
+        narrow_max_batch = sizing.max_batch
         acceptance_bytes = _packed_broadcast_bytes((
             narrow_max_batch * max_width * 8,
             narrow_max_batch * 4,
@@ -590,8 +661,7 @@ def dp_ep_narrow_collective_bytes(
         result_rows = (broadcast_bytes + 511) // 512
         total += _dcp_all_gather_slab_bytes(world_size, result_rows, 256 * world_size)
         if hidden % (world_size * 64) == 0:
-            context_rows = max(128, decode_tokens, max_packed_prefill_tokens)
-            total += _dcp_all_gather_slab_bytes(world_size, context_rows, hidden)
+            total += _dcp_all_gather_slab_bytes(world_size, sizing.context_rows, hidden)
     return total
 
 
