@@ -178,6 +178,17 @@ class DeepSeek41Parameters(RecipeParameters):
              " short and prefix-warmed prompt bursts",
         status_label=lambda v: "packed prefill" if v else None,
     )
+    wide_packed_prefill: bool = param(
+        False,
+        flag="--wide-packed-prefill",
+        boolean_optional=True,
+        group="advanced options",
+        scope=ParameterScope.COMBINE,
+        default_label="off",
+        help="also prepare wide per-request (w > 128, p <= 2048) packed multi-request terminal"
+             " prefill shapes using per-request bounded decoder suffix replay; requires --packed-prefill",
+        status_label=lambda v: "wide packed prefill" if v else None,
+    )
     # Recipe capability constraints (never CLI flags or manifest entries).
     # Single-host PCIe TP=3 requires TP=3 support in b12x DcpAllToAll; cross-host SM121
     # (GB10, 1 GPU/host over RoCE) uses roce_oneshot collectives, which support TP3 alongside TP4/TP6.
@@ -221,6 +232,10 @@ class DeepSeek41Parameters(RecipeParameters):
             raise TypeError("row_shard_attention must be a boolean")
         if type(self.packed_prefill) is not bool:
             raise TypeError("packed_prefill must be a boolean")
+        if type(self.wide_packed_prefill) is not bool:
+            raise TypeError("wide_packed_prefill must be a boolean")
+        if self.wide_packed_prefill and not self.packed_prefill:
+            raise ValueError("--wide-packed-prefill requires --packed-prefill")
         if self.vocabulary_parallel_sampling and (
             self.speculation is None or self.speculation.draft_tokens < 1
         ):
@@ -247,6 +262,8 @@ class DeepSeek41Parameters(RecipeParameters):
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
+        if self.wide_packed_prefill and not self.packed_prefill:
+            raise UsageError("--wide-packed-prefill requires --packed-prefill")
         if self.speculation is not None and self.speculation.method == "dfly2":
             if self.speculation.draft_tokens < 1:
                 raise UsageError("DeepSeek V4.1 DFly2 requires positive draft depth")
@@ -391,6 +408,8 @@ class DeepSeek41Parameters(RecipeParameters):
         entries = super().manifest_parameters(context)
         if self.speculation is None:
             entries = [item for item in entries if item[0] != "speculation.vocabulary_parallel_sampling"]
+        if not self.wide_packed_prefill:
+            entries = [item for item in entries if item[0] != "wide_packed_prefill"]
         return entries
 
     def to_dict(self, context: ParameterContext | None = None) -> dict[str, Any]:

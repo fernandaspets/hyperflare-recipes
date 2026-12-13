@@ -79,6 +79,8 @@ class Scratch:
 
     def rows(self, tokens, samples):
         def select(value, count):
+            if value is None:
+                return None
             if isinstance(value, torch.Tensor):
                 return value[:count]
             if is_dataclass(value):
@@ -89,25 +91,89 @@ class Scratch:
 
     @classmethod
     def allocate(cls, tokens, samples, world, device, *, experts=384, top_k=6,
-                 candidate_tokens=None):
-        def zeros(*shape, dtype=torch.bfloat16):
+                 candidate_tokens=None, local_logits_rows=None, full_logits_rows=None,
+                 examples=None, include_engram=True):
+        def alloc(role, shape, dtype=torch.bfloat16):
+            if examples is not None:
+                return declaration_tensor(examples, role, shape, dtype, device)
             return torch.zeros(shape, dtype=dtype, device=device)
-        residual, engram_residual = zeros(tokens, 4, 5120), zeros(tokens, 4, 5120)
-        pre_mix, attn_mix = zeros(tokens, 4, dtype=torch.float32), zeros(tokens, 4, dtype=torch.float32)
-        attention_hc = MHCScratch.allocate(tokens, 5120, device)
-        ffn_hc = MHCScratch.allocate(tokens, 5120, device)
-        attention = AttentionScratch.allocate(tokens, world, device, candidate_tokens=candidate_tokens)
-        attention_output, mlp_output = zeros(tokens, 5120), zeros(tokens, 5120)
+
+        def alloc_mhc(role):
+            if examples is None:
+                return MHCScratch.allocate(tokens, 5120, device)
+            return MHCScratch(
+                alloc(f"scratch.{role}.residual", (tokens, 4, 5120)),
+                alloc(f"scratch.{role}.post", (tokens, 4), torch.float32),
+                alloc(f"scratch.{role}.comb", (tokens, 4, 4), torch.float32),
+                alloc(f"scratch.{role}.normalized", (tokens, 5120)),
+            )
+
+        def alloc_engram():
+            if not include_engram:
+                return None
+            if examples is None:
+                return EngramScratch.allocate(tokens, device, world=world)
+            gathered = alloc("scratch.engram.gathered", (tokens, 6144))
+            local = gathered if world == 1 else alloc("scratch.engram.local", (tokens, 6144 // world))
+            partial = alloc("scratch.engram.partial", (tokens, 25600))
+            projected = partial if world == 1 else alloc("scratch.engram.projected", (tokens, 25600))
+            return EngramScratch(
+                alloc("scratch.engram.mask", (tokens,), torch.bool),
+                gathered,
+                local,
+                partial,
+                projected,
+            )
+
+        def alloc_mlp():
+            width = 2304 // world
+            if examples is None:
+                return MLPScratch.allocate(tokens, 5120, width, device)
+            return MLPScratch(
+                alloc("scratch.shared.gate_up", (tokens, 2 * width)),
+                alloc("scratch.shared.intermediate", (tokens, width)),
+                alloc("scratch.shared.output", (tokens, 5120)),
+            )
+
+        residual = alloc("scratch.residual", (tokens, 4, 5120))
+        engram_residual = alloc("scratch.engram_residual", (tokens, 4, 5120)) if include_engram else residual
+        pre_mix = alloc("scratch.pre_mix", (tokens, 4), torch.float32)
+        attn_mix = alloc("scratch.attn_mix", (tokens, 4), torch.float32)
+        attention_hc = alloc_mhc("attention_hc")
+        ffn_hc = alloc_mhc("ffn_hc")
+        attention = AttentionScratch.allocate(
+            tokens, world, device, candidate_tokens=candidate_tokens, examples=examples
+        )
+        attention_output = alloc("scratch.attention_output", (tokens, 5120))
+        mlp_output = alloc("scratch.mlp_output", (tokens, 5120))
         _, vocabulary = TensorParallelShard(0, world).padded_partition(129280, alignment=64)
-        hidden = zeros(samples, 5120)
-        local_logits = zeros(samples, vocabulary, dtype=cls.logits_dtype)
-        logits = zeros(samples, 129280, dtype=cls.logits_dtype)
-        embedding = zeros(tokens, 5120)
-        engram = EngramScratch.allocate(tokens, device, world=world)
-        shared = MLPScratch.allocate(tokens, 5120, 2304 // world, device)
-        router_logits = zeros(tokens, experts, dtype=torch.float32)
-        router = RouterScratch.allocate(tokens, device, experts=experts, top_k=top_k)
-        routed, partial = zeros(tokens, 5120), zeros(tokens, 5120)
+        hidden = alloc("scratch.hidden", (samples, 5120))
+        if local_logits_rows is not None and (isinstance(local_logits_rows, bool) or not isinstance(local_logits_rows, int) or local_logits_rows < 0):
+            raise ValueError("local_logits_rows must be a nonnegative integer")
+        if full_logits_rows is not None and (isinstance(full_logits_rows, bool) or not isinstance(full_logits_rows, int) or full_logits_rows < 0):
+            raise ValueError("full_logits_rows must be a nonnegative integer")
+        local_rows = samples if local_logits_rows is None else local_logits_rows
+        local_logits = alloc("scratch.local_logits", (local_rows, vocabulary), cls.logits_dtype)
+        if full_logits_rows == 0:
+            logits = local_logits
+        elif full_logits_rows is not None:
+            logits = alloc("scratch.logits", (full_logits_rows, 129280), cls.logits_dtype)
+        else:
+            logits = alloc("scratch.logits", (samples, 129280), cls.logits_dtype)
+        embedding = alloc("scratch.embedding", (tokens, 5120))
+        engram = alloc_engram()
+        shared = alloc_mlp()
+        router_logits = alloc(f"scratch.router_logits.{experts}", (tokens, experts), torch.float32)
+        if examples is None:
+            router = RouterScratch.allocate(tokens, device, experts=experts, top_k=top_k)
+        else:
+            router = RouterScratch(
+                alloc("scratch.router.selected_logits", (tokens, top_k), torch.float32).zero_(),
+                alloc("scratch.router.ids", (tokens, top_k), torch.int32).zero_(),
+                alloc("scratch.router.weights", (tokens, top_k), torch.float32).fill_(1 / top_k),
+            )
+        routed = alloc("scratch.routed", (tokens, 5120))
+        partial = alloc("scratch.mlp_partial", (tokens, 5120))
         return cls(embedding, residual, engram_residual, engram, pre_mix, attn_mix, attention_hc, ffn_hc,
             attention, attention_output, shared, router_logits, router, routed, partial, mlp_output,
             hidden, local_logits, logits)
@@ -361,6 +427,65 @@ def _unpack_ffn_gathered(packed_full: torch.Tensor, *, hidden: int, top_k: int):
     return full_vals, full_srows, full_smma, route_ids, route_weights
 
 
+def _canonical_device(device) -> torch.device:
+    resolved = torch.device(device)
+    if resolved.type == "cuda" and resolved.index is None:
+        resolved = torch.device("cuda", torch.cuda.current_device())
+    return resolved
+
+
+def _suffix_output_scratch(examples, capacity: int, output_world: int, device):
+    """Allocate or reuse suffix-packed decoder scratch without Engram or logits."""
+    if examples is None:
+        return Scratch.allocate(
+            capacity, 0, output_world, device,
+            local_logits_rows=0, full_logits_rows=0, include_engram=False,
+        )
+    output_device = _canonical_device(device)
+    output_key = ("decoder.output_scratch", capacity, output_world, output_device)
+    if output_key not in examples:
+        # Keep suffix declaration tensors in a dedicated sub-dict so different suffix
+        # capacities share backing storage without ever aliasing encoder scratch.
+        output_examples = examples.setdefault(
+            ("decoder.output_scratch_examples", output_world, output_device), {}
+        )
+        examples[output_key] = Scratch.allocate(
+            capacity, 0, output_world, output_device,
+            local_logits_rows=0, full_logits_rows=0,
+            examples=output_examples, include_engram=False,
+        )
+    return examples[output_key]
+
+
+def _boundary_suffix_gather_tensors(examples, suffix_rows: int, world_size: int, device):
+    """Allocate or reuse DMA row-shard suffix gather buffers at `suffix_rows`."""
+    suffix_in = declaration_tensor(
+        examples, "row_shard.boundary_suffix_in", (suffix_rows, 25648), torch.bfloat16, device
+    )
+    suffix_out = declaration_tensor(
+        examples, "row_shard.boundary_suffix_out", (world_size * suffix_rows, 25648), torch.bfloat16, device
+    )
+    return suffix_in, suffix_out
+
+
+def _decoder_auxiliary_tensor(examples, shape, dtype, output_world: int, device):
+    """Allocate or reuse a planning-only decoder auxiliary declaration tensor.
+
+    `PreparedDecoder.auxiliary` is consumed only for shape/dtype/device planning
+    (`components/paged_generation.py`, `components/dspark.py`), while runtime auxiliary
+    tensors are created in `__call__`. Keeping declarations in a per-`(output_world,
+    device)` sub-dict prevents graphs with different output-world sharding from aliasing one backing, and
+    zeroing returned views preserves pre-reuse zero initialization.
+    """
+    if 0 in shape or examples is None:
+        return torch.zeros(shape, dtype=dtype, device=device)
+    aux_device = _canonical_device(device)
+    aux_examples = examples.setdefault(("decoder.auxiliary_examples", output_world, aux_device), {})
+    tensor = declaration_tensor(aux_examples, "decoder.auxiliary", shape, dtype, aux_device)
+    tensor.zero_()
+    return tensor
+
+
 class PreparedDecoderBoundary:
     """Produce complete global KV, then optionally gather the decoder's bounded replay rows."""
 
@@ -411,9 +536,10 @@ class PreparedDecoderBoundary:
                     runtime=runtime, session=session, coordinator=coordinator,
                     name=name + ".boundary_norm_gather.1").functional(session=session)
             if packing is not None:
-                suffix_in = declaration_tensor(examples, "row_shard.boundary_suffix_in", (128, 25648), torch.bfloat16, dev)
-                suffix_out = declaration_tensor(examples, "row_shard.boundary_suffix_out",
-                                                (shard.world_size * 128, 25648), torch.bfloat16, dev)
+                suffix_rows = getattr(packing, "capacity", 128)
+                suffix_in, suffix_out = _boundary_suffix_gather_tensors(
+                    examples, suffix_rows, shard.world_size, dev
+                )
                 self.suffix_gather = PreparedChunkedGatherShards(
                     suffix_in, suffix_out, runtime=runtime, session=session, coordinator=coordinator,
                     name=name + ".boundary_suffix_gather", examples=examples).functional(session=session)
@@ -598,23 +724,24 @@ class PreparedDecoderBoundary:
 
             st_a = torch.cat((p_a, c_a.view(s, 16), attn_mix_a), dim=1)
             st_b = torch.cat((p_b, c_b.view(s, 16), attn_mix_b), dim=1)
-            local_128 = torch.cat(
+            cap = idx.shape[0]
+            local_suffix = torch.cat(
                 (_select_local_i16(r_a, r_b), _select_local_i16(norm_a_sh, norm_b_sh), _select_local_i16(st_a, st_b)),
                 dim=1,
             ).view(torch.bfloat16)
-            gathered_i16 = self.suffix_gather(local_128, dependencies=(kv_dep,)).view(
-                self.world_size, 128, 25648).view(torch.int16)
+            gathered_i16 = self.suffix_gather(local_suffix, dependencies=(kv_dep,)).view(
+                self.world_size, cap, 25648).view(torch.int16)
             owner = torch.where(idx < h, idx // s, (idx - h) // s).clamp(0, self.world_size - 1)
-            selected_i16 = gathered_i16[owner, torch.arange(128, device=idx.device)]
+            selected_i16 = gathered_i16[owner, torch.arange(cap, device=idx.device)]
             selected_i16 = torch.where(suffix.live[:, None], selected_i16, 0)
-            selected_128 = selected_i16.view(torch.bfloat16)
-            residual_128 = selected_128[:, :20480].contiguous().view(128, 4, 5120)
-            norm_128 = selected_128[:, 20480:25600].contiguous()
+            selected_suffix = selected_i16.view(torch.bfloat16)
+            residual_suffix = selected_suffix[:, :20480].contiguous().view(cap, 4, 5120)
+            norm_suffix = selected_suffix[:, 20480:25600].contiguous()
             state_f32 = selected_i16[:, 25600:].contiguous().view(torch.float32)
-            post_128 = state_f32[:, :4].contiguous()
-            comb_128 = state_f32[:, 4:20].contiguous().view(128, 4, 4)
-            attn_mix_128 = state_f32[:, 20:24].contiguous()
-            return suffix, (residual_128, post_128, comb_128, norm_128), attn_mix_128
+            post_suffix = state_f32[:, :4].contiguous()
+            comb_suffix = state_f32[:, 4:20].contiguous().view(cap, 4, 4)
+            attn_mix_suffix = state_f32[:, 20:24].contiguous()
+            return suffix, (residual_suffix, post_suffix, comb_suffix, norm_suffix), attn_mix_suffix
         if getattr(self, "row_shard_roce", False):
             attn_mix_sh = torch.empty_like(pre_mix)
             r_sh, p_sh, c_sh, norm_sh = self.mhc(*incoming, pre_mix=pre_mix, pre_out=attn_mix_sh)
@@ -2770,32 +2897,24 @@ class PreparedDecoder:
                     or any(source.layer > decoder_start for source in weights.config.sources)):
                 raise ValueError("encoder-only prefill requires Engram and compressed KV sources before its boundary")
         self.packing = None
-        if (not self.encoder_only and mode == "prefill" and metadata.starts.numel() > 1
-                and metadata.max_query_tokens > 128
-                and decoder_start is not None and scoring is None):
-            raise ValueError(
-                "packed multi-request prefill requires max_query_tokens <= 128 until per-request suffix replay is implemented"
-            )
-        if (not self.encoder_only and mode == "prefill" and metadata.starts.numel() == 1
-                and metadata.positions.numel() > 128
-                and decoder_start is not None and scoring is None):
+        if (not self.encoder_only and mode == "prefill"
+                and decoder_start is not None and scoring is None
+                and ((metadata.starts.numel() == 1 and metadata.positions.numel() > 128)
+                     or (metadata.starts.numel() > 1 and metadata.max_query_tokens > 128))):
             if (any(layer.engram is not None for layer in weights.layers[decoder_start:])
                     or any(source.layer > decoder_start for source in weights.config.sources)):
                 raise ValueError("decoder suffix replay requires Engram and compressed KV sources before its boundary")
             self.packing = PreparedDecoderSuffix(metadata)
         self.output_metadata = metadata if self.packing is None else self.packing.metadata
+        output_world = weights.shard.world_size
+        # Suffix packing forbids Engram at index >= decoder_start and _prepare_head reads
+        # self.scratch exclusively, so output_scratch needs neither EngramScratch nor logits.
         if self.packing is None:
             self.output_scratch = scratch
-        elif examples is None:
-            self.output_scratch = Scratch.allocate(
-                128, scratch.hidden.shape[0], weights.shard.world_size, scratch.embedding.device)
         else:
-            output_key = ("decoder.output_scratch", scratch.hidden.shape[0],
-                          weights.shard.world_size, scratch.embedding.device)
-            if output_key not in examples:
-                examples[output_key] = Scratch.allocate(
-                    128, scratch.hidden.shape[0], weights.shard.world_size, scratch.embedding.device)
-            self.output_scratch = examples[output_key]
+            self.output_scratch = _suffix_output_scratch(
+                examples, self.packing.capacity, output_world, scratch.embedding.device
+            )
         if suffix_runtime is not None and not _runtime_accepts(suffix_runtime, self.output_scratch.attention.output):
             suffix_runtime = None
         self.dfly2_indices = (not self.encoder_only and weights.draft is not None
@@ -2808,7 +2927,9 @@ class PreparedDecoder:
             self.auxiliary_shape = (self.output_metadata.token_ids.numel(), len(self.index_capture_layers),
                                     weights.config.draft.index_topk)
             self.auxiliary_dtype = torch.int32
-            self.auxiliary = torch.zeros(self.auxiliary_shape, dtype=torch.int32, device=metadata.positions.device)
+            self.auxiliary = _decoder_auxiliary_tensor(
+                examples, self.auxiliary_shape, torch.int32, output_world, metadata.positions.device
+            )
         else:
             self.index_capture_layers = ()
             self.aux_layers = () if (self.encoder_only or weights.draft is None) else weights.config.draft.target_layers
@@ -2816,7 +2937,9 @@ class PreparedDecoder:
                 raise ValueError("bounded decoder feedback requires draft target layers after its global-KV boundary")
             self.auxiliary_shape = (0, 0) if self.encoder_only else (self.output_metadata.token_ids.numel(), len(self.aux_layers) * 5120)
             self.auxiliary_dtype = torch.bfloat16
-            self.auxiliary = None if self.encoder_only else torch.zeros(self.auxiliary_shape, dtype=torch.bfloat16, device=metadata.positions.device)
+            self.auxiliary = None if self.encoder_only else _decoder_auxiliary_tensor(
+                examples, self.auxiliary_shape, torch.bfloat16, output_world, metadata.positions.device
+            )
         self.safe_tokens = torch.zeros_like(metadata.token_ids) if self.vision is not None else metadata.token_ids
         self.embedding = PreparedEmbedding(weights.embedding, self.safe_tokens, scratch.embedding,
             num_rows=metadata.live_counts[:1], session=session, name=name + ".embedding").functional(session=session, dynamic_inputs=True)

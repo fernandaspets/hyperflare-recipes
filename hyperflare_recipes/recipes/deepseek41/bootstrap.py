@@ -72,7 +72,16 @@ from hyperflare_recipes.components.paged_batch import BatchInputs, Metadata, Pre
 from .recipe import DeepSeek41Parameters, RECIPE
 from .attention import HIERARCHICAL_INDEXER_QUERY_ROWS, INDEXER_QUERY_ROWS
 from .config import DFly2Config
-from .decoder import PreparedDecoder, Scratch, DraftScratch
+from .decoder import (
+    DraftScratch,
+    PreparedDecoder,
+    Scratch,
+    _boundary_suffix_gather_tensors,
+    _decoder_auxiliary_tensor,
+    _is_dma_runtime,
+    _is_roce_overlap_runtime,
+    _suffix_output_scratch,
+)
 from .dfly2 import PreparedDFly2Context, PreparedDFly2Draft
 from .dfly2_weights import DFly2Weights
 from hyperflare_recipes.components.dspark import PreparedContext, PreparedMarkov
@@ -93,6 +102,152 @@ _CONTEXT_DFLY2 = partial(PreparedDFly2Context, compact_prefill=True)
 
 def _has_terminal_prefill_op() -> bool:
     return has_terminal_prefill_op()
+
+
+def _packed_shape_suffix_capacity(
+    batch_rows: int, req_tokens: int, packed_tokens: int, *, decoder_start: int | None, window: int = 128
+) -> int:
+    if decoder_start is None:
+        return 0
+    if batch_rows == 1 and packed_tokens > window:
+        return window
+    if batch_rows > 1 and req_tokens > window:
+        return min(packed_tokens, batch_rows * window)
+    return 0
+
+
+def _max_decoder_suffix_capacity(
+    prefill_capacities: tuple[int, ...],
+    packed_prefill_shapes: tuple[tuple[int, int, int], ...],
+    *,
+    decoder_start: int | None,
+    window: int = 128,
+) -> int:
+    """Largest `PreparedDecoderSuffix.capacity` constructed for a prefill catalog."""
+    if decoder_start is None:
+        return 0
+    cap = window if any(c > window for c in prefill_capacities) else 0
+    for batch_rows, req_tokens, packed_tokens in packed_prefill_shapes:
+        cap = max(
+            cap,
+            _packed_shape_suffix_capacity(
+                batch_rows, req_tokens, packed_tokens, decoder_start=decoder_start, window=window
+            ),
+        )
+    return cap
+
+
+def _max_boundary_suffix_capacity(
+    prefill_capacities: tuple[int, ...],
+    packed_prefill_shapes: tuple[tuple[int, int, int], ...],
+    *,
+    decoder_start: int | None,
+    world_size: int,
+    window: int = 128,
+) -> int:
+    """Largest suffix capacity whose encoder chunk can take the DMA row-shard boundary path."""
+    if decoder_start is None or world_size <= 1:
+        return 0
+
+    def _row_shard_dma_tokens_eligible(tokens: int) -> bool:
+        return tokens >= 1024 and tokens % (2 * world_size) == 0 and (tokens // (2 * world_size)) % 128 == 0
+
+    cap = window if any(c > window and _row_shard_dma_tokens_eligible(c) for c in prefill_capacities) else 0
+    for batch_rows, req_tokens, packed_tokens in packed_prefill_shapes:
+        suffix_cap = _packed_shape_suffix_capacity(
+            batch_rows, req_tokens, packed_tokens, decoder_start=decoder_start, window=window
+        )
+        if suffix_cap > 0 and _row_shard_dma_tokens_eligible(packed_tokens):
+            cap = max(cap, suffix_cap)
+    return cap
+
+
+def _max_decoder_auxiliary_rows(
+    prefill_capacities: tuple[int, ...],
+    packed_prefill_shapes: tuple[tuple[int, int, int], ...],
+    *,
+    decoder_start: int | None,
+    speculative_shapes: tuple[tuple[int, int], ...] = (),
+    packed_speculative_shapes: tuple[tuple[int, int], ...] = (),
+    scoring: bool = False,
+    window: int = 128,
+) -> int:
+    """Largest `PreparedDecoder.auxiliary` row count constructed with speculation enabled."""
+    rows = 0
+    for capacity in prefill_capacities:
+        if scoring or decoder_start is None or capacity <= window:
+            rows = max(rows, capacity)
+        else:
+            rows = max(rows, window)
+    for batch_rows, req_tokens, packed_tokens in packed_prefill_shapes:
+        suffix_cap = _packed_shape_suffix_capacity(
+            batch_rows, req_tokens, packed_tokens, decoder_start=decoder_start, window=window
+        )
+        rows = max(rows, suffix_cap if suffix_cap > 0 else packed_tokens)
+    for batch, width in speculative_shapes:
+        rows = max(rows, batch * width)
+    for _, packed in packed_speculative_shapes:
+        rows = max(rows, packed)
+    return rows
+
+
+def _preseed_decoder_suffix_examples(
+    examples: dict,
+    *,
+    prefill_capacities: tuple[int, ...],
+    packed_prefill_shapes: tuple[tuple[int, int, int], ...],
+    decoder_start: int | None,
+    output_world: int,
+    world_size: int,
+    device,
+    draft_config=None,
+    speculative_shapes: tuple[tuple[int, int], ...] = (),
+    packed_speculative_shapes: tuple[tuple[int, int], ...] = (),
+    scoring: bool = False,
+    preseed_boundary_suffix: bool = False,
+) -> tuple[int, int]:
+    """Pre-seed suffix scratch, DMA boundary gather, and auxiliary declarations at max capacity.
+
+    `declaration_tensor` only reuses an existing storage when the largest shape is declared
+    first. Solo `terminal_prefill` (suffix capacity 128) and `packed_prefill_shapes` (wide
+    suffix capacities 256, 512, 1024) are constructed in ascending order, so pre-seeding at
+    the exact catalog maximum gives single-slab sharing without changing graph order.
+    """
+    max_suffix_cap = _max_decoder_suffix_capacity(
+        prefill_capacities, packed_prefill_shapes, decoder_start=decoder_start
+    )
+    if max_suffix_cap > 0:
+        _suffix_output_scratch(examples, max_suffix_cap, output_world, device)
+        if preseed_boundary_suffix:
+            max_boundary_cap = _max_boundary_suffix_capacity(
+                prefill_capacities,
+                packed_prefill_shapes,
+                decoder_start=decoder_start,
+                world_size=world_size,
+            )
+            if max_boundary_cap > 0:
+                _boundary_suffix_gather_tensors(examples, max_boundary_cap, world_size, device)
+
+    max_aux_rows = 0
+    if draft_config is not None:
+        max_aux_rows = _max_decoder_auxiliary_rows(
+            prefill_capacities,
+            packed_prefill_shapes,
+            decoder_start=decoder_start,
+            speculative_shapes=speculative_shapes,
+            packed_speculative_shapes=packed_speculative_shapes,
+            scoring=scoring,
+        )
+        if max_aux_rows > 0:
+            if isinstance(draft_config, DFly2Config):
+                aux_shape = (max_aux_rows, len(draft_config.target_index_layers), draft_config.index_topk)
+                aux_dtype = torch.int32
+            else:
+                aux_shape = (max_aux_rows, len(draft_config.target_layers) * 5120)
+                aux_dtype = torch.bfloat16
+            _decoder_auxiliary_tensor(examples, aux_shape, aux_dtype, output_world, device)
+
+    return max_suffix_cap, max_aux_rows
 
 
 def _default_parameters() -> DeepSeek41Parameters:
@@ -230,14 +385,18 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.packed_prefill
 
     @property
+    def wide_packed_prefill(self) -> bool:
+        return bool(getattr(self.parameters, "wide_packed_prefill", False))
+
+    @property
     def packed_prefill_shapes(self) -> tuple[tuple[int, int, int], ...]:
         """Compact text-only multi-request ``terminal_prefill`` `(B, W_req, P)` shapes."""
-        # Per-request width is capped at 128 until per-request decoder suffix replay is implemented.
         return _packed_prefill_shapes(
             enabled=self.packed_prefill,
             max_active=self.max_active,
             request_capacity=self.request_capacity,
             prefill_chunk_size=self.prefill_chunk_size,
+            include_wide=self.wide_packed_prefill,
         )
 
     @property
@@ -1767,6 +1926,23 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         arena = ScratchArena(device, overlap=config.stream_overlap)
         session.register_scratch(arena)
         examples = {}
+        _preseed_decoder_suffix_examples(
+            examples,
+            prefill_capacities=config.prefill_capacities,
+            packed_prefill_shapes=config.packed_prefill_shapes,
+            decoder_start=weights.config.decoder_start,
+            output_world=shard.world_size,
+            world_size=shard.world_size,
+            device=device,
+            draft_config=weights.config.draft if config.dspark else None,
+            speculative_shapes=config.speculative_shapes if config.dspark else (),
+            packed_speculative_shapes=config.packed_speculative_shapes if config.dspark else (),
+            scoring=bool(config.prompt_logprobs),
+            preseed_boundary_suffix=bool(
+                config.row_shard_prefill and shard.world_size > 1
+                and _is_dma_runtime(collective)
+            ),
+        )
         candidate_tokens = config.prefill_chunk_size
         if (weights.config.decoder_start is not None
                 and weights.config.text["candidate_source_layer_id"] >= weights.config.decoder_start):
