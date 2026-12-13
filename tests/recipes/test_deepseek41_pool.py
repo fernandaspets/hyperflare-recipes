@@ -255,3 +255,77 @@ def test_interleaved_kv_pages_parameter_manifest_and_validation():
             kernel_cache="/tmp/sm103-cache",
             sm103=sm103_cfg,
         )
+
+
+def test_reference_sm103_rejects_interleaved_kv_pages_before_side_effects():
+    from types import SimpleNamespace
+    from hyperflare_recipes.recipes.deepseek41.bootstrap import (
+        _assemble_reference_prepared_model,
+        _prepare_reference_rank,
+        _reject_reference_sm103_interleaved_kv_pages,
+        prepare_rank,
+    )
+
+    touched: list[str] = []
+
+    class _NoTouchSentinel:
+        def __init__(self, label: str):
+            object.__setattr__(self, "_label", label)
+
+        def __getattr__(self, name: str):
+            touched.append(f"{object.__getattribute__(self, '_label')}.{name}")
+            raise AssertionError(f"unexpected access to {touched[-1]}")
+
+        def __fspath__(self):
+            touched.append(f"{object.__getattribute__(self, '_label')}.__fspath__")
+            raise AssertionError(f"unexpected fspath on {touched[-1]}")
+
+    # Stub configs without an interleaved_kv_pages attribute default to False.
+    _reject_reference_sm103_interleaved_kv_pages(SimpleNamespace())
+
+    msg = "reference SM103 preparation does not support --interleaved-kv-pages"
+
+    # 1. Public prepare_rank -> _prepare_reference_rank path rejects before
+    # touching snapshot, storage, checkpoint metadata, or CUDA.
+    with pytest.raises(ValueError, match=msg):
+        prepare_rank(
+            _NoTouchSentinel("snapshot"),
+            SimpleNamespace(
+                sm103=_NoTouchSentinel("sm103"),
+                interleaved_kv_pages=True,
+                autotune_effort="default",
+            ),
+            rank=0,
+            group=None,
+            core_storage=_NoTouchSentinel("core_storage"),
+        )
+    assert touched == []
+
+    # 2. Direct _prepare_reference_rank caller rejects before any preparation side effect.
+    with pytest.raises(ValueError, match=msg):
+        _prepare_reference_rank(
+            _NoTouchSentinel("snapshot"),
+            SimpleNamespace(interleaved_kv_pages=True),
+            rank=0,
+            group=None,
+            core_storage=_NoTouchSentinel("core_storage"),
+        )
+    assert touched == []
+
+    # 3. Direct _assemble_reference_prepared_model caller rejects before touching
+    # model, metadata_path, storage, session, or CUDA.
+    with pytest.raises(ValueError, match=msg):
+        _assemble_reference_prepared_model(
+            model=_NoTouchSentinel("model"),
+            config=SimpleNamespace(interleaved_kv_pages=True),
+            metadata_path=_NoTouchSentinel("metadata_path"),
+            snapshot_name="",
+            identity="",
+            session=_NoTouchSentinel("session"),
+            core_storage=_NoTouchSentinel("core_storage"),
+            sequence=_NoTouchSentinel("sequence"),
+            frame=_NoTouchSentinel("frame"),
+            weights_bytes=0,
+            tier_bytes=0,
+        )
+    assert touched == []

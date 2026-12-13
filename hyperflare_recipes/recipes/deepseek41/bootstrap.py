@@ -1643,7 +1643,15 @@ def _bind_reference_draft_heads(model, config):
     model.bind_draft_heads(draft_head=draft_head, target_head=target_head, markov_head=markov_head)
 
 
+def _reject_reference_sm103_interleaved_kv_pages(config) -> None:
+    if getattr(config, "interleaved_kv_pages", False):
+        raise ValueError(
+            "reference SM103 preparation does not support --interleaved-kv-pages"
+        )
+
+
 def _prepare_reference_rank(snapshot, config, *, rank, group, progress=None, core_storage=None):
+    _reject_reference_sm103_interleaved_kv_pages(config)
     import gc
     from deepinfer.model_executor.execution_settings import ExecutionSettings
     from deepinfer.model_executor.parallel_utils.parallel_state import LocalProcessGroup, PG
@@ -1778,6 +1786,7 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
                                        session, core_storage, sequence, frame, weights_bytes,
                                        tier_bytes, has_vision=True, progress=None,
                                        compute_sm_count=0):
+    _reject_reference_sm103_interleaved_kv_pages(config)
     import inspect
     from hyperflare_recipes.components.speculation import SpeculativeRngState
     from ignition.preparation.compilation import _OPTIONS as _COMPILE_OPTIONS
@@ -2236,10 +2245,6 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
                             if w.host_tier is not None for region in w.host_tier.regions)
     offloaded_bytes = sum(weight_src.nbytes + scale_src.nbytes
                           for weight_src, scale_src in delivery.sources.values())
-    if config.interleaved_kv_pages:
-        raise ValueError(
-            "reference SM103 preparation does not support --interleaved-kv-pages"
-        )
     memory = {"rank": 0, "world_size": 1, "device": config.devices[0],
         "catalog_operand_bytes": catalog_bytes,
         "weights_bytes": weights_bytes, "mapped_host_bytes": expert_host_bytes,
