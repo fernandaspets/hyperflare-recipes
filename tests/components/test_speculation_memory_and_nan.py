@@ -132,6 +132,61 @@ def test_stochastic_verification_cpu_block_scaled_reconstruction_is_non_aliasing
     assert torch.equal(captured_draft_probs[-1], recon_ref)
 
 
+def test_stochastic_verification_cpu_block_scaled_guard_handles_meta_fake_and_aliasing(monkeypatch):
+    """Block-scaled reconstruction guard survives meta/FakeTensor tracing and fails closed on aliasing."""
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from hyperflare_recipes.components import speculation as speculation_mod
+
+    batch, width, vocab, scale_block = 2, 3, 64, 32
+    scale_blocks = vocab // scale_block
+
+    def _stub_verify_chain(draft_p, ids, target_p, indep, emitted, *, seed, offset):
+        return torch.zeros((batch, width), dtype=torch.int64, device=draft_p.device), indep, emitted
+
+    monkeypatch.setattr(speculation_mod, "verify_chain", _stub_verify_chain)
+
+    def _build_verification(device: str) -> PreparedStochasticVerification:
+        requests = DeviceRequestState.allocate(device, vocab_size=vocab, capacity=4)
+        rng = SpeculativeRngState.allocate(device, capacity=4)
+        return PreparedStochasticVerification(
+            torch.empty((batch, width - 1, vocab), dtype=torch.bfloat16, device=device),
+            torch.zeros((batch, width - 1), dtype=torch.int64, device=device),
+            torch.empty((batch, width, vocab), dtype=torch.float32, device=device),
+            requests,
+            torch.zeros(batch, dtype=torch.int32, device=device),
+            torch.ones(batch, dtype=torch.int64, device=device),
+            torch.ones((1,), dtype=torch.int32, device=device),
+            rng=rng,
+            draft_block_scales=torch.ones((batch, width - 1, scale_blocks), dtype=torch.float32, device=device),
+            draft_scale_block=scale_block,
+        )
+
+    # 1. Meta-device dry run must not false-positive on data_ptr() == 0.
+    meta_ver = _build_verification("meta")
+    meta_ver._prepared = True
+    meta_out = meta_ver()
+    assert meta_out.valid.device.type == "meta"
+
+    # 2. FakeTensorMode dry run must neither warn on data_ptr() nor raise.
+    with FakeTensorMode():
+        fake_ver = _build_verification("cpu")
+        fake_ver._prepared = True
+        fake_out = fake_ver()
+        assert fake_out.valid.shape == (batch,)
+
+    # 3. Forced aliasing raises RuntimeError (not stripped under python -O).
+    class _AliasingTensor(torch.Tensor):
+        def to(self, *args, **kwargs):
+            return self
+
+    real_ver = _build_verification("cpu")
+    real_ver._prepared = True
+    real_ver.draft_prob_dtype = torch.float32
+    real_ver.draft_probs = torch.full((batch, width - 1, vocab), 1.0 / vocab).as_subclass(_AliasingTensor)
+    with pytest.raises(RuntimeError, match="aliased caller storage"):
+        real_ver()
+
+
 @pytest.mark.skipif(
     os.environ.get("FLARE_RUN_CUDA_TESTS") != "1" or not torch.cuda.is_available(),
     reason="requires FLARE_RUN_CUDA_TESTS=1 and CUDA",

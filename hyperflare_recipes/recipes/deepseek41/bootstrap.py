@@ -2236,9 +2236,10 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
                             if w.host_tier is not None for region in w.host_tier.regions)
     offloaded_bytes = sum(weight_src.nbytes + scale_src.nbytes
                           for weight_src, scale_src in delivery.sources.values())
-    assert not config.interleaved_kv_pages, (
-        "reference SM103 preparation does not support --interleaved-kv-pages"
-    )
+    if config.interleaved_kv_pages:
+        raise ValueError(
+            "reference SM103 preparation does not support --interleaved-kv-pages"
+        )
     memory = {"rank": 0, "world_size": 1, "device": config.devices[0],
         "catalog_operand_bytes": catalog_bytes,
         "weights_bytes": weights_bytes, "mapped_host_bytes": expert_host_bytes,

@@ -208,7 +208,8 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
   - **`--interleaved-kv-pages`:** Opt-in (default off) KV pool layout that packs
     all eight DeepSeek V4.1 compressed KV planes
     (`layer{2,8,14,20}.{latent_page,index_page}`) into a single 256 B-aligned
-    `[pages, 113_920]` slab (`cache.kv_pages`, zero internal padding) instead of
+    `[pages, 113_920]` slab (`cache.kv_pages`, no internal padding because all
+    eight plane widths are 256 B multiples) instead of
     eight separate GPU plane allocations. Preserves `continuation_layout`
     `row_bytes`, `page_bytes`, and Selene `codec_layout` field encodings
     (`LATENT_FP4` on all four latent planes and `BYTES` on all four index planes)
