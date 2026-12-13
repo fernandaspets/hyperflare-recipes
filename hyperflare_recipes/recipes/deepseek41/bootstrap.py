@@ -77,7 +77,7 @@ from hyperflare_recipes.components.packed_prefill import (
 from hyperflare_recipes.components.paged_batch import BatchInputs, Metadata, PreparedBatch
 from .recipe import DeepSeek41Parameters, EP_MAX_LOCAL_TOKENS, RECIPE
 from .attention import HIERARCHICAL_INDEXER_QUERY_ROWS, INDEXER_QUERY_ROWS
-from .config import DFly2Config, EP_NUM_BANKS
+from .config import DFly2Config, EP_NUM_BANKS, can_alias_draft_ep_collective
 from .decoder import PreparedDecoder, Scratch, DraftScratch
 from .dfly2 import PreparedDFly2Context, PreparedDFly2Draft
 from .dfly2_weights import DFly2Weights
@@ -1846,11 +1846,30 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             if (config.dp_ep and shard.world_size > 1)
             else None
         )
+        draft_ep_max_local = min(
+            max(1, config.request_capacity * config.draft_block_size),
+            EP_MAX_LOCAL_TOKENS,
+        )
+        # Aliasing shares ep_collective's IPC slab, epoch bank ring, and scratch views
+        # (alias_scratch=True). Target and draft EP rounds must remain strictly serialized
+        # (no concurrent dispatch/combine overlap on separate streams) and EpDispatchResult
+        # views must be consumed before the next owner/sibling round starts. Captured-graph
+        # replay on the single execution stream guarantees this ordering (reinforced by
+        # b12x's concurrent-round guard on aliased EpAllToAll instances).
+        alias_draft_ep = (
+            ep_collective is not None
+            and can_alias_draft_ep_collective(
+                max_local_tokens=ep_max_local,
+                draft_max_local_tokens=draft_ep_max_local,
+                target_topk=weights.config.text["num_experts_per_tok"],
+                draft_topk=weights.config.draft.top_k,
+            )
+        )
         draft_ep_collective = (
             create_ep_all_to_all_runtime(
                 group,
                 device,
-                max_local_tokens=min(max(1, config.request_capacity * config.draft_block_size), EP_MAX_LOCAL_TOKENS),
+                max_local_tokens=draft_ep_max_local,
                 hidden_size=weights.config.text["hidden_size"],
                 local_experts=weights.config.draft.experts // shard.world_size,
                 topk=weights.config.draft.top_k,
@@ -1859,6 +1878,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                 expert_layout=config.ep_expert_layout,
                 num_banks=EP_NUM_BANKS,
                 ipc=core_storage.peer_storage,
+                alias_from=ep_collective if alias_draft_ep else None,
             )
             if (config.dp_ep and config.dspark and not config.is_dfly2 and shard.world_size > 1)
             else None
@@ -2220,9 +2240,10 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
     if group is not None:
         torch.distributed.barrier(group=group)
     ep_runtimes = tuple(c for c in (ep_collective, draft_ep_collective) if c is not None)
+    close_ep_runtimes = tuple(c for c in (draft_ep_collective, ep_collective) if c is not None)
     if ep_runtimes:
         for runtime in ep_runtimes:
-            if hasattr(runtime, "reset_state"):
+            if hasattr(runtime, "reset_state") and not getattr(runtime, "is_aliased", False):
                 runtime.reset_state()
         torch.cuda.synchronize(device)
         if group is not None:
@@ -2254,7 +2275,11 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         "ep_expert_layout": config.ep_expert_layout if config.dp_ep else None,
         "ep_max_local_tokens": ep_max_local if config.dp_ep else 0,
         "ep_hetero_recv_tokens": config.ep_hetero_recv_tokens if config.dp_ep else 0,
-        "ep_slab_bytes": sum(getattr(r, "slab_bytes", 0) for r in ep_runtimes),
+        "ep_slab_bytes": sum(
+            getattr(r, "slab_bytes", 0)
+            for r in ep_runtimes
+            if not getattr(r, "is_aliased", False)
+        ),
         "speculative_method": config.speculative_method,
         "draft_body_quantization": config.draft_body_quantization,
         "draft_head_quantization": config.draft_head_quantization,
@@ -2305,7 +2330,12 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         **tiered_export,
         export_zero_ranges=(*(() if scoring is None else scoring.zero_ranges()),
                            *storage_ranges(disposable), *completion.zero_ranges(), *tiered.zero_ranges(),
-                           *(z for r in ep_runtimes if hasattr(r, "zero_ranges") for z in r.zero_ranges())),
+                           *(
+                               z
+                               for r in ep_runtimes
+                               if hasattr(r, "zero_ranges") and not getattr(r, "is_aliased", False)
+                               for z in r.zero_ranges()
+                           )),
         export_events=tables.events(),
         embedding_catalog=tables.resident_catalog(),
         core_data=tables if rank == 0 else None,
@@ -2315,7 +2345,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             *ep_runtimes,
             vision_state, vision_inputs, vision_prefill, feature_pool, *repack_resources, *tiered.resources()),
         close_resources=tuple(dict.fromkeys(c for c in
-            (scoring, sampling_collective, logprob_collective, result_collective, prefill_collective, kv_collective, context_collective, vocabulary_collective, draft_vocabulary_collective, collective, *ep_runtimes, *tiered.close_resources()) if c is not None)))
+            (scoring, sampling_collective, logprob_collective, result_collective, prefill_collective, kv_collective, context_collective, vocabulary_collective, draft_vocabulary_collective, collective, *close_ep_runtimes, *tiered.close_resources()) if c is not None)))
     if confidence is not None:
         model.proposal_confidence = confidence.host_view
     return model

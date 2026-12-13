@@ -2712,6 +2712,25 @@ class AsyncOrderedCollective:
         return output
 
 
+def ep_all_to_all_supports_alias() -> bool:
+    """Return True when the installed `b12x.comm.pcie.EpAllToAll` accepts `alias_from`."""
+    import inspect
+
+    try:
+        from b12x.comm import pcie
+    except ImportError:
+        return False
+
+    ep_cls = getattr(pcie, "EpAllToAll", None)
+    if ep_cls is None:
+        return False
+    try:
+        params = inspect.signature(ep_cls.__init__).parameters
+    except (TypeError, ValueError):
+        return False
+    return "alias_from" in params
+
+
 def create_ep_all_to_all_runtime(
     group,
     device,
@@ -2725,8 +2744,12 @@ def create_ep_all_to_all_runtime(
     expert_layout: str = "interleaved",
     num_banks: int = 2,
     ipc=None,
+    alias_from=None,
+    alias_scratch: bool = True,
 ):
     """Create a zero-sync SM120 PCIe EP All-to-All runtime for DP-Attn + EP-MoE."""
+    import inspect
+
     from b12x.comm import pcie
 
     ep_cls = getattr(pcie, "EpAllToAll", None)
@@ -2734,9 +2757,7 @@ def create_ep_all_to_all_runtime(
         raise RuntimeError(
             "--dp-ep requires b12x.comm.pcie.EpAllToAll support in the installed flashinfer package"
         )
-    return ep_cls(
-        group,
-        device,
+    kwargs = dict(
         max_local_tokens=int(max_local_tokens),
         hidden_size=int(hidden_size),
         local_experts=int(local_experts),
@@ -2747,6 +2768,16 @@ def create_ep_all_to_all_runtime(
         num_banks=int(num_banks),
         ipc=ipc,
     )
+    if alias_from is not None:
+        try:
+            params = inspect.signature(ep_cls.__init__).parameters
+        except (TypeError, ValueError):
+            params = {}
+        if "alias_from" in params:
+            kwargs["alias_from"] = alias_from
+            if "alias_scratch" in params:
+                kwargs["alias_scratch"] = bool(alias_scratch)
+    return ep_cls(group, device, **kwargs)
 
 
 @dataclass

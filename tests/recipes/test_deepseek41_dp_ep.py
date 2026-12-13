@@ -1061,6 +1061,8 @@ def test_dp_ep_planning_world_sizes_and_vram_accounting(monkeypatch):
     with pytest.raises(CapacityError, match="needs .* GiB weights"):
         planning.plan(RECIPE, cp, _sm120_gpus(2, total_gib=95.5), selected=(0, 1), parameters=dp_ep_default)
 
+    from hyperflare_recipes.components.collectives import ep_all_to_all_supports_alias
+
     # 4-GPU DP-EP fits on 4x 96 GiB GPUs at both default c=32 and c=64 and accounts for replicated weights + EP slabs.
     tp4_plan = planning.plan(RECIPE, cp, _sm120_gpus(4), selected=(0, 1, 2, 3))
     dp4_plan = planning.plan(RECIPE, cp, _sm120_gpus(4), selected=(0, 1, 2, 3), parameters=dp_ep_default)
@@ -1071,6 +1073,7 @@ def test_dp_ep_planning_world_sizes_and_vram_accounting(monkeypatch):
         draft_max_local_tokens=32 * 7,
         dispatch_codec="mxfp8",
         combine_codec="bf16",
+        alias_draft=ep_all_to_all_supports_alias(),
     )
     assert dp4_plan.weights_bytes == tp4_plan.weights_bytes + expected_delta_4
     assert expected_delta_4 > (6 << 30)
@@ -1096,6 +1099,7 @@ def test_dp_ep_planning_world_sizes_and_vram_accounting(monkeypatch):
             draft_max_local_tokens=32 * 7,
             dispatch_codec="mxfp8",
             combine_codec="bf16",
+            alias_draft=ep_all_to_all_supports_alias(),
         )
     )
 
@@ -1140,7 +1144,167 @@ def test_dp_ep_planning_world_sizes_and_vram_accounting(monkeypatch):
                     dispatch_codec=d_codec,
                     combine_codec=c_codec,
                 )
-                assert planned_ep > target_layout.total_slab_bytes + draft_layout.total_slab_bytes
+                planned_ep_unaliased = dp_ep_collective_bytes(
+                    world,
+                    max_local_tokens=4096,
+                    draft_max_local_tokens=224,
+                    dispatch_codec=d_codec,
+                    combine_codec=c_codec,
+                    alias_draft=False,
+                )
+                assert planned_ep > target_layout.total_slab_bytes
+                assert planned_ep_unaliased > target_layout.total_slab_bytes + draft_layout.total_slab_bytes
+                assert planned_ep < planned_ep_unaliased
+                # Draft capacity exceeding target falls back to unaliased accounting automatically.
+                oversized_draft = dp_ep_collective_bytes(
+                    world,
+                    max_local_tokens=256,
+                    draft_max_local_tokens=512,
+                    dispatch_codec=d_codec,
+                    combine_codec=c_codec,
+                    alias_draft=True,
+                )
+                oversized_unaliased = dp_ep_collective_bytes(
+                    world,
+                    max_local_tokens=256,
+                    draft_max_local_tokens=512,
+                    dispatch_codec=d_codec,
+                    combine_codec=c_codec,
+                    alias_draft=False,
+                )
+                assert oversized_draft == oversized_unaliased
+
+
+def test_create_ep_all_to_all_runtime_forwards_alias_from_when_supported(monkeypatch):
+    from b12x.comm import pcie
+    from hyperflare_recipes.components.collectives import (
+        create_ep_all_to_all_runtime,
+        ep_all_to_all_supports_alias,
+    )
+
+    calls = []
+
+    class _AliasedEp:
+        def __init__(
+            self, group, device, *, max_local_tokens, hidden_size, local_experts,
+            topk, dispatch_codec, combine_codec, expert_layout, num_banks, ipc=None,
+            alias_from=None, alias_scratch=True,
+        ):
+            calls.append((alias_from, alias_scratch, max_local_tokens, topk))
+
+    monkeypatch.setattr(pcie, "EpAllToAll", _AliasedEp, raising=False)
+    assert ep_all_to_all_supports_alias() is True
+    owner = create_ep_all_to_all_runtime(
+        None, "cuda:0", max_local_tokens=2048, hidden_size=5120, local_experts=96,
+        topk=6, num_banks=4,
+    )
+    create_ep_all_to_all_runtime(
+        None, "cuda:0", max_local_tokens=1792, hidden_size=5120, local_experts=16,
+        topk=3, num_banks=4, alias_from=owner,
+    )
+    assert calls == [(None, True, 2048, 6), (owner, True, 1792, 3)]
+
+    legacy_calls = []
+
+    class _LegacyEp:
+        def __init__(
+            self, group, device, *, max_local_tokens, hidden_size, local_experts,
+            topk, dispatch_codec, combine_codec, expert_layout, num_banks, ipc=None,
+        ):
+            legacy_calls.append((max_local_tokens, topk))
+
+    monkeypatch.setattr(pcie, "EpAllToAll", _LegacyEp, raising=False)
+    assert ep_all_to_all_supports_alias() is False
+    create_ep_all_to_all_runtime(
+        None, "cuda:0", max_local_tokens=1792, hidden_size=5120, local_experts=16,
+        topk=3, num_banks=4, alias_from=owner,
+    )
+    assert legacy_calls == [(1792, 3)]
+
+
+def test_can_alias_draft_ep_collective_and_recipe_planning_parity(monkeypatch):
+    """Planner and bootstrap share one alias gate and honor installed b12x alias support."""
+    from ignition.parameters import ParameterContext, SpeculationParameters
+    from hyperflare_recipes.recipes.deepseek41.config import (
+        DRAFT_DEFAULT_TOP_K,
+        TEXT_GEOMETRY,
+        can_alias_draft_ep_collective,
+    )
+    from hyperflare_recipes.recipes.deepseek41.recipe import DeepSeek41Parameters
+
+    assert can_alias_draft_ep_collective(max_local_tokens=2048, draft_max_local_tokens=1792) is True
+    assert can_alias_draft_ep_collective(max_local_tokens=2048, draft_max_local_tokens=0) is False
+    assert can_alias_draft_ep_collective(max_local_tokens=1024, draft_max_local_tokens=1792) is False
+    assert (
+        can_alias_draft_ep_collective(
+            max_local_tokens=2048,
+            draft_max_local_tokens=1792,
+            target_topk=TEXT_GEOMETRY["num_experts_per_tok"],
+            draft_topk=TEXT_GEOMETRY["num_experts_per_tok"] + 1,
+        )
+        is False
+    )
+    assert (
+        can_alias_draft_ep_collective(
+            max_local_tokens=2048,
+            draft_max_local_tokens=1792,
+            alias_supported=False,
+        )
+        is False
+    )
+    # dp_ep_collective_bytes respects custom draft_topk through the shared helper.
+    aliased = dp_ep_collective_bytes(
+        4, max_local_tokens=2048, draft_max_local_tokens=1792, draft_topk=DRAFT_DEFAULT_TOP_K, alias_draft=True,
+    )
+    unaliased_topk = dp_ep_collective_bytes(
+        4, max_local_tokens=2048, draft_max_local_tokens=1792, draft_topk=8, alias_draft=True,
+    )
+    assert unaliased_topk > aliased
+
+    # recipe.adjust_weights_bytes queries ep_all_to_all_supports_alias() so planner
+    # weights_bytes matches runtime when b12x predates alias_from.
+    params = DeepSeek41Parameters(
+        dp_ep=True,
+        max_concurrency=64,
+        speculation=SpeculationParameters(
+            draft_tokens=7,
+            max_draft_tokens=7,
+            packed_verification=True,
+            token_capacity=2048,
+            draft_prefix_selection="gpu",
+        ),
+    )
+    ctx = ParameterContext(world_size=4)
+    base_weights = 1 << 30
+    monkeypatch.setattr(
+        "hyperflare_recipes.components.collectives.ep_all_to_all_supports_alias",
+        lambda: True,
+    )
+    bytes_aliased = params.adjust_weights_bytes(base_weights, ctx)
+    monkeypatch.setattr(
+        "hyperflare_recipes.components.collectives.ep_all_to_all_supports_alias",
+        lambda: False,
+    )
+    bytes_unaliased = params.adjust_weights_bytes(base_weights, ctx)
+    expected_draft_channel = (
+        dp_ep_collective_bytes(
+            4,
+            max_local_tokens=params.effective_ep_max_local_tokens(4),
+            draft_max_local_tokens=64 * 7,
+            dispatch_codec=params.ep_dispatch_codec,
+            combine_codec=params.ep_combine_codec,
+            alias_draft=False,
+        )
+        - dp_ep_collective_bytes(
+            4,
+            max_local_tokens=params.effective_ep_max_local_tokens(4),
+            draft_max_local_tokens=64 * 7,
+            dispatch_codec=params.ep_dispatch_codec,
+            combine_codec=params.ep_combine_codec,
+            alias_draft=True,
+        )
+    )
+    assert bytes_unaliased - bytes_aliased == expected_draft_channel > 0
 
 
 def test_prepared_ep_all_to_all_persistent_caching_priming_and_public_buffers():
