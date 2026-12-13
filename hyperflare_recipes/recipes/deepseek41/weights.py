@@ -15,7 +15,7 @@ from hyperflare_recipes.components.block_fp8_weights import BlockFP8WeightLoader
 from hyperflare_recipes.components.dense_epilogues import should_pack_unpadded_k64
 from hyperflare_recipes.components.embedding_partition import EmbeddingHeadPartition
 from hyperflare_recipes.components.vocabulary import mxfp8_draft_head, nvfp4_draft_head
-from hyperflare_recipes.components.markov_sampling import fp8_markov_head
+from hyperflare_recipes.components.markov_sampling import RowScaledFP8MarkovWeight, fp8_markov_head
 from ignition.preparation.persistent import persistent_copy, allocated_tensor_bytes
 
 from .config import ModelConfig, row_shard_attention_encoder_layers
@@ -52,6 +52,126 @@ class LayerWeights:
     experts: ExpertWeights
     residual: dict
     engram: dict | None
+
+
+@weight_container(('output', 'shared', 'engram_projection', 'q_b'))
+@dataclass(frozen=True)
+class NarrowLayerRepacks:
+    """TP-sharded projections repacked per layer for dual-mode narrow graphs."""
+
+    output: object
+    shared: MLPWeights
+    engram_projection: object | None = None
+    q_b: object | None = None
+
+
+@weight_container(('layers', 'main_projection', 'markov_head', 'draft_head'))
+@dataclass(frozen=True)
+class NarrowDraftRepacks:
+    """TP-sharded DSpark draft repacks for dual-mode narrow proposal graphs."""
+
+    layers: tuple[NarrowLayerRepacks, ...]
+    main_projection: object | None = None
+    markov_head: object | None = None
+    draft_head: object | None = None
+
+
+@weight_container(('layers', 'draft', 'head'))
+@dataclass(frozen=True)
+class NarrowWeights:
+    """Newly allocated TP-repacked weights for dual-mode DP-EP narrow graphs.
+
+    Zero-copy shared tensors (EP routed MoE experts, MXFP8 ``q_b``, BF16 ``head``,
+    BF16/FP8 ``markov_head``, MXFP8 ``main_projection``, norms, and sinks) stay
+    ``None`` here so ``declare_weights`` records each physical allocation once.
+    """
+
+    layers: tuple[NarrowLayerRepacks, ...]
+    draft: NarrowDraftRepacks | None = None
+    head: object | None = None
+
+
+def _can_zero_copy_slice_mxfp8(linear_weight, start_row: int, stop_row: int) -> bool:
+    """True when ``linear_weight`` is a canonical CUDA MXFP8 weight with 128-row-aligned slice bounds."""
+    from b12x.gemm.blockscaled import MXFP8LinearWeight
+
+    if not isinstance(linear_weight, MXFP8LinearWeight):
+        return False
+    w = linear_weight.weight
+    if getattr(w, "values_tiled", None) is not None:
+        return False
+    if w.scale_mma.device.type != "cuda":
+        return False
+    return (
+        0 <= start_row < stop_row <= linear_weight.out_features
+        and start_row % 128 == 0
+        and (stop_row - start_row) % 128 == 0
+    )
+
+
+def _zero_offset_view(tensor: torch.Tensor) -> torch.Tensor:
+    """Return a zero-copy view over the exact element byte span with ``storage_offset() == 0``.
+
+    Shared multi-rank compiled forwards validate ``(shape, stride, storage_offset, dtype,
+    device, alias)`` on every tensor input across ranks. Rebasing contiguous rank slices onto
+    a tight sub-storage keeps zero extra device bytes while giving every rank identical
+    ``storage_offset == 0`` and tight storage extent.
+    """
+    if not tensor.is_contiguous():
+        raise ValueError("zero-offset view requires a contiguous tensor")
+    byte_offset = int(tensor.storage_offset()) * tensor.element_size()
+    byte_length = tensor.numel() * tensor.element_size()
+    if byte_length == 0:
+        return tensor
+    if byte_offset == 0 and tensor.untyped_storage().nbytes() == byte_length:
+        return tensor
+    sub_storage = tensor.untyped_storage()[byte_offset:byte_offset + byte_length]
+    return torch.empty(0, dtype=tensor.dtype, device=tensor.device).set_(
+        sub_storage, 0, tensor.shape, tensor.stride()
+    )
+
+
+def slice_mxfp8_linear_rows(linear_weight, start_row: int, stop_row: int):
+    """Return a zero-copy 128-row-aligned row slice of an ``MXFP8LinearWeight``.
+
+    Both ``values`` and ``scale_mma`` (``F8_128x4`` tile layout) are rebased onto tight
+    sub-storage views over the parent allocation with ``storage_offset() == 0`` and zero
+    extra device bytes so all ranks match one shared compiled forward signature.
+    """
+    from b12x.gemm.blockscaled import MXFP8LinearWeight
+    from b12x.quantization.mxfp8 import MXFP8Rows, dense_scale_storage, dense_scale_view_from_storage
+
+    if not isinstance(linear_weight, MXFP8LinearWeight):
+        raise TypeError(f"slice_mxfp8_linear_rows requires MXFP8LinearWeight, got {type(linear_weight).__name__}")
+    w = linear_weight.weight
+    if getattr(w, "values_tiled", None) is not None:
+        raise ValueError("cannot zero-copy slice MXFP8LinearWeight carrying values_tiled")
+    if not (0 <= start_row < stop_row <= linear_weight.out_features):
+        raise ValueError(
+            f"MXFP8 row slice [{start_row}, {stop_row}) out of bounds for out_features={linear_weight.out_features}"
+        )
+    slice_rows = stop_row - start_row
+    if start_row % 128 != 0 or slice_rows % 128 != 0:
+        raise ValueError(
+            f"MXFP8 F8_128x4 zero-copy slicing requires 128-row alignment, got [{start_row}, {stop_row})"
+        )
+    values = _zero_offset_view(w.values[start_row:stop_row])
+    scale_rows = (
+        None
+        if w.scale_rows is None
+        else _zero_offset_view(w.scale_rows[0, start_row:stop_row, :].unsqueeze(0))
+    )
+    raw_phys = dense_scale_storage(w.scale_mma)
+    start_tile = start_row // 128
+    stop_tile = stop_row // 128
+    slice_phys = _zero_offset_view(raw_phys[0, start_tile:stop_tile].unsqueeze(0))
+    scale_mma = dense_scale_view_from_storage(slice_phys, slice_rows, linear_weight.padded_in_features)
+    return MXFP8LinearWeight(
+        weight=MXFP8Rows(values=values, scale_rows=scale_rows, scale_mma=scale_mma),
+        in_features=linear_weight.in_features,
+        padded_in_features=linear_weight.padded_in_features,
+        out_features=slice_rows,
+    )
 
 
 def main_projection_partition(hidden_size: int, shard, *, block_size: int = 32):
@@ -143,6 +263,104 @@ class ModelWeights:
     vision: dict | None = None
     replicated_attention: dict | None = None
     steering: SteeringSidecar | None = None
+    narrow: NarrowWeights | None = None
+
+    def for_narrow(self, *, vocabulary_parallel_sampling: bool = True) -> "ModelWeights":
+        """Build a narrow TP-Attention + EP-local-MoE weight view sharing wide EP experts zero-copy."""
+        if self.narrow is None:
+            raise ValueError("ModelWeights was loaded without narrow TP repacks")
+        shard = self.shard
+        first, last = shard.padded_partition(8)
+        tp_heads = (first * 8 * 512, last * 8 * 512)
+        tp_sink = (first * 8, last * 8)
+
+        def _narrow_layer(wide_layer: LayerWeights, repack: NarrowLayerRepacks) -> LayerWeights:
+            attn = dict(wide_layer.attention)
+            attn["q_b"] = (
+                repack.q_b
+                if repack.q_b is not None
+                else slice_mxfp8_linear_rows(wide_layer.attention["q_b"], tp_heads[0], tp_heads[1])
+            )
+            attn["output"] = repack.output
+            attn["sink"] = _zero_offset_view(wide_layer.attention["sink"][tp_sink[0]:tp_sink[1]])
+            experts = replace(wide_layer.experts, shared=repack.shared)
+            engram = None
+            if wide_layer.engram is not None:
+                engram = {
+                    "projection": repack.engram_projection,
+                    "projection_full_local": wide_layer.engram["projection"],
+                    "weight": wide_layer.engram["weight"],
+                }
+            return LayerWeights(attn, experts, wide_layer.residual, engram)
+
+        r0, r1 = shard.padded_partition(129280, alignment=64)
+        narrow_head = (
+            self.narrow.head if self.narrow.head is not None else _zero_offset_view(self.head[r0:r1])
+        )
+        narrow_layers = tuple(
+            _narrow_layer(wide_layer, repack)
+            for wide_layer, repack in zip(self.layers, self.narrow.layers, strict=True)
+        )
+        narrow_draft = None
+        if self.draft is not None:
+            if self.narrow.draft is None:
+                raise ValueError("ModelWeights.narrow is missing draft repacks")
+            d_repack = self.narrow.draft
+            narrow_draft_layers = tuple(
+                _narrow_layer(wide_layer, repack)
+                for wide_layer, repack in zip(self.draft.layers, d_repack.layers, strict=True)
+            )
+            tp_main_rows = main_projection_partition(self.config.text["hidden_size"], shard)
+            if d_repack.main_projection is not None:
+                narrow_main_proj = d_repack.main_projection
+            elif tp_main_rows is not None:
+                narrow_main_proj = slice_mxfp8_linear_rows(
+                    self.draft.main_projection, tp_main_rows[0], tp_main_rows[1]
+                )
+            else:
+                narrow_main_proj = self.draft.main_projection
+            if not vocabulary_parallel_sampling:
+                narrow_markov = self.draft.markov_head
+            elif d_repack.markov_head is not None:
+                narrow_markov = d_repack.markov_head
+            elif isinstance(self.draft.markov_head, RowScaledFP8MarkovWeight):
+                narrow_markov = RowScaledFP8MarkovWeight(
+                    _zero_offset_view(self.draft.markov_head.values[r0:r1]),
+                    _zero_offset_view(self.draft.markov_head.scale[r0:r1]),
+                )
+            else:
+                narrow_markov = _zero_offset_view(self.draft.markov_head[r0:r1])
+            if self.draft.draft_head is None:
+                narrow_draft_head = None
+            elif self.draft.draft_head is self.head:
+                narrow_draft_head = narrow_head
+            else:
+                narrow_draft_head = d_repack.draft_head
+            narrow_draft = DSparkWeights(
+                layers=narrow_draft_layers,
+                main_projection=narrow_main_proj,
+                context_kv=self.draft.context_kv,
+                main_norm=self.draft.main_norm,
+                norm=self.draft.norm,
+                markov_embedding=self.draft.markov_embedding,
+                markov_head=narrow_markov,
+                confidence_head=self.draft.confidence_head,
+                draft_head=narrow_draft_head,
+            )
+        return ModelWeights(
+            config=self.config,
+            shard=shard,
+            embedding=self.embedding,
+            norm=self.norm,
+            head=narrow_head,
+            layers=narrow_layers,
+            draft=narrow_draft,
+            allocated_bytes=self.allocated_bytes,
+            vision=self.vision,
+            replicated_attention=None,
+            steering=self.steering,
+            narrow=None,
+        )
 
     @classmethod
     def load(cls, manifest, device, *, shard, progress=None, dspark=False, confidence=False,
@@ -150,7 +368,8 @@ class ModelWeights:
              vocabulary_parallel_sampling=False, engram_full_projection=None,
              row_shard_attention=False, tiered_packer=None, share_expert_slabs=False,
              steering_sidecar=None, lcm_shards=None, trellismx_source=_UNSET,
-             dp_ep: bool = False, ep_expert_layout: str = "interleaved"):
+             dp_ep: bool = False, ep_expert_layout: str = "interleaved",
+             dp_ep_narrow: bool = False, narrow_vocabulary_parallel_sampling: bool = False):
         config = ModelConfig.load(manifest.metadata_path)
         if row_shard_attention and shard.world_size > 1:
             config.require_planned_attention_schedule()
@@ -162,14 +381,23 @@ class ModelWeights:
                                  share_expert_slabs=share_expert_slabs,
                                  lcm_shards=lcm_shards,
                                  trellismx_source=trellismx_source,
-                                 dp_ep=dp_ep, ep_expert_layout=ep_expert_layout) as loader:
+                                 dp_ep=dp_ep, ep_expert_layout=ep_expert_layout,
+                                 dp_ep_narrow=dp_ep_narrow) as loader:
             embedding, norm = loader.load_tensors(("embed.weight", "norm.weight"))
             head = (
                 loader.load_tensor("head.weight")
                 if (dp_ep and shard.world_size > 1)
                 else loader.load_padded_tensor("head.weight", rows=shard.padded_partition(129280, alignment=64))
             )
-            layers = tuple(loader.load_layer(i) for i in range(config.layers))
+            narrow_enabled = bool(getattr(loader, "dp_ep_narrow", False))
+            layers_list = []
+            narrow_layers_list = []
+            for i in range(config.layers):
+                wide_layer = loader.load_layer(i)
+                layers_list.append(wide_layer)
+                if narrow_enabled:
+                    narrow_layers_list.append(loader.load_narrow_layer_repacks(i, wide_layer))
+            layers = tuple(layers_list)
             draft = DSparkWeights.load(loader, confidence=confidence,
                 vocabulary_parallel_sampling=vocabulary_parallel_sampling,
                 markov_head_quantization=markov_head_quantization) if dspark else None
@@ -182,6 +410,69 @@ class ModelWeights:
                     draft = replace(draft, markov_head=nvfp4_draft_head(draft.markov_head))
                 elif markov_head_quantization == "fp8":
                     draft = replace(draft, markov_head=fp8_markov_head(draft.markov_head))
+            narrow = None
+            if narrow_enabled:
+                r0, r1 = shard.padded_partition(129280, alignment=64)
+                padded_vocab = (r1 - r0) * shard.world_size > 129280
+                head_slice_bf16 = None
+                if padded_vocab or (draft is not None and draft_head_quantization is not None):
+                    if padded_vocab:
+                        head_slice_bf16 = torch.zeros(
+                            (r1 - r0, head.shape[1]), dtype=head.dtype, device=device
+                        )
+                        valid_rows = max(0, min(r1, 129280) - r0)
+                        if valid_rows:
+                            head_slice_bf16[:valid_rows].copy_(head[r0:r0 + valid_rows])
+                    else:
+                        head_slice_bf16 = head[r0:r1].contiguous()
+                narrow_head = persistent_copy(head_slice_bf16) if padded_vocab else None
+                narrow_draft = None
+                if draft is not None:
+                    narrow_draft_layers = tuple(
+                        loader.load_narrow_layer_repacks(i, draft.layers[i], draft=True)
+                        for i in range(config.draft.layers)
+                    )
+                    tp_main_rows = main_projection_partition(
+                        config.text["hidden_size"], shard, block_size=loader.block_size
+                    )
+                    narrow_main_proj = (
+                        None
+                        if tp_main_rows is None or _can_zero_copy_slice_mxfp8(draft.main_projection, *tp_main_rows)
+                        else loader.load_linear("mtp.0.main_proj", rows=tp_main_rows)
+                    )
+                    narrow_draft_head = None
+                    if draft_head_quantization == "nvfp4":
+                        narrow_draft_head = nvfp4_draft_head(head_slice_bf16)
+                    elif draft_head_quantization == "mxfp8":
+                        narrow_draft_head = mxfp8_draft_head(head_slice_bf16)
+                    narrow_markov_head = None
+                    if (
+                        padded_vocab
+                        and narrow_vocabulary_parallel_sampling
+                        and markov_head_quantization != "nvfp4"
+                    ):
+                        last = f"mtp.{config.draft.layers - 1}"
+                        markov_name = last + ".markov_head.head.weight"
+                        markov_temporary = markov_head_quantization == "fp8"
+                        markov_slice = loader.load_padded_tensor(
+                            markov_name, rows=(r0, r1), temporary=markov_temporary
+                        )
+                        if markov_head_quantization == "fp8":
+                            narrow_markov_head = fp8_markov_head(markov_slice)
+                        else:
+                            narrow_markov_head = markov_slice
+                    narrow_draft = NarrowDraftRepacks(
+                        layers=narrow_draft_layers,
+                        main_projection=narrow_main_proj,
+                        markov_head=narrow_markov_head,
+                        draft_head=narrow_draft_head,
+                    )
+                del head_slice_bf16
+                narrow = NarrowWeights(
+                    layers=tuple(narrow_layers_list),
+                    draft=narrow_draft,
+                    head=narrow_head,
+                )
             vision = ({name: loader.load_tensor(name) for name in loader._sources
                        if name.startswith(("vision.", "aligner.", "image_"))}
                       if config.vision is not None else None)
@@ -201,7 +492,7 @@ class ModelWeights:
             )
         )
         result = cls(config, shard, embedding, norm, head, layers, draft,
-                     allocated_tensor_bytes(device) - before, vision, replicated_attention, steering)
+                     allocated_tensor_bytes(device) - before, vision, replicated_attention, steering, narrow)
         if not dp_ep:
             annotate_deepseek41_weights(
                 result, lcm_shards=lcm_shards, vocabulary_parallel_sampling=vocabulary_parallel_sampling,
@@ -213,7 +504,8 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
     def __init__(self, manifest, device, *, shard, progress=None, prefixes=None, dspark=False,
                  expert_scale_compression=None, engram_full_projection=None, tiered_packer=None,
                  share_expert_slabs=False, lcm_shards=None, trellismx_source=_UNSET,
-                 dp_ep: bool = False, ep_expert_layout: str = "interleaved"):
+                 dp_ep: bool = False, ep_expert_layout: str = "interleaved",
+                 dp_ep_narrow: bool = False):
         if expert_scale_compression not in (None, "csf"):
             raise ValueError("DeepSeek V4.1 expert scale compression must be None or 'csf'")
         if ep_expert_layout not in ("interleaved", "contiguous"):
@@ -234,6 +526,7 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
             raise ValueError("lcm_shards cannot accompany dp_ep")
         if self.dp_ep and self.trellismx_source is not None:
             raise ValueError("TrellisMX sidecars cannot accompany dp_ep")
+        self.dp_ep_narrow = bool(dp_ep_narrow and self.dp_ep and shard.world_size > 1)
         self.ep_expert_layout = ep_expert_layout
         self.engram_full_projection = (
             shard.world_size > 1 if engram_full_projection is None
@@ -415,6 +708,48 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
                          24, r, shard.world_size, lcm_shards=self.lcm_shards
                      )))
         return LayerWeights(result, routed, residual, engram)
+
+    def load_narrow_layer_repacks(self, layer: int, wide_layer: LayerWeights, *, draft: bool = False) -> NarrowLayerRepacks:
+        """Load only the TP-sharded layer projections that cannot zero-copy share wide DP-EP tensors."""
+        prefix = f"mtp.{layer}" if draft else f"layers.{layer}"
+        text, shard = self.config.text, self.shard
+        attn = prefix + ".attn"
+        first, last = shard.padded_partition(8)
+        tp_heads = (first * 8 * 512, last * 8 * 512)
+        tp_groups = (first * 1024, last * 1024)
+        narrow_q_b = (
+            None
+            if _can_zero_copy_slice_mxfp8(wide_layer.attention["q_b"], *tp_heads)
+            else self.load_linear_group((attn + ".wq_b",), row_ranges=(tp_heads,), pad=True)
+        )
+        narrow_output = self.load_attention_output(attn, tp_groups, pad=True)
+        ffn = prefix + ".ffn"
+        tp_interval = shard.partition(text["moe_intermediate_size"], alignment=32)
+        narrow_shared_down = (
+            self.load_linear_group((ffn + ".shared_experts.w2",), column_range=tp_interval, k_alignment=64)
+            if should_pack_unpadded_k64(tp_interval[1] - tp_interval[0], self.device)
+            else self.load_linear(ffn + ".shared_experts.w2", columns=tp_interval)
+        )
+        narrow_shared = MLPWeights(
+            self.load_linear_group(
+                (ffn + ".shared_experts.w1", ffn + ".shared_experts.w3"),
+                row_ranges=(tp_interval, tp_interval),
+            ),
+            narrow_shared_down,
+        )
+        narrow_engram_proj = None
+        if not draft and layer in text["engram_layer_ids"]:
+            engram_heads = EmbeddingHeadPartition.rank_heads(24, shard.rank, shard.world_size)
+            narrow_engram_proj = self.load_linear_columns(
+                prefix + ".engram.wkv",
+                ((head * 256, (head + 1) * 256) for head in engram_heads),
+            )
+        return NarrowLayerRepacks(
+            output=narrow_output,
+            shared=narrow_shared,
+            engram_projection=narrow_engram_proj,
+            q_b=narrow_q_b,
+        )
 
 
 def _annotate_tree(value, spec, *, seen=None) -> None:

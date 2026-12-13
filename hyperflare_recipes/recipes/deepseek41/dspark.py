@@ -8,6 +8,8 @@ import torch
 
 from hyperflare_recipes.components.embedding import PreparedEmbedding
 from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
+from ignition.preparation.persistent import persistent_copy
+from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.tuning import register_finalizer
 
 from .attention import AttentionIndices, Rotary, normalize
@@ -23,11 +25,20 @@ class PreparedDraft:
                  examples=None, logit_slice: tuple[int, int] | None = None, backbone=None,
                  dp_ep: bool = False, ep_runtime=None,
                  ep_dispatch_codec: str = "mxfp8",
-                 ep_hetero_recv_tokens: int = 0):
+                 ep_hetero_recv_tokens: int = 0,
+                 ep_local_only: bool = False,
+                 ep_expert_layout: str = "interleaved",
+                 ep_rank_tensor: torch.Tensor | None = None):
         if scratch.local_logits.dtype != torch.bfloat16 or scratch.logits.dtype != torch.bfloat16:
             raise ValueError("DSpark proposal vocabulary logits require BF16 storage")
         self.weights, self.scratch, self.metadata = weights, scratch, metadata
         self.dp_ep = bool(dp_ep and ep_runtime is not None and weights.shard.world_size > 1)
+        self.ep_local_only = bool(ep_local_only and not self.dp_ep and weights.shard.world_size > 1)
+        if self.ep_local_only and ep_rank_tensor is None:
+            ep_rank_tensor = persistent_copy(
+                torch.tensor([weights.shard.rank], dtype=torch.int32, device=scratch.embedding.device)
+            )
+            record_numeric_tensor(ep_rank_tensor)
         self.head_hidden_shape = tuple(scratch.hidden.shape)
         if backbone is not None:
             if (not isinstance(backbone, PreparedDraft)
@@ -52,7 +63,10 @@ class PreparedDraft:
                 window_metadata=self.window_metadata, examples=layer_examples,
                 dp_ep=self.dp_ep, ep_runtime=ep_runtime,
                 ep_dispatch_codec=ep_dispatch_codec,
-                ep_hetero_recv_tokens=ep_hetero_recv_tokens)
+                ep_hetero_recv_tokens=ep_hetero_recv_tokens,
+                ep_local_only=self.ep_local_only,
+                ep_expert_layout=ep_expert_layout,
+                ep_rank_tensor=ep_rank_tensor)
                 for i, layer in enumerate(weights.draft.layers))
             _link_fused_mhc_layers(self.layers)
         if logit_slice is not None:

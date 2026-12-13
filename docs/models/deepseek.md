@@ -100,6 +100,42 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
     activations, lossless `bf16` combine, `interleaved` expert layout, and `0`
     heterogeneous receive floor) and record derived `ep_max_local_tokens`
     (capped at `4,096`) in signed `PreparationManifest` deployment parameters.
+    Adding `--dp-ep-narrow-max-fleet-concurrency K` (`0` = off, recommended
+    `32`, bounded by `min(64, per-rank concurrency)`, requires `--dp-ep` and
+    positive learned draft depth) embeds compact `narrow-*` graphs executing
+    tensor-parallel attention and rank-local EP MoE in lockstep across all
+    ranks for up to `K` simultaneous fleet-wide requests; fleet demand above
+    `K` runs on wide DP-EP graphs up to `world_size * per-rank concurrency`.
+    Planning budgets derive narrow weight-repack bytes and PCIe collective IPC
+    slab bytes from checkpoint geometry (`dp_ep_narrow_weights_bytes()` and
+    `dp_ep_narrow_collective_bytes()` in
+    `hyperflare_recipes/recipes/deepseek41/config.py`) rather than fixed
+    literals: at world size `4` with 3-layer DSpark speculation, the budgeted
+    repack upper bound (full checkpoint precision across target and draft
+    `wo_a`/`wo_b`, shared MLP, and the two Engram projections) is `1,301.8 MiB`
+    per rank with an unquantized draft head, `1,390.6 MiB` per rank with
+    `--draft-head-quantization nvfp4`, and `1,469.5 MiB` per rank with
+    `--draft-head-quantization mxfp8` (`2,575.1` / `2,752.6` / `2,910.5 MiB` at
+    world size `2`; `823.7` / `868.2` / `907.8 MiB` at world size `8`, which
+    includes a 64-aligned zero-padded BF16 target-head copy of `165,806,080`
+    bytes and omits `narrow_markov_head` because narrow vocabulary-parallel
+    sampling is disabled at world size `8`). With `K = 32`, `prefill_chunk =
+    4096`, and speculative token capacity `128` (`256`), the budgeted narrow
+    PCIe collective IPC slabs add `224.9 MiB` (`274.3 MiB`) per rank at world
+    size `4` without `--packed-prefill`, or `263.5 MiB` (`310.4 MiB`) with
+    `--packed-prefill`; `prepare_rank()` records the realized peer-storage
+    delta in `memory_report["narrow_collective_slab_bytes"]` and graph count in
+    `memory_report["narrow_graphs"]`. Wide and `narrow-*` graphs share
+    `core_storage.graph_pool`, whose incremental CUDA graph-pool footprint is
+    not separately budgeted before capture. Recorded verbatim as
+    `dp_ep_narrow_max_fleet_concurrency` in signed `PreparationManifest`
+    deployment parameters when positive and omitted when `0`. Cores carrying
+    `narrow-*` graphs require companion Helios dual-catalog contract support
+    because pinned Helios (`ef77afa6`) indexes serving graphs in a single flat
+    namespace and treats equal-shape wide and `narrow-*` graphs as duplicates;
+    when the flag is `0`, no `narrow-*` graphs or manifest key are emitted.
+    `--ep-hetero-recv-tokens` is bounded by `world_size * 4,096` during
+    validation so the signed manifest matches the runtime receive capacity.
     Rejects `--enable-offload`, `--offload-extents-dir`, TrellisMX sidecar
     checkpoints, `--row-shard-prefill`, `--row-shard-attention`,
     `--vocabulary-parallel-sampling`, `--speculative-method dfly2`, SM103, and
