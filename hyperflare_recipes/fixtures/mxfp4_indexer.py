@@ -35,6 +35,12 @@ class Inputs:
         num_requests = int(a["page_table"].shape[0])
         has_request_map = a.get("request_ids") is not None or a.get("query_start_loc") is not None
         distinct_request_pages = has_request_map and num_requests > 1
+        # Cap the synthetic tuning cache to _MAX_BENCHMARK_CACHE_BYTES in both
+        # branches. On wide interleaved KV slabs (for example 113,920 B/page at
+        # 16,384 logical pages), uncapped sizing would allocate ~1.74 GiB purely
+        # for the indexer fixture; bounding pool_pages to budget_pages keeps
+        # storage <= 96 MiB (883 pages = 95.93 MiB) and intentionally wraps
+        # logical page-table columns modulo pool_pages below.
         budget_pages = max(1, _MAX_BENCHMARK_CACHE_BYTES // cache_row_bytes)
         if distinct_request_pages:
             pool_pages = min(num_requests * pages, budget_pages)
@@ -53,6 +59,14 @@ class Inputs:
         self.expanded_page_table = None
         rows = int(a["q_mxfp4"].shape[0])
         if distinct_request_pages:
+            # Stagger per-request base offsets across the capped pool so every
+            # column keeps distinct physical pages across requests while
+            # pool_pages >= num_requests, and each request exercises up to
+            # min(pages, pool_pages) physical pages. When pool_pages <
+            # num_requests * pages (for example wide interleaved tables),
+            # requests intentionally wrap and share the bounded physical pool
+            # across columns rather than truncating page_table width or
+            # exceeding _MAX_BENCHMARK_CACHE_BYTES.
             step = max(1, pool_pages // num_requests)
             req_bases = torch.arange(num_requests, dtype=torch.int32, device=device) * step
             a["page_table"].copy_(
@@ -67,6 +81,9 @@ class Inputs:
             if num_requests != rows:
                 self.expanded_page_table = a["page_table"][row_reqs.long()].contiguous()
         else:
+            # Wide interleaved tables have pages > pool_pages and intentionally
+            # alias logical columns modulo pool_pages so every page ID stays in
+            # bounds within the 96 MiB benchmark cache budget.
             a["page_table"].copy_(torch.arange(pages, dtype=torch.int32, device=device)[None] % pool_pages)
             if a.get("request_ids") is not None:
                 a["request_ids"].zero_()

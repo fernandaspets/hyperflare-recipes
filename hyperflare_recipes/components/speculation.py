@@ -15,6 +15,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import torch
+from torch._subclasses.fake_tensor import is_fake as _is_fake_tensor
 from torch.fx.experimental.proxy_tensor import get_proxy_mode
 import triton
 import triton.language as tl
@@ -2432,10 +2433,21 @@ class PreparedStochasticVerification:
                     copy=True,
                     memory_format=torch.contiguous_format,
                 )
-                assert reconstructed.is_contiguous() and (
-                    reconstructed.numel() == 0
-                    or reconstructed.data_ptr() != draft_probs.data_ptr()
-                )
+                if not reconstructed.is_contiguous():
+                    raise RuntimeError(
+                        "block-scaled draft probability reconstruction must produce a contiguous tensor"
+                    )
+                if (
+                    reconstructed.numel() > 0
+                    and reconstructed.device.type != "meta"
+                    and draft_probs.device.type != "meta"
+                    and not _is_fake_tensor(reconstructed)
+                    and not _is_fake_tensor(draft_probs)
+                    and reconstructed.data_ptr() == draft_probs.data_ptr()
+                ):
+                    raise RuntimeError(
+                        "block-scaled draft probability reconstruction aliased caller storage before in-place scaling"
+                    )
                 block = self.draft_scale_block
                 full_blocks = vocab // block
                 if full_blocks:

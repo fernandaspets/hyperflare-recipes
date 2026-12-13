@@ -342,6 +342,60 @@ def test_mxfp4_indexer_fixture_bounds_interleaved_wide_cache_both_branches(monke
     assert tight_pt[:, 0].tolist() == [0, 1, 0, 1]
 
 
+def test_mxfp4_indexer_fixture_pins_shipped_96mib_interleaved_budget():
+    """Shipped _MAX_BENCHMARK_CACHE_BYTES (96 MiB) pins wide interleaved pools to 883 pages."""
+    slab_stride = 113_920
+    page_size = 64
+    page_bytes = page_size * 68
+    wide_pages = 16_384
+    expected_pages = mxfp4_fixture._MAX_BENCHMARK_CACHE_BYTES // slab_stride
+    assert expected_pages == 883
+    expected_bytes = expected_pages * slab_stride
+    assert expected_bytes == 100_591_360 <= mxfp4_fixture._MAX_BENCHMARK_CACHE_BYTES
+
+    interleaved_proto = torch.empty((2, slab_stride), dtype=torch.uint8)[:, :page_bytes]
+    fake_state = SimpleNamespace(
+        caps=SimpleNamespace(max_page_table_width=wide_pages, page_size=page_size),
+        quantize_query=lambda q, q_mxfp4, q_scales: None,
+        write_index_keys=lambda k, index_k_cache, slot_mapping: None,
+    )
+    rows, req_count = 8, 4
+    base_orig = dict(
+        q_mxfp4=torch.empty((rows, 32, 64), dtype=torch.uint8),
+        q_scales=torch.empty((rows, 32, 4), dtype=torch.uint8),
+        query_weights=torch.empty((rows, 32), dtype=torch.float32),
+        index_k_cache=interleaved_proto,
+        page_table=torch.empty((req_count, wide_pages), dtype=torch.int32),
+        cache_lengths=torch.empty((rows,), dtype=torch.int32),
+        active_width=torch.empty((1,), dtype=torch.int32),
+        output_indices=torch.empty((rows, 512), dtype=torch.int32),
+        candidate_indices=None,
+        candidate_lengths=None,
+        candidate_output=None,
+        candidate_output_lengths=None,
+    )
+
+    single_orig = {**base_orig, "page_table": torch.empty((rows, wide_pages), dtype=torch.int32)}
+    single_inputs = mxfp4_fixture.Inputs(fake_state, single_orig)
+    single_cache = single_inputs.arguments["index_k_cache"]
+    single_pt = single_inputs.arguments["page_table"]
+    assert single_cache.shape == (expected_pages, page_bytes)
+    assert single_cache.stride() == (slab_stride, 1)
+    assert single_cache.untyped_storage().nbytes() <= expected_bytes
+    assert int(single_pt.min()) == 0 and int(single_pt.max()) == expected_pages - 1
+
+    multi_orig = {**base_orig, "request_ids": torch.full((rows,), -1, dtype=torch.int32)}
+    multi_inputs = mxfp4_fixture.Inputs(fake_state, multi_orig)
+    multi_cache = multi_inputs.arguments["index_k_cache"]
+    multi_pt = multi_inputs.arguments["page_table"]
+    assert multi_cache.shape == (expected_pages, page_bytes)
+    assert multi_cache.stride() == (slab_stride, 1)
+    assert multi_cache.untyped_storage().nbytes() <= expected_bytes
+    assert int(multi_pt.min()) == 0 and int(multi_pt.max()) == expected_pages - 1
+    for col in (0, 1, expected_pages - 1, expected_pages, wide_pages - 1):
+        assert len(set(multi_pt[:, col].tolist())) == req_count
+
+
 def test_layer_indexer_query_rows_dense_2048_hierarchical_512_and_attention_wiring(monkeypatch):
     assert ds_attention.HIERARCHICAL_INDEXER_QUERY_ROWS == 512
     assert ds_attention.PreparedAttention.use_request_page_table is False
