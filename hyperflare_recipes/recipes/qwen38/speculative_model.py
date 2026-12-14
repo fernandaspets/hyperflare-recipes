@@ -399,9 +399,7 @@ class PreparedSpeculativeRound:
         target_probs = target.run(target_scratch, target_logits, candidates=drafts, slots=slots,
             generations=inputs.row_generations[:b], live_rows=inputs.live_rows,
             token_limits=token_limits, sample_indices=sample_indices)
-        verify_scratch = bind_scratch(
-            PreparedStochasticVerification.scratch_layout(b, ew, o.requests.vocab_size, consume_inputs=True),
-            device=slots.device)
+        verify_scratch = bind_scratch(verify.layout, device=slots.device)
         acceptance = verify.run(verify_scratch, draft_probabilities, target_probs, target_scratch["valid"],
                                 consume_inputs=True, drafts=drafts, draft_valid=draft_valid, slots=slots,
                                 generations=inputs.row_generations[:b], live_rows=inputs.live_rows, token_limits=token_limits)

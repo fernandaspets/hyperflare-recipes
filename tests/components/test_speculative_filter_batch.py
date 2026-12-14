@@ -304,3 +304,31 @@ def test_filter_probabilities_reuse_capability_resolved_once_and_dispatches_both
     assert op_fallback.run({}, torch.empty((2, 2, 8))) == "ok"
     assert seen["filter_fn"] is spec_mod.filter_probabilities_out
     assert seen["reuses_scores"] is False
+
+
+def test_supports_flashinfer_reuse_out_warns_once_on_missing_ops(monkeypatch):
+    import sys
+    import warnings
+    from types import SimpleNamespace
+    from hyperflare_recipes.components import speculation as spec_mod
+
+    fake_sampling = SimpleNamespace(get_sampling_module=lambda: None)
+    fake_flashinfer = SimpleNamespace(sampling=fake_sampling)
+    monkeypatch.setitem(sys.modules, "flashinfer", fake_flashinfer)
+    monkeypatch.setitem(sys.modules, "flashinfer.sampling", fake_sampling)
+    monkeypatch.setattr(
+        torch.ops,
+        "flashinfer",
+        SimpleNamespace(top_k_mask_logits_out=object(), top_p_renorm_probs_out=object()),
+        raising=False,
+    )
+    monkeypatch.setattr(spec_mod, "_WARNED_REUSE_OUT_FALLBACK", False)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        assert spec_mod._supports_flashinfer_reuse_out("cuda:0") is False
+        assert spec_mod._supports_flashinfer_reuse_out("cuda:0") is False
+    assert len(caught) == 1
+    assert issubclass(caught[0].category, RuntimeWarning)
+    assert "softmax_out" in str(caught[0].message)
+    assert "cuda:0" in str(caught[0].message)

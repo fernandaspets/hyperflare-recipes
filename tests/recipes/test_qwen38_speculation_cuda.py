@@ -249,8 +249,8 @@ def test_compiled_distributions_match_eager_with_changed_parameters(batch, width
             replay()
             torch.testing.assert_close(op.probabilities, expected, rtol=2e-5, atol=1e-7)
             assert torch.equal(op.valid, expected_valid)
-            if top_k == 0:
-                # Only an unmasked top-k leaves the replayed scores reportable.
+            if top_k == 0 and not getattr(op, "_use_reuse_filter", False):
+                # Only an unmasked top-k without in-place reuse-out leaves the replayed scores reportable.
                 torch.testing.assert_close(op.scores[expected_valid], reference[expected_valid], rtol=2e-5, atol=1e-5)
         state.grammar_enabled.fill_(1)
         state.grammar_mask.zero_()

@@ -75,10 +75,22 @@ def _supports_flashinfer_reuse_out(device) -> bool:
             )
         return False
     ops = torch.ops.flashinfer
-    return all(
-        hasattr(ops, name)
+    missing = [
+        name
         for name in ("top_k_mask_logits_out", "softmax_out", "top_p_renorm_probs_out")
-    )
+        if not hasattr(ops, name)
+    ]
+    if missing:
+        if not _WARNED_REUSE_OUT_FALLBACK:
+            _WARNED_REUSE_OUT_FALLBACK = True
+            warnings.warn(
+                f"FlashInfer sampling reuse-out missing ops {missing} on {device}; "
+                "falling back to standard filter_probabilities_out",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+        return False
+    return True
 
 
 @torch.compiler.allow_in_graph
@@ -1728,6 +1740,13 @@ class PreparedSpeculativeDistributions:
 
     def run(self, scratch, logits, *, candidates=None, slots=None, generations=None, live_rows=None, token_limits=None,
             token_requests=None, query_start_loc=None, sample_indices=None, sample_limits=None):
+        """Normalize logits to target probabilities.
+
+        When FlashInfer reuse-out filtering is active (``self._use_reuse_filter``),
+        ``scratch["scores"]`` is consumed in place as workspace by
+        ``top_p_renorm_probs_out``; callers inspecting penalized logits should use
+        ``prepare_scores()`` instead.
+        """
         use_reuse = self._use_reuse_filter
         filter_fn = _filter_probabilities_reuse_out if use_reuse else filter_probabilities_out
         return self._run(scratch, logits, filter_fn, reuses_scores=use_reuse,
@@ -2102,20 +2121,12 @@ class PreparedStochasticVerification:
         scratch["offset"].copy_(torch.where(self.rng.generation[safe] == generations, self.rng.target_offset[safe], 0))
         chunks = triton.cdiv(vocab, _VERIFY_CHAIN_BLOCK)
         chunks_pad = max(16, triton.next_power_of_2(chunks))
-        pos_buf = scratch["pos_buf"] if "pos_buf" in scratch else torch.empty((batch,), dtype=torch.int32, device=device)
-        u_buf = scratch["u_buf"] if "u_buf" in scratch else torch.empty((batch,), dtype=torch.float32, device=device)
-        tile_sums = (
-            scratch["tile_sums"]
-            if "tile_sums" in scratch
-            else torch.empty((batch, chunks), dtype=torch.float32, device=device)
-        )
-        tile_last = (
-            scratch["tile_last"]
-            if "tile_last" in scratch
-            else torch.empty((batch, chunks), dtype=torch.int32, device=device)
-        )
+        pos_buf = scratch["pos_buf"]
+        u_buf = scratch["u_buf"]
+        tile_sums = scratch["tile_sums"]
+        tile_last = scratch["tile_last"]
         # Unused read-only int32 placeholders must not alias mutated outputs (e.g., emitted_drafts).
-        ro_i32 = slots if slots is not None else scratch["safe_ids"]
+        ro_i32 = slots
         draft_arg = target_source if width == 1 else draft_source
         ids_arg = ro_i32 if width == 1 else scratch["safe_ids"]
         surv_arg = target_source if width == 1 else out.survival
@@ -2260,6 +2271,7 @@ class PreparedStochasticVerification:
                         enable_fp_fusion=False,
                     )
             if self.compact_target:
+                compact_limits_arg = sample_limits if token_limits is None else token_limits
                 if "compact_used" in scratch:
                     compact_used = scratch["compact_used"]
                     compact_used.zero_()
@@ -2267,7 +2279,7 @@ class PreparedStochasticVerification:
                     compact_used = torch.zeros((self.compact_rows,), dtype=torch.int32, device=device)
                 mark_block = 128
                 torch.library.wrap_triton(_mark_compact_target_used)[(triton.cdiv(batch * width, mark_block),)](
-                    sample_indices, sample_limits, limits_arg, compact_used,
+                    sample_indices, sample_limits, compact_limits_arg, compact_used,
                     BATCH=batch, COMPACT_ROWS=self.compact_rows, WIDTH=width,
                     LIMITED=limited, BLOCK=mark_block,
                 )
@@ -2278,7 +2290,7 @@ class PreparedStochasticVerification:
                     V=vocab, BLOCK=_SCORE_BLOCK, BLOCKS=blocks, enable_fp_fusion=False,
                 )
                 torch.library.wrap_triton(_validate_compact_target_finish)[(batch,)](
-                    block_valid, block_mass, sample_indices, sample_limits, limits_arg, valid,
+                    block_valid, block_mass, sample_indices, sample_limits, compact_limits_arg, valid,
                     COMPACT_ROWS=self.compact_rows, WIDTH=width, LIMITED=limited,
                     BLOCKS=blocks, BLOCK_COUNT=block_count, enable_fp_fusion=False,
                 )
@@ -2346,10 +2358,11 @@ class PreparedStochasticVerification:
                     )
             if self.compact_target:
                 safe_target_probs = scratch["safe_target_probs"]
+                compact_limits_arg = sample_limits if token_limits is None else token_limits
                 dummy_arg = target_source if dummy is None else dummy
                 torch.library.wrap_triton(_expand_compact_probabilities)[(batch * width, mask_blocks)](
                     target_source, safe_target_probs, out.valid, sample_indices, sample_limits,
-                    limits_arg, dummy_arg,
+                    compact_limits_arg, dummy_arg,
                     COMPACT_ROWS=self.compact_rows, WIDTH=width, VOCAB=vocab,
                     LIMITED=limited, HAS_DUMMY=dummy is not None, BLOCK=_MASK_BLOCK,
                 )
@@ -2382,11 +2395,11 @@ class PreparedStochasticVerification:
             if draft_source.device.type == "cuda":
                 from .probability_mask import _MASK_BLOCK
                 mask_blocks = triton.cdiv(vocab, _MASK_BLOCK)
-                limits_arg = out.valid if token_limits is None else token_limits
+                compact_limits_arg = sample_limits if token_limits is None else token_limits
                 dummy_arg = target_source if dummy is None else dummy
                 torch.library.wrap_triton(_expand_compact_probabilities)[(batch * width, mask_blocks)](
                     target_source, safe_target_probs, out.valid, sample_indices, sample_limits,
-                    limits_arg, dummy_arg,
+                    compact_limits_arg, dummy_arg,
                     COMPACT_ROWS=self.compact_rows, WIDTH=width, VOCAB=vocab,
                     LIMITED=token_limits is not None, HAS_DUMMY=dummy is not None, BLOCK=_MASK_BLOCK,
                 )
