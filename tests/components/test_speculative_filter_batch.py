@@ -298,6 +298,7 @@ def test_filter_probabilities_reuse_capability_resolved_once_and_dispatches_both
     seen = {}
     op_fallback = object.__new__(spec_mod.PreparedSpeculativeDistributions)
     op_fallback._use_reuse_filter = False
+    op_fallback.chunk_batch = 2
     op_fallback.full_batch = 2
     op_fallback._run = lambda scratch, logits, filter_fn, *, reuses_scores=False, **kw: (
         seen.update(filter_fn=filter_fn, reuses_scores=reuses_scores) or "ok"
@@ -661,3 +662,100 @@ def test_prepare_scores_rejects_chunk_batch_and_run_chunk_forwards_dummy(monkeyp
     )
     assert seen["dummy"] is sentinel_dummy
     assert torch.equal(seen["slots"], slots[2:4])
+
+    # row_offset bounds checks fail closed on both verification and distribution run_chunk().
+    for bad_offset in (-1, 3, 4):
+        with pytest.raises(ValueError, match="row_offset"):
+            op.run_chunk(
+                {},
+                torch.full((4, 2, vocab), 1.0 / vocab),
+                torch.full((2, 3, vocab), 1.0 / vocab),
+                torch.ones((2, 3), dtype=torch.bool),
+                row_offset=bad_offset,
+                out=out,
+            )
+    dist = object.__new__(PreparedSpeculativeDistributions)
+    dist._use_reuse_filter = False
+    dist.chunk_batch = None
+    dist.full_batch = 4
+    with pytest.raises(ValueError, match="chunk_batch"):
+        dist.run_chunk({}, torch.zeros((2, 3, vocab)), row_offset=0)
+    dist.chunk_batch = 2
+    for bad_offset in (-1, 3, 4):
+        with pytest.raises(ValueError, match="row_offset"):
+            dist.run_chunk({}, torch.zeros((2, 3, vocab)), row_offset=bad_offset)
+
+
+def test_prepared_staged_logprobs_fail_closed_validation_contracts():
+    from ignition.components.completion import CompletionOutputs, LOGPROB_FIELDS, VECTOR_TOKENS_FIELD
+    from hyperflare_recipes.components.vocabulary_logprobs import PreparedStagedLogprobs
+
+    comp = CompletionOutputs.allocate((2, 4, VECTOR_TOKENS_FIELD + 4), device="cpu")
+    slots = torch.arange(4, dtype=torch.int32)
+    epochs = torch.ones((4,), dtype=torch.int64)
+    live = torch.tensor([4], dtype=torch.int32)
+    frame = torch.zeros((1,), dtype=torch.int32)
+
+    with pytest.raises(ValueError, match="compact_rows"):
+        PreparedStagedLogprobs(
+            comp, slots, epochs, live, frame,
+            batch=4, width=2, vocabulary=64, chunk_batch=2, compact_rows=8, hidden_dim=16,
+        )
+    with pytest.raises(ValueError, match="hidden_dim"):
+        PreparedStagedLogprobs(
+            comp, slots, epochs, live, frame,
+            batch=4, width=2, vocabulary=64, compact_rows=8, hidden_dim=0,
+        )
+    with pytest.raises(ValueError, match="compact_rows"):
+        PreparedStagedLogprobs(
+            comp, slots, epochs, live, frame,
+            batch=4, width=2, vocabulary=64, compact_rows=0, hidden_dim=16,
+        )
+
+    dense_slp = PreparedStagedLogprobs(
+        comp, slots, epochs, live, frame, batch=4, width=2, vocabulary=64, chunk_batch=2,
+    )
+    with pytest.raises(ValueError, match="stage_compact"):
+        dense_slp.stage_compact(
+            torch.zeros((8, 64)), torch.zeros((4, 1), dtype=torch.int64),
+            torch.zeros((8,), dtype=torch.int64), torch.zeros((4, 2, LOGPROB_FIELDS), dtype=torch.int32),
+            torch.zeros((4, 2)), torch.zeros((4, 1)), dense_slp.allocate_chunk_scratch("cpu"),
+        )
+
+    dense_slp.functional(dynamic_inputs=True)
+    with pytest.raises(ValueError, match="slots"):
+        dense_slp._resolve_rows(None, epochs, live)
+    with pytest.raises(ValueError, match="generations"):
+        dense_slp._resolve_rows(slots, None, live, require_generations=True)
+
+    compact_slp = PreparedStagedLogprobs(
+        comp, slots, epochs, live, frame,
+        batch=4, width=2, vocabulary=64, compact_rows=8, hidden_dim=16,
+    )
+    staged, lse_out, draft_logits = compact_slp.allocate_staging("cpu")
+    drafts = torch.zeros((4, 1), dtype=torch.int64)
+    hidden = torch.zeros((8, 16), dtype=torch.bfloat16)
+    head_weight = torch.zeros((64, 16), dtype=torch.bfloat16)
+    sample_indices = torch.zeros((8,), dtype=torch.int64)
+    with pytest.raises(ValueError, match="head_weight"):
+        compact_slp.finalize(
+            staged,
+            gate=torch.zeros((1,), dtype=torch.int32),
+            lse_out=lse_out,
+            drafts=drafts,
+            draft_logits_out=draft_logits,
+            hidden=hidden,
+            head_weight=None,
+            sample_indices=sample_indices,
+        )
+    with pytest.raises(ValueError, match="hidden"):
+        compact_slp.finalize(
+            staged,
+            gate=torch.zeros((1,), dtype=torch.int32),
+            lse_out=lse_out,
+            drafts=drafts,
+            draft_logits_out=draft_logits,
+            hidden=hidden.transpose(0, 1),
+            head_weight=head_weight,
+            sample_indices=sample_indices,
+        )

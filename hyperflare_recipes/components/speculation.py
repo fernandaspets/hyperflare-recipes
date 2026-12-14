@@ -1661,10 +1661,10 @@ class PreparedSpeculativeDistributions:
             is_sliced = eff_full_batch != batch or row_offset != 0
             b_sl = slice(row_offset, row_offset + batch)
             slots_kernel = slots[b_sl] if is_sliced else slots
-            cands_kernel = candidates[b_sl] if (is_sliced and candidates.shape[0] == eff_full_batch) else candidates
+            cands_kernel = candidates[b_sl] if is_sliced else candidates
             limits_kernel = (
                 slots_kernel if token_limits is None
-                else (token_limits[b_sl] if (is_sliced and token_limits.shape[0] == eff_full_batch) else token_limits)
+                else (token_limits[b_sl] if is_sliced else token_limits)
             )
             eff_total_width = width if total_width is None else total_width
             blocks = triton.cdiv(vocab, _SCORE_BLOCK)
@@ -1820,6 +1820,14 @@ class PreparedSpeculativeDistributions:
 
     def run_chunk(self, scratch, chunk_logits, row_offset: int, *, candidates=None, slots=None,
                   generations=None, live_rows=None, token_limits=None):
+        if self.chunk_batch is None:
+            raise ValueError("PreparedSpeculativeDistributions.run_chunk requires chunk_batch")
+        row_offset = int(row_offset)
+        if row_offset < 0 or row_offset + self.chunk_batch > self.full_batch:
+            raise ValueError(
+                f"run_chunk row_offset={row_offset} with chunk_batch={self.chunk_batch} "
+                f"exceeds full_batch={self.full_batch}"
+            )
         use_reuse = self._use_reuse_filter
         filter_fn = _filter_probabilities_reuse_out if use_reuse else filter_probabilities_out
         return self._run(scratch, chunk_logits, filter_fn, reuses_scores=use_reuse,
@@ -2294,6 +2302,10 @@ class PreparedStochasticVerification:
         cb, width, vocab = self.batch_size, self.verify_width, self.vocab_size
         full_b = self.full_batch
         b0, b1 = int(row_offset), int(row_offset) + cb
+        if b0 < 0 or b1 > full_b:
+            raise ValueError(
+                f"run_chunk row_offset={b0} with chunk_batch={cb} exceeds full_batch={full_b}"
+            )
         device = target_probs.device
         slots = self.slots if slots is None else slots
         generations = self.generations if generations is None else generations

@@ -62,7 +62,6 @@ def _dense_head_chunk_batch(batch: int, width: int) -> int | None:
     return best
 
 
-
 def _speculative_filter_batch(rows: int, width: int, *, compact: bool) -> int | None:
     """Bound speculative probability-filter workspace rows to <= 256 without slicing below 1."""
     if compact:
@@ -491,11 +490,17 @@ class PreparedParallelDraftRound:
                 compact_target
                 or chunk_batch is None
                 or getattr(self.decoder, "head_chunk_rows", None) != chunk_batch * w
-                or local_logits is None
+            ):
+                chunk_batch = None
+            elif (
+                local_logits is None
                 or tuple(local_logits.shape) != (chunk_batch * w, o.requests.vocab_size)
                 or local_logits.dtype != torch.float32
             ):
-                chunk_batch = None
+                raise ValueError(
+                    f"decoder head_chunk_rows={chunk_batch * w} requires FP32 local_logits "
+                    f"of shape ({chunk_batch * w}, {o.requests.vocab_size})"
+                )
             self.target_chunk_batch = chunk_batch
             self.use_inplace_compact_target = False
             self.staged_logprobs = None
