@@ -2712,14 +2712,7 @@ class AsyncOrderedCollective:
         return output
 
 
-def ep_all_to_all_supports_alias() -> bool:
-    """Return True when the installed `b12x.comm.pcie.EpAllToAll` accepts `alias_from` and `alias_scratch`."""
-    try:
-        from b12x.comm import pcie
-    except ImportError:
-        return False
-
-    ep_cls = getattr(pcie, "EpAllToAll", None)
+def _ep_cls_supports_alias(ep_cls) -> bool:
     if ep_cls is None:
         return False
     try:
@@ -2727,6 +2720,15 @@ def ep_all_to_all_supports_alias() -> bool:
     except (TypeError, ValueError):
         return False
     return "alias_from" in params and "alias_scratch" in params
+
+
+def ep_all_to_all_supports_alias() -> bool:
+    """Return True when the installed `b12x.comm.pcie.EpAllToAll` accepts `alias_from` and `alias_scratch`."""
+    try:
+        from b12x.comm import pcie
+    except ImportError:
+        return False
+    return _ep_cls_supports_alias(getattr(pcie, "EpAllToAll", None))
 
 
 def create_ep_all_to_all_runtime(
@@ -2763,14 +2765,9 @@ def create_ep_all_to_all_runtime(
         num_banks=int(num_banks),
         ipc=ipc,
     )
-    if alias_from is not None:
-        try:
-            params = inspect.signature(ep_cls.__init__).parameters
-        except (TypeError, ValueError):
-            params = {}
-        if "alias_from" in params and "alias_scratch" in params:
-            kwargs["alias_from"] = alias_from
-            kwargs["alias_scratch"] = True
+    if alias_from is not None and _ep_cls_supports_alias(ep_cls):
+        kwargs["alias_from"] = alias_from
+        kwargs["alias_scratch"] = True
     return ep_cls(group, device, **kwargs)
 
 
@@ -3063,6 +3060,27 @@ class PreparedEpAllToAll:
                 dispatch_codec=self.dispatch_codec,
             )
         )
+        expected_values = (self.max_ep_tokens, self.hidden_size)
+        expected_topk = (self.max_ep_tokens, self.topk)
+        if tuple(self.ep_values.shape) != expected_values:
+            raise ValueError(
+                f"PreparedEpAllToAll ep_values shape {tuple(self.ep_values.shape)} != expected {expected_values}"
+            )
+        if tuple(self.ep_topk_ids.shape) != expected_topk:
+            raise ValueError(
+                f"PreparedEpAllToAll ep_topk_ids shape {tuple(self.ep_topk_ids.shape)} != expected {expected_topk}"
+            )
+        if tuple(self.ep_topk_weights.shape) != expected_topk:
+            raise ValueError(
+                f"PreparedEpAllToAll ep_topk_weights shape {tuple(self.ep_topk_weights.shape)} != expected {expected_topk}"
+            )
+        if self.uses_prequantized_scales:
+            expected_scales = (self.max_ep_tokens, self.hidden_size // 32)
+            if self.ep_scales is None or tuple(self.ep_scales.shape) != expected_scales:
+                got = None if self.ep_scales is None else tuple(self.ep_scales.shape)
+                raise ValueError(
+                    f"PreparedEpAllToAll ep_scales shape {got} != expected {expected_scales}"
+                )
         self._dummy_scale: torch.Tensor | None = None
         if self.ep_scales is None:
             if self._state.dummy_scale is None:

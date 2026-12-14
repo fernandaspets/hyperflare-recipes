@@ -488,8 +488,12 @@ def test_inactive_zero_fill_metrics_allocator_and_prompt_helpers():
         qual.extend_prompt_tokens([10], 0)
 
 
-def test_memory_report_audit_and_model_trace_comparison():
+def test_memory_report_audit_and_model_trace_comparison(monkeypatch):
     _, params = _parse_and_resolve(["--dp-ep", "--max-concurrency-per-rank", "64"])
+    monkeypatch.setattr(
+        "hyperflare_recipes.components.collectives.ep_all_to_all_supports_alias",
+        lambda: True,
+    )
     good_rank = {
         "world_size": 4,
         "dp_ep": True,
@@ -498,10 +502,36 @@ def test_memory_report_audit_and_model_trace_comparison():
         "ep_expert_layout": "interleaved",
         "ep_max_local_tokens": 4096,
         "ep_hetero_recv_tokens": 0,
+        "ep_draft_aliased": True,
         "ep_slab_bytes": 573_308_928,
     }
     audit = qual.validate_dp_ep_memory_reports([dict(good_rank) for _ in range(4)], params)
     assert audit["world_size"] == 4 and len(audit["ep_slab_bytes_per_rank"]) == 4
+    assert audit["ep_draft_aliased"] is True
+    with pytest.raises(AssertionError, match="ep_draft_aliased"):
+        qual.validate_dp_ep_memory_reports(
+            [{**good_rank, "ep_draft_aliased": False}, *(dict(good_rank) for _ in range(3))],
+            params,
+        )
+    monkeypatch.setattr(
+        "hyperflare_recipes.components.collectives.ep_all_to_all_supports_alias",
+        lambda: False,
+    )
+    standalone_rank = {**good_rank, "ep_draft_aliased": False}
+    audit_unaliased = qual.validate_dp_ep_memory_reports([dict(standalone_rank) for _ in range(4)], params)
+    assert audit_unaliased["ep_draft_aliased"] is False
+
+    _, params_no_draft = _parse_and_resolve(
+        ["--dp-ep", "--max-concurrency-per-rank", "64", "--mtp-draft-tokens", "0"]
+    )
+    no_draft_rank = {**good_rank, "ep_draft_aliased": None}
+    audit_no_draft = qual.validate_dp_ep_memory_reports([dict(no_draft_rank) for _ in range(4)], params_no_draft)
+    assert audit_no_draft["ep_draft_aliased"] is None
+
+    monkeypatch.setattr(
+        "hyperflare_recipes.components.collectives.ep_all_to_all_supports_alias",
+        lambda: True,
+    )
     with pytest.raises(AssertionError, match="ep_slab_bytes"):
         qual.validate_dp_ep_memory_reports([dict(good_rank), dict(good_rank), dict(good_rank), {**good_rank, "ep_slab_bytes": 0}], params)
     with pytest.raises(AssertionError, match="dp_ep"):

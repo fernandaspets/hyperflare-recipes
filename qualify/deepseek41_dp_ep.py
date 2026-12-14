@@ -1174,10 +1174,29 @@ def find_ep_runtimes(resources: tuple[Any, ...] | list[Any]) -> tuple[Any, ...]:
 
 def validate_dp_ep_memory_reports(ranks: list[dict[str, Any]], params: Any) -> dict[str, Any]:
     """Assert every rank's preparation ``memory_report`` matches the resolved DP-EP contract."""
+    from ignition.components.capacity import request_capacity
+    from hyperflare_recipes.components.collectives import ep_all_to_all_supports_alias
+    from hyperflare_recipes.recipes.deepseek41.config import (
+        can_alias_draft_ep_collective,
+        draft_ep_max_local_tokens,
+    )
+
     world_size = len(ranks)
     if world_size not in params.dp_ep_world_sizes:
         raise AssertionError(f"unexpected DP-EP rank report count: {world_size}")
     expected_max_local = params.effective_ep_max_local_tokens(world_size)
+    if params.speculation is None or params.speculation.draft_tokens <= 0:
+        expected_aliased: bool | None = None
+    else:
+        draft_max_local = draft_ep_max_local_tokens(
+            request_capacity(params.max_concurrency),
+            params.speculation.draft_tokens,
+        )
+        expected_aliased = can_alias_draft_ep_collective(
+            max_local_tokens=expected_max_local,
+            draft_max_local_tokens=draft_max_local,
+            alias_supported=ep_all_to_all_supports_alias(),
+        )
     slab_bytes: list[int] = []
     for index, report in enumerate(ranks):
         if report.get("world_size") != world_size:
@@ -1190,6 +1209,7 @@ def validate_dp_ep_memory_reports(ranks: list[dict[str, Any]], params: Any) -> d
             ("ep_expert_layout", params.ep_expert_layout),
             ("ep_max_local_tokens", expected_max_local),
             ("ep_hetero_recv_tokens", params.ep_hetero_recv_tokens),
+            ("ep_draft_aliased", expected_aliased),
         ):
             if report.get(key) != expected:
                 raise AssertionError(f"rank {index}: {key}={report.get(key)!r} != expected {expected!r}")
@@ -1200,6 +1220,7 @@ def validate_dp_ep_memory_reports(ranks: list[dict[str, Any]], params: Any) -> d
     return {
         "world_size": world_size,
         "ep_max_local_tokens": expected_max_local,
+        "ep_draft_aliased": expected_aliased,
         "ep_slab_bytes_per_rank": slab_bytes,
     }
 
@@ -1697,7 +1718,7 @@ def _run_model_role(args: argparse.Namespace, configuration: Any, gpus: tuple[st
             if role == "candidate":
                 dp_ep_audit = validate_dp_ep_memory_reports(group.memory_report["ranks"], params)
                 runtimes = find_ep_runtimes(group.model.resources)
-                expected_runtimes = 2 if params.speculation is not None else 1
+                expected_runtimes = 2 if (params.speculation is not None and params.speculation.draft_tokens > 0) else 1
                 if len(runtimes) < expected_runtimes:
                     raise AssertionError(
                         f"expected at least {expected_runtimes} EP runtime(s) in model.resources, found {len(runtimes)}"

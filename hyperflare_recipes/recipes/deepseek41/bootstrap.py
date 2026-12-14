@@ -1652,7 +1652,7 @@ def _create_draft_ep_collective(
         return None
     if weights.config.draft is None:
         return None
-    draft_ep_max_local = draft_ep_max_local_tokens(config.request_capacity, config.draft_block_size)
+    draft_ep_max_local = draft_ep_max_local_tokens(config.request_capacity, config.draft_tokens)
     if draft_ep_max_local <= 0:
         return None
     # Aliasing shares ep_collective's IPC slab, epoch bank ring, and scratch views
@@ -1664,12 +1664,12 @@ def _create_draft_ep_collective(
     alias_supported = ep_all_to_all_supports_alias()
     alias_draft_ep = (
         ep_collective is not None
-        and alias_supported
         and can_alias_draft_ep_collective(
             max_local_tokens=ep_max_local,
             draft_max_local_tokens=draft_ep_max_local,
             target_topk=weights.config.text["num_experts_per_tok"],
             draft_topk=weights.config.draft.top_k,
+            alias_supported=alias_supported,
         )
     )
     if not alias_draft_ep and progress is not None:

@@ -1373,15 +1373,32 @@ def test_can_alias_draft_ep_collective_and_recipe_planning_parity(monkeypatch):
     )
     from hyperflare_recipes.recipes.deepseek41.recipe import DeepSeek41Parameters
 
-    assert can_alias_draft_ep_collective(max_local_tokens=2048, draft_max_local_tokens=1792) is True
-    assert can_alias_draft_ep_collective(max_local_tokens=2048, draft_max_local_tokens=0) is False
-    assert can_alias_draft_ep_collective(max_local_tokens=1024, draft_max_local_tokens=1792) is False
+    assert can_alias_draft_ep_collective(max_local_tokens=2048, draft_max_local_tokens=1792) is False
+    assert (
+        can_alias_draft_ep_collective(
+            max_local_tokens=2048, draft_max_local_tokens=1792, alias_supported=True,
+        )
+        is True
+    )
+    assert (
+        can_alias_draft_ep_collective(
+            max_local_tokens=2048, draft_max_local_tokens=0, alias_supported=True,
+        )
+        is False
+    )
+    assert (
+        can_alias_draft_ep_collective(
+            max_local_tokens=1024, draft_max_local_tokens=1792, alias_supported=True,
+        )
+        is False
+    )
     assert (
         can_alias_draft_ep_collective(
             max_local_tokens=2048,
             draft_max_local_tokens=1792,
             target_topk=TEXT_GEOMETRY["num_experts_per_tok"],
             draft_topk=TEXT_GEOMETRY["num_experts_per_tok"] + 1,
+            alias_supported=True,
         )
         is False
     )
@@ -1393,6 +1410,12 @@ def test_can_alias_draft_ep_collective_and_recipe_planning_parity(monkeypatch):
         )
         is False
     )
+    # Planner/bootstrap draft_ep_max_local_tokens parity across draft_tokens values {0, 5, 7}.
+    from hyperflare_recipes.recipes.deepseek41.config import draft_ep_max_local_tokens
+    from ignition.components.capacity import request_capacity
+    for dt in (0, 5, 7):
+        req_cap = request_capacity(64)
+        assert draft_ep_max_local_tokens(req_cap, dt) == (0 if dt == 0 else min(req_cap * dt, 4096))
     # dp_ep_collective_bytes respects custom draft_topk through the shared helper.
     aliased = dp_ep_collective_bytes(
         4, max_local_tokens=2048, draft_max_local_tokens=1792, draft_topk=DRAFT_DEFAULT_TOP_K, alias_draft=True,
@@ -1446,6 +1469,43 @@ def test_can_alias_draft_ep_collective_and_recipe_planning_parity(monkeypatch):
         )
     )
     assert bytes_unaliased - bytes_aliased == expected_draft_channel > 0
+
+
+def test_prepared_ep_all_to_all_rejects_mismatched_dispatch_buffer_shapes():
+    """PreparedEpAllToAll fails closed if runtime returns wrong hidden/topk/scales shapes (e.g. unreshaped aliased owner)."""
+
+    class _BadRuntime:
+        def __init__(self, bufs):
+            self.world_size = 4
+            self.max_local_tokens = 64
+            self.device = torch.device("cpu")
+            self._bufs = bufs
+
+        def dispatch_buffers(self, max_ep_tokens: int):
+            return self._bufs
+
+    max_ep = 4 * 16
+    good = _make_ep_dispatch_buffers(max_ep, hidden_size=128, topk=3)
+    # Matching shapes succeed.
+    op = PreparedEpAllToAll(_BadRuntime(good), max_local_tokens=16, hidden_size=128, topk=3)
+    assert op.ep_topk_ids.shape == (max_ep, 3)
+
+    # Unreshaped owner topk=6 ids/weights on topk=3 draft runtime must fail closed.
+    wrong_ids = (good[0], good[1], torch.zeros((max_ep, 6), dtype=torch.int32), good[3])
+    with pytest.raises(ValueError, match="ep_topk_ids shape"):
+        PreparedEpAllToAll(_BadRuntime(wrong_ids), max_local_tokens=16, hidden_size=128, topk=3)
+
+    wrong_wts = (good[0], good[1], good[2], torch.zeros((max_ep, 6), dtype=torch.float32))
+    with pytest.raises(ValueError, match="ep_topk_weights shape"):
+        PreparedEpAllToAll(_BadRuntime(wrong_wts), max_local_tokens=16, hidden_size=128, topk=3)
+
+    wrong_vals = (torch.zeros((max_ep, 256), dtype=torch.float8_e4m3fn), good[1], good[2], good[3])
+    with pytest.raises(ValueError, match="ep_values shape"):
+        PreparedEpAllToAll(_BadRuntime(wrong_vals), max_local_tokens=16, hidden_size=128, topk=3)
+
+    wrong_scales = (good[0], torch.zeros((max_ep, 8), dtype=torch.uint8), good[2], good[3])
+    with pytest.raises(ValueError, match="ep_scales shape"):
+        PreparedEpAllToAll(_BadRuntime(wrong_scales), max_local_tokens=16, hidden_size=128, topk=3)
 
 
 def test_prepared_ep_all_to_all_persistent_caching_priming_and_public_buffers():

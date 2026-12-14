@@ -208,7 +208,7 @@ def can_alias_draft_ep_collective(
     draft_max_local_tokens: int,
     target_topk: int = TEXT_GEOMETRY["num_experts_per_tok"],
     draft_topk: int = DRAFT_DEFAULT_TOP_K,
-    alias_supported: bool = True,
+    alias_supported: bool = False,
 ) -> bool:
     """Return True when the DSpark draft EP A2A channel fits inside the target channel.
 
