@@ -1101,3 +1101,82 @@ def test_run_prefix_binds_query_start_loc_for_multiquery_packed_prefill():
     assert call["query_start_loc"] is None
     assert call["request_ids"].dtype == torch.int32 and call["request_ids"].is_contiguous()
     assert call["request_ids"].tolist() == [0, 0, 1, 1]
+
+
+def test_fixture_inputs_wraps_page_table_modulo_pool_pages_when_capped(monkeypatch):
+    from hyperflare_recipes.fixtures import mxfp4_indexer as fix
+
+    monkeypatch.setattr(fix, "_MAX_BENCHMARK_CACHE_BYTES", 64 * 68 * 4)  # budget_pages = 4
+    pages, page_size = 16, 64  # pages=16 > budget_pages=4
+    state = SimpleNamespace(
+        caps=SimpleNamespace(max_page_table_width=pages, page_size=page_size),
+        quantize_query=lambda q, q_mxfp4, q_scales: None,
+        write_index_keys=lambda keys, index_k_cache, slot_mapping: None,
+    )
+    original = {
+        "q_mxfp4": torch.zeros((4, 32, 64), dtype=torch.uint8),
+        "q_scales": torch.zeros((4, 32, 4), dtype=torch.uint8),
+        "query_weights": torch.zeros((4, 32), dtype=torch.float32),
+        "index_k_cache": torch.zeros((pages, page_size * 68), dtype=torch.uint8),
+        "page_table": torch.zeros((1, pages), dtype=torch.int32),
+        "cache_lengths": torch.zeros((4,), dtype=torch.int32),
+        "active_width": torch.zeros((1,), dtype=torch.int32),
+        "output_indices": torch.zeros((4, 128), dtype=torch.int32),
+        "candidate_indices": None,
+        "candidate_lengths": None,
+        "candidate_output": None,
+        "candidate_output_lengths": None,
+        "request_ids": None,
+        "query_start_loc": None,
+    }
+    inputs = fix.Inputs(state, original)
+    pool_pages = inputs.arguments["index_k_cache"].shape[0]
+    assert pool_pages == 4
+    pt = inputs.arguments["page_table"]
+    assert int(pt.min().item()) == 0
+    assert int(pt.max().item()) < pool_pages
+    assert pt[0].tolist() == [i % 4 for i in range(pages)]
+
+
+def test_mxfp4_indexer_component_query_start_loc_validation_and_fake_op(monkeypatch):
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from hyperflare_recipes.components import mxfp4_indexer as comp
+
+    def _bind_with_qsl(plan, *, query_start_loc=None, request_ids=None):
+        pass
+
+    def _bind_without_qsl(plan, *, request_ids=None):
+        pass
+
+    monkeypatch.setattr(comp.dsa, "bind", _bind_with_qsl)
+    assert comp.supports_mxfp4_query_start_loc() is True
+    monkeypatch.setattr(comp.dsa, "bind", _bind_without_qsl)
+    assert comp.supports_mxfp4_query_start_loc() is False
+
+    # Passing both request_ids and query_start_loc to _select raises ValueError.
+    monkeypatch.setattr(comp, "plan_from_handle", lambda _h: object())
+    z = torch.zeros((2,), dtype=torch.int32)
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        comp._select(z, z, z, z, z, z, z, z, z, None, None, None, None, z, 0, z)
+
+    # Passing query_start_loc without b12x support fails closed.
+    with pytest.raises(ValueError, match="query_start_loc requires public b12x"):
+        comp._select(z, z, z, z, z, z, z, z, z, None, None, None, None, None, 0, z)
+
+    # FakeTensorMode tracing accepts optional query_start_loc on flare::mxfp4_index.
+    with FakeTensorMode():
+        q = torch.empty((4, 32, 64), dtype=torch.uint8, device="cuda")
+        qs = torch.empty((4, 32, 4), dtype=torch.uint8, device="cuda")
+        qw = torch.empty((4, 32), dtype=torch.float32, device="cuda")
+        cache = torch.empty((8, 64 * 68), dtype=torch.uint8, device="cuda")
+        pages = torch.empty((2, 8), dtype=torch.int32, device="cuda")
+        lengths = torch.empty((4,), dtype=torch.int32, device="cuda")
+        active = torch.empty((1,), dtype=torch.int32, device="cuda")
+        out = torch.empty((4, 128), dtype=torch.int32, device="cuda")
+        scratch = torch.empty((1024,), dtype=torch.uint8, device="cuda")
+        qsl = torch.empty((3,), dtype=torch.int32, device="cuda")
+        res = torch.ops.flare.mxfp4_index(
+            q, qs, qw, cache, pages, lengths, active, out, scratch,
+            None, None, None, None, None, 0, qsl,
+        )
+        assert res is None
