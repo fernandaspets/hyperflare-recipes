@@ -147,7 +147,7 @@ def check(conf_rows, slots, submitted, source_valid, limits, budget, capacity):
     assert out_val.tolist() == exp_val, f"valid mismatch for B={batch}"
 
 rng = random.Random(20261211)
-for batch, cap, budget in ((65, 128, 140), (96, 128, 192), (128, 128, 256), (128, 256, 300)):
+for batch, cap, budget in ((65, 128, 140), (96, 128, 192), (128, 128, 256), (128, 256, 300), (256, 256, 512), (512, 512, 1024)):
     depth = 7
     conf = [[rng.choice([0.0, -0.0, 0.25, 0.5, 1.0, rng.random()]) for _ in range(depth)] for _ in range(batch)]
     slots = rng.sample(range(cap), batch)
