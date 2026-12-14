@@ -29,16 +29,34 @@ class DecoderSuffix:
         return torch.where(live, source[self.indices], 0)
 
 
+def decoder_suffix_capacity(
+    batch_rows: int, req_tokens: int, packed_tokens: int, *, window: int = 128
+) -> int:
+    """Return bounded decoder suffix token capacity, or 0 when suffix packing does not apply."""
+    if window <= 0 or batch_rows < 1 or packed_tokens <= window:
+        return 0
+    if batch_rows == 1:
+        return window
+    if req_tokens > window:
+        return min(packed_tokens, batch_rows * window)
+    return 0
+
+
 class PreparedDecoderSuffix:
     def __init__(self, metadata, *, window=128):
         batch = metadata.starts.numel()
-        if window <= 0 or batch < 1 or metadata.positions.numel() <= window:
+        capacity = decoder_suffix_capacity(
+            batch, metadata.max_query_tokens, metadata.positions.numel(), window=window
+        )
+        if capacity <= 0:
+            if batch > 1 and metadata.positions.numel() > window and window > 0:
+                raise ValueError("packed multi-request decoder suffix requires max_query_tokens larger than its window")
             raise ValueError("decoder suffix packing requires a prefill chunk larger than its window")
-        if batch > 1 and metadata.max_query_tokens <= window:
-            raise ValueError("packed multi-request decoder suffix requires max_query_tokens larger than its window")
+        if batch > 1 and metadata.sample_indices.numel() != batch:
+            raise ValueError("packed multi-request decoder suffix requires one sample index per request")
         self.window = window
         self.batch = batch
-        self.capacity = window if batch == 1 else min(metadata.positions.numel(), batch * window)
+        self.capacity = capacity
         self.metadata = Metadata.allocate(
             self.capacity,
             batch,
@@ -89,6 +107,8 @@ class PreparedDecoderSuffix:
 
         batch = self.batch
         cap = self.capacity
+        if source.sample_indices.numel() != batch:
+            raise ValueError("packed multi-request decoder suffix requires one sample index per request")
         counts = source.lengths.long().clamp_min(0)
         kept = counts.clamp(max=self.window)
         skipped = counts - kept
@@ -103,48 +123,14 @@ class PreparedDecoderSuffix:
         live = (offsets < total_kept) & (source.positions[indices] >= 0)
         starts = source.starts + skipped
         pages = source.page_table
-        sample_count = source.sample_indices.numel()
-        src_ends = source.query_start_loc[1:].long()
         out_last = (out_ends - 1).clamp_min(out_begins).clamp(0, cap - 1)
         out_first = out_begins.clamp(0, cap - 1)
-        if sample_count == batch:
-            live_req = kept > 0
-            if device.type == "cpu":
-                if bool(((source.sample_indices < src_begins) | (source.sample_indices >= src_ends))[live_req].any()):
-                    raise ValueError(
-                        "multi-request decoder suffix requires sample_indices within each live request's trailing window"
-                    )
-            sample_delta = out_begins - src_begins
-            remapped = (source.sample_indices + sample_delta).clamp(min=out_first, max=out_last)
-            # Empty requests (`kept == 0`) have zero suffix rows; map them to canonical
-            # index 0 rather than `out_begins`, which aliases the next request's first slot.
-            sample_indices = torch.where(live_req, remapped, 0)
-        elif sample_count > 0 and sample_count % batch == 0:
-            per_req = sample_count // batch
-            live_req = kept > 0
-            if device.type == "cpu":
-                s_mat = source.sample_indices.view(batch, per_req)
-                if bool(((s_mat < src_begins[:, None]) | (s_mat >= src_ends[:, None]))[live_req].any()):
-                    raise ValueError(
-                        "multi-request decoder suffix requires sample_indices within each live request's trailing window"
-                    )
-            sample_delta = (out_begins - src_begins)[:, None].expand(batch, per_req).reshape(-1)
-            lo = out_first[:, None].expand(batch, per_req).reshape(-1)
-            hi = out_last[:, None].expand(batch, per_req).reshape(-1)
-            live_flat = live_req[:, None].expand(batch, per_req).reshape(-1)
-            remapped = (source.sample_indices + sample_delta).clamp(min=lo, max=hi)
-            sample_indices = torch.where(live_flat, remapped, 0)
-        else:
-            s_req = (source.sample_indices.long()[:, None] >= src_ends[None, :]).sum(1).clamp(max=batch - 1)
-            live_s = kept[s_req] > 0
-            if device.type == "cpu":
-                if bool(((source.sample_indices < src_begins[s_req]) | (source.sample_indices >= src_ends[s_req]))[live_s].any()):
-                    raise ValueError(
-                        "multi-request decoder suffix requires sample_indices within each live request's trailing window"
-                    )
-            sample_delta = out_begins[s_req] - src_begins[s_req]
-            remapped = (source.sample_indices + sample_delta).clamp(min=out_first[s_req], max=out_last[s_req])
-            sample_indices = torch.where(live_s, remapped, 0)
+        live_req = kept > 0
+        sample_delta = out_begins - src_begins
+        remapped = (source.sample_indices + sample_delta).clamp(min=out_first, max=out_last)
+        # Empty requests (`kept == 0`) have zero suffix rows; map them to canonical
+        # index 0 rather than `out_begins`, which aliases the next request's first slot.
+        sample_indices = torch.where(live_req, remapped, 0)
         metadata = Metadata(
             token_ids=torch.where(live, source.token_ids[indices], 0),
             sample_indices=sample_indices,

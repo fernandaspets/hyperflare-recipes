@@ -262,8 +262,6 @@ class DeepSeek41Parameters(RecipeParameters):
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
-        if self.wide_packed_prefill and not self.packed_prefill:
-            raise UsageError("--wide-packed-prefill requires --packed-prefill")
         if self.speculation is not None and self.speculation.method == "dfly2":
             if self.speculation.draft_tokens < 1:
                 raise UsageError("DeepSeek V4.1 DFly2 requires positive draft depth")
@@ -306,6 +304,8 @@ class DeepSeek41Parameters(RecipeParameters):
             raise UsageError("--row-shard-attention requires --row-shard-prefill")
         if self.tiered_moe_offload.enabled and self.row_shard_prefill and not self._is_unified_offload_export(context):
             raise UsageError("--enable-offload cannot accompany --row-shard-prefill")
+        if self.tiered_moe_offload.enabled and self.wide_packed_prefill and not self._is_unified_offload_export(context):
+            raise UsageError("--enable-offload cannot accompany --wide-packed-prefill")
         if self.row_shard_prefill and not self._is_unified_offload_export(context):
             if context.world_size is not None:
                 if context.world_size < 2:
@@ -326,7 +326,7 @@ class DeepSeek41Parameters(RecipeParameters):
         entries = super().unified_export_entries(
             context, kernel_cache=kernel_cache, staging_dir=staging_dir,
         )
-        if entries is None or not self.row_shard_prefill:
+        if entries is None or not (self.row_shard_prefill or self.wide_packed_prefill):
             return entries
         adjusted = []
         for entry in entries:
@@ -335,11 +335,13 @@ class DeepSeek41Parameters(RecipeParameters):
                     entry.parameters,
                     row_shard_prefill=False,
                     row_shard_attention=False,
+                    wide_packed_prefill=False,
                 )
                 strip_flags = tuple(dict.fromkeys((
                     *entry.strip_flags,
                     "--row-shard-prefill",
                     "--row-shard-attention",
+                    "--wide-packed-prefill",
                 )))
                 adjusted.append(replace(entry, parameters=child_params, strip_flags=strip_flags))
             else:
@@ -409,6 +411,7 @@ class DeepSeek41Parameters(RecipeParameters):
         if self.speculation is None:
             entries = [item for item in entries if item[0] != "speculation.vocabulary_parallel_sampling"]
         if not self.wide_packed_prefill:
+            # Omit default-off opt-in flag from manifest_parameters so default manifests remain compatible.
             entries = [item for item in entries if item[0] != "wide_packed_prefill"]
         return entries
 

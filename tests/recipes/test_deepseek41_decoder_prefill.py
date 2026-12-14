@@ -433,8 +433,13 @@ def test_prepared_generation_record_only_skips_sampling_and_context(monkeypatch)
     ]
 
 
-def test_decoder_suffix_clamps_sample_indices_per_request_and_validates_bounds():
-    """wide packed prefill Note 5: remapped sample_indices stay within each request's window and reject out-of-range inputs."""
+def test_decoder_suffix_clamps_sample_indices_per_request_and_validates_cardinality():
+    """Remapped sample_indices stay within each request's window and enforce one sample per request."""
+    with pytest.raises(ValueError, match="one sample index per request"):
+        PreparedDecoderSuffix(
+            Metadata.allocate(512, 2, 4, "cpu", samples=4, max_query_tokens=256), window=128
+        )
+
     source = Metadata.allocate(512, 2, 4, "cpu", max_query_tokens=256)
     packing = PreparedDecoderSuffix(source, window=128).functional()
     source.starts.copy_(torch.tensor([0, 100], dtype=torch.int64))
@@ -457,11 +462,10 @@ def test_decoder_suffix_clamps_sample_indices_per_request_and_validates_bounds()
     packed = packing.begin(source)
     assert packed.metadata.sample_indices.tolist() == [127, 128]
 
-    # Case 2: Out-of-window sample_indices (pruned prefix, negative, or >= src_ends) raise ValueError on CPU.
-    for bad in ([199, 205], [10, 349], [-1, 349], [199, 512]):
-        source.sample_indices.copy_(torch.tensor(bad, dtype=torch.int64))
-        with pytest.raises(ValueError, match="sample_indices"):
-            packing.begin(source)
+    # Case 2: Mismatched sample_indices count is rejected without host-syncing device values.
+    bad_meta = Metadata.allocate(512, 2, 4, "cpu", samples=3, max_query_tokens=256)
+    with pytest.raises(ValueError, match="one sample index per request"):
+        packing.begin(bad_meta)
 
     # Case 3: an empty request (`kept == 0`) with a non-zero/previous-request
     # dummy sample_index must remap to canonical 0 rather than clamping into the next request's out_begins.

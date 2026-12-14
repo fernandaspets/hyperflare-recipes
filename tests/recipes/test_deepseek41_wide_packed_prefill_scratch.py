@@ -184,7 +184,6 @@ def test_wide_packed_prefill_output_scratch_omits_engram_logits_and_shares_stora
                 packed_prefill_shapes=((2, 1024, 2048), (4, 512, 2048), (8, 256, 2048)),
                 decoder_start=weights.config.decoder_start,
                 output_world=expected_world,
-                world_size=weights.shard.world_size,
                 device="cpu",
             )
             assert (max_suffix_cap, max_aux_rows) == (1024, 0)
@@ -623,11 +622,11 @@ def test_prepare_head_reads_encoder_scratch_never_output_scratch(
 
 
 def test_bootstrap_preseed_enables_single_slab_sharing_in_ascending_order(monkeypatch):
-    """Verify `bootstrap._preseed_decoder_suffix_examples` collapses ascending declarations across all 3 families."""
+    """Verify `bootstrap._preseed_decoder_suffix_examples` collapses ascending suffix/aux declarations and stays lazy for DMA boundary gather."""
     dspark_draft_cfg = SimpleNamespace(target_layers=(24, 28, 32))
     weights, pool = _make_stub_decoder_env(monkeypatch, draft_config=dspark_draft_cfg, has_draft=True)
 
-    # 1. Default packed prefill (`wide_packed_prefill=False`): suffix cap stays 128; aux covers 2048 without boundary pre-seed.
+    # 1. Default packed prefill (`wide_packed_prefill=False`): suffix cap stays 128; aux covers 2048; boundary gather stays unallocated.
     opt_a_examples: dict = {}
     opt_a_caps = bootstrap._preseed_decoder_suffix_examples(
         opt_a_examples,
@@ -635,18 +634,17 @@ def test_bootstrap_preseed_enables_single_slab_sharing_in_ascending_order(monkey
         packed_prefill_shapes=((4, 128, 512), (8, 128, 1024), (16, 128, 1024), (16, 128, 2048)),
         decoder_start=20,
         output_world=1,
-        world_size=4,
         device="cpu",
         draft_config=dspark_draft_cfg,
         packed_speculative_shapes=((64, 384), (256, 1536)),
-        preseed_boundary_suffix=False,
     )
     assert opt_a_caps == (128, 2048)
     assert ("row_shard.boundary_suffix_in", torch.bfloat16, torch.device("cpu")) not in opt_a_examples
+    assert ("row_shard.boundary_suffix_out", torch.bfloat16, torch.device("cpu")) not in opt_a_examples
     assert ("decoder.output_scratch", 128, 1, torch.device("cpu")) in opt_a_examples
 
     # 2. Wide packed prefill (`wide_packed_prefill=True`, production ascending order): pre-seeding collapses
-    #    output_scratch + auxiliary + (when row_shard_dma) boundary_suffix to one slab each.
+    #    output_scratch + auxiliary to one slab each and never over-allocates dead row-shard boundary buffers.
     examples: dict = {}
     preseed_caps = bootstrap._preseed_decoder_suffix_examples(
         examples,
@@ -654,12 +652,12 @@ def test_bootstrap_preseed_enables_single_slab_sharing_in_ascending_order(monkey
         packed_prefill_shapes=((2, 1024, 2048), (4, 512, 2048), (8, 256, 2048)),
         decoder_start=20,
         output_world=4,
-        world_size=4,
         device="cpu",
         draft_config=dspark_draft_cfg,
-        preseed_boundary_suffix=True,
     )
     assert preseed_caps == (1024, 1024)
+    assert ("row_shard.boundary_suffix_in", torch.bfloat16, torch.device("cpu")) not in examples
+    assert ("row_shard.boundary_suffix_out", torch.bfloat16, torch.device("cpu")) not in examples
 
     storage = Scratch.allocate(2048, 8, 4, "cpu", candidate_tokens=128)
     ascending_shapes = ((1, 2048, 2048, 128), (2, 1024, 2048, 256), (4, 512, 2048, 512), (8, 256, 2048, 1024))
@@ -681,13 +679,13 @@ def test_bootstrap_preseed_enables_single_slab_sharing_in_ascending_order(monkey
         assert dec.output_scratch.embedding.untyped_storage()._cdata == top_out.embedding.untyped_storage()._cdata
         assert dec.auxiliary.untyped_storage()._cdata == top_aux.untyped_storage()._cdata
 
-    pre_in = examples[("row_shard.boundary_suffix_in", torch.bfloat16, torch.device("cpu"))]
-    pre_out = examples[("row_shard.boundary_suffix_out", torch.bfloat16, torch.device("cpu"))]
-    boundary_in_128, boundary_out_128 = decoder._boundary_suffix_gather_tensors(examples, 128, 4, "cpu")
-    assert boundary_in_128.shape[0] == 128
-    assert boundary_out_128.shape[0] == 128 * 4
-    assert boundary_in_128.untyped_storage()._cdata == pre_in.untyped_storage()._cdata
-    assert boundary_out_128.untyped_storage()._cdata == pre_out.untyped_storage()._cdata
+    # Lazy boundary suffix gather at constant 128 rows shares one slab across single-request boundaries.
+    b_in_a, b_out_a = decoder._boundary_suffix_gather_tensors(examples, 128, 4, "cpu")
+    b_in_b, b_out_b = decoder._boundary_suffix_gather_tensors(examples, 128, 4, "cpu")
+    assert b_in_a.shape == (128, 25648)
+    assert b_out_a.shape == (128 * 4, 25648)
+    assert b_in_a.untyped_storage()._cdata == b_in_b.untyped_storage()._cdata
+    assert b_out_a.untyped_storage()._cdata == b_out_b.untyped_storage()._cdata
 
     del decs, storage, examples, opt_a_examples
     gc.collect()
@@ -746,16 +744,33 @@ def test_multi_request_wide_packed_prefill_disables_row_shard_dma_and_roce(monke
     assert dec_solo.row_shard_roce is False
 
 
-def test_max_boundary_suffix_capacity_only_tracks_single_request_prefill():
-    assert bootstrap._max_boundary_suffix_capacity(
-        (128, 256, 512, 1024, 2048, 4096),
-        ((2, 1024, 2048), (4, 512, 2048), (8, 256, 2048)),
-        decoder_start=20,
-        world_size=4,
-    ) == 128
-    assert bootstrap._max_boundary_suffix_capacity(
-        (128, 256, 512),
-        ((2, 1024, 2048),),
-        decoder_start=20,
-        world_size=4,
-    ) == 0
+def test_decoder_suffix_capacity_and_auxiliary_spec_single_source_of_truth():
+    from hyperflare_recipes.recipes.deepseek41.config import DFly2Config
+    from hyperflare_recipes.recipes.deepseek41.decoder_prefill import decoder_suffix_capacity
+
+    assert decoder_suffix_capacity(1, 128, 128) == 0
+    assert decoder_suffix_capacity(1, 256, 256) == 128
+    assert decoder_suffix_capacity(4, 128, 512) == 0
+    assert decoder_suffix_capacity(2, 1024, 2048) == 256
+    assert decoder_suffix_capacity(4, 512, 2048) == 512
+    assert decoder_suffix_capacity(8, 256, 2048) == 1024
+
+    assert decoder.decoder_auxiliary_spec(512, None) == ((512, 0), torch.bfloat16)
+    assert decoder.decoder_auxiliary_spec(512, SimpleNamespace(target_layers=(24, 28, 32))) == (
+        (512, 3 * 5120),
+        torch.bfloat16,
+    )
+    dfly = DFly2Config(
+        layers=4,
+        block_size=6,
+        noise_token=0,
+        target_kv_layers=(2, 8, 14, 20),
+        target_index_layers=(22, 26, 30, 34),
+        index_topk=2048,
+        experts=128,
+        top_k=3,
+        correction_intermediate=1024,
+        mtp_fusion="concat",
+        max_block_slots=6,
+    )
+    assert decoder.decoder_auxiliary_spec(512, dfly) == ((512, 4, 2048), torch.int32)

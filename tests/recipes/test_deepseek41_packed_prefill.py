@@ -109,6 +109,20 @@ def test_deepseek41_packed_prefill_parameter_and_catalog_filtering():
         (4, 512, 2048),
     )
 
+    c2_wide_2048 = PreparationConfig(
+        parameters=replace(
+            default_cfg.parameters,
+            max_concurrency=2,
+            prefill_chunk=2048,
+            packed_prefill=True,
+            wide_packed_prefill=True,
+        )
+    )
+    assert c2_wide_2048.packed_prefill_shapes == (
+        (2, 128, 256),
+        (2, 1024, 2048),
+    )
+
 
 def test_deepseek41_packed_prefill_sizing_disabled_and_enabled(monkeypatch):
     def fake_create_all_gather(group, device, *, max_rows, columns, ipc=None):
@@ -305,10 +319,70 @@ def test_wide_packed_prefill_included_in_to_dict():
     assert enabled_params.to_dict()["wide_packed_prefill"] is True
 
 
-@pytest.mark.parametrize("suffix_cap", [128, 256, 512])
-def test_decoder_boundary_row_shard_dma_handles_variable_suffix_capacity(suffix_cap):
+def test_wide_packed_prefill_offload_rejection_and_unified_export_stripping(tmp_path):
+    from hyperflare_recipes.parameters import TieredMoeOffloadParameters
+    from hyperflare_recipes.recipes.deepseek41 import recipe as ds_recipe
+    from ignition.parameters import ParameterContext
+    from ignition.planning import Gpu, UsageError
+
+    gpus = tuple(
+        Gpu(i, "NVIDIA RTX PRO 6000 Blackwell", f"GPU-{i}", 96 << 30, 90 << 30, (12, 0))
+        for i in range(4)
+    )
+    base = ds_recipe.RECIPE.parameters
+    standalone_offload = replace(
+        base,
+        packed_prefill=True,
+        wide_packed_prefill=True,
+        tiered_moe_offload=TieredMoeOffloadParameters(enabled=True, offload_only=True),
+    )
+    ctx_standalone = ParameterContext(
+        recipe=ds_recipe.RECIPE,
+        checkpoint=ds_recipe.RECIPE.checkpoints[0],
+        gpus=gpus,
+        world_size=4,
+        command="export",
+        root=standalone_offload,
+    )
+    with pytest.raises(UsageError, match="--enable-offload cannot accompany --wide-packed-prefill"):
+        standalone_offload.validate(ctx_standalone)
+
+    with pytest.raises(ValueError, match="tiered_moe_offload cannot accompany wide_packed_prefill"):
+        PreparationConfig(devices=(0, 1, 2, 3), parameters=standalone_offload)
+
+    unified_offload = replace(
+        base,
+        packed_prefill=True,
+        wide_packed_prefill=True,
+        tiered_moe_offload=TieredMoeOffloadParameters(enabled=True, offload_only=False),
+    )
+    ctx_unified = ParameterContext(
+        recipe=ds_recipe.RECIPE,
+        checkpoint=ds_recipe.RECIPE.checkpoints[0],
+        gpus=gpus,
+        world_size=4,
+        command="export",
+        root=unified_offload,
+    )
+    unified_offload.validate(ctx_unified)
+    entries = unified_offload.unified_export_entries(
+        ctx_unified, kernel_cache=tmp_path / "kcache", staging_dir=tmp_path / "staging"
+    )
+    assert entries is not None and len(entries) >= 2
+    offloaded_entries = [e for e in entries if e.parameters.tiered_moe_offload.enabled]
+    resident_entries = [e for e in entries if not e.parameters.tiered_moe_offload.enabled]
+    assert offloaded_entries and resident_entries
+    for entry in offloaded_entries:
+        assert entry.parameters.wide_packed_prefill is False
+        assert "--wide-packed-prefill" in entry.strip_flags
+    for entry in resident_entries:
+        assert entry.parameters.wide_packed_prefill is True
+
+
+def test_decoder_boundary_row_shard_dma_gathers_128_row_suffix():
     from hyperflare_recipes.recipes.deepseek41.decoder import PreparedDecoderBoundary
 
+    suffix_cap = 128
     world_size = 2
     half_tokens = 512
     shard_tokens = half_tokens // world_size  # 256
@@ -333,8 +407,6 @@ def test_decoder_boundary_row_shard_dma_handles_variable_suffix_capacity(suffix_
     boundary.mhc = fake_mhc
     boundary.norm_gather_0 = lambda x: torch.cat((x, x), dim=0)
     boundary.norm_gather_1 = lambda x, dependencies=(): torch.cat((x, x), dim=0)
-    boundary.global_kv = SimpleNamespace(ratio=1)
-    boundary.global_kv.__call__ = lambda *args, **kwargs: None
 
     class FakeGlobalKV:
         ratio = 1

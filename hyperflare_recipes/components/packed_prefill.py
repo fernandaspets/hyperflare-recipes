@@ -17,15 +17,6 @@ SMALL_BATCH_PACKED_PREFILL_CANDIDATES: tuple[tuple[int, int, int], ...] = (
     (2, 128, 256),
 )
 
-# Per-request widths above 128 use generalized multi-request PreparedDecoderSuffix
-# (bounded 128-token SWA replay per request) while keeping packed capacity <= 2048
-# to avoid 4K processor-sharing tail regressions under continuous cold-arrival churn.
-WIDE_PACKED_PREFILL_CANDIDATES: tuple[tuple[int, int, int], ...] = (
-    (2, 1024, 2048),
-    (4, 512, 2048),
-    (8, 256, 2048),
-)
-
 
 def has_terminal_prefill_op() -> bool:
     """Return whether the installed Ignition protobuf schema declares `TERMINAL_PREFILL`."""
@@ -50,16 +41,12 @@ def packed_prefill_shapes(
     prefill_chunk_size: int,
     candidates: tuple[tuple[int, int, int], ...] = DEFAULT_PACKED_PREFILL_CANDIDATES,
     small_batch_candidates: tuple[tuple[int, int, int], ...] = SMALL_BATCH_PACKED_PREFILL_CANDIDATES,
-    include_wide: bool = False,
-    wide_candidates: tuple[tuple[int, int, int], ...] = WIDE_PACKED_PREFILL_CANDIDATES,
 ) -> tuple[tuple[int, int, int], ...]:
     """Return `(batch, max_tokens_per_request, packed_token_capacity)` packed terminal-prefill shapes."""
     if not enabled or max_active < 2:
         return ()
     max_batch = min(max_active, request_capacity)
     selected = small_batch_candidates if max_batch < 4 else candidates
-    if include_wide:
-        selected = (*selected, *wide_candidates)
     return tuple(
         (batch, width, packed)
         for batch, width, packed in selected
