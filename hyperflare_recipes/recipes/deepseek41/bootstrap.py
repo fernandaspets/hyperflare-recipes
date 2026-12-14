@@ -327,6 +327,8 @@ class PreparationConfig(BasePreparationConfig):
                 raise ValueError("reference SM103 preparation does not support --speculative-method dfly2")
             if self.steering_sidecar is not None:
                 raise ValueError("reference SM103 preparation does not support --steering-sidecar")
+            if self.language_model_only:
+                raise ValueError("reference SM103 preparation does not support --language-model-only")
             if self.draft_head_quantization not in (None, "nvfp4", "mxfp8"):
                 raise ValueError("reference SM103 draft head quantization must be None, 'nvfp4', or 'mxfp8'")
             if self.markov_head_quantization not in (None, "fp8"):
@@ -724,6 +726,8 @@ def _bind_reference_draft_heads(model, config):
 
 
 def _prepare_reference_rank(snapshot, config, *, rank, group, progress=None, core_storage=None):
+    if getattr(config, "language_model_only", False):
+        raise ValueError("reference SM103 preparation does not support --language-model-only")
     import gc
     from deepinfer.model_executor.execution_settings import ExecutionSettings
     from deepinfer.model_executor.parallel_utils.parallel_state import LocalProcessGroup, PG
@@ -849,7 +853,7 @@ def _prepare_reference_rank(snapshot, config, *, rank, group, progress=None, cor
     return _assemble_reference_prepared_model(model, config=config, metadata_path=metadata_path,
         snapshot_name=snapshot.name, identity=identity, session=session, core_storage=core_storage,
         sequence=sequence, frame=frame, weights_bytes=weights_bytes, tier_bytes=tier_bytes,
-        has_vision=model_config.vision is not None and not bool(getattr(config, "language_model_only", False)), progress=progress,
+        has_vision=model_config.vision is not None, progress=progress,
         compute_sm_count=compute_sm_count)
 
 
@@ -1671,6 +1675,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                 progress=progress, expert_scale_compression=config.expert_scale_compression,
                 draft_head_quantization=config.draft_head_quantization,
                 draft_body_quantization=config.draft_body_quantization,
+                language_model_only=bool(getattr(config, "language_model_only", False)),
             )
             weights = replace(
                 weights,
