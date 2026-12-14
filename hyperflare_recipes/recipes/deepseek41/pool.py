@@ -163,9 +163,16 @@ class ContinuationPool(PagedStateStorage):
 
 def supports_interleaved_kv_pages() -> bool:
     """Return True when the installed b12x build supports strided interleaved KV slabs."""
-    from hyperflare_recipes.components.compressed_mla import supports_strided_kv_pages
-
-    return supports_strided_kv_pages()
+    try:
+        from b12x.attention import compressed_sparse_mla as mla
+        from b12x.attention import dsa_indexer as dsa
+    except ImportError:
+        return False
+    mla_probe = getattr(mla, "supports_interleaved_kv_pages", None)
+    dsa_probe = getattr(dsa, "supports_interleaved_kv_pages", None)
+    if not (callable(mla_probe) and callable(dsa_probe)):
+        return False
+    return bool(mla_probe() and dsa_probe())
 
 
 def require_interleaved_kv_pages_support(error_cls=RuntimeError) -> None:

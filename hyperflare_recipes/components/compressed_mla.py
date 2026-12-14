@@ -43,17 +43,14 @@ def _is_strided_page_cache(cache: torch.Tensor | None) -> bool:
     )
 
 
-def supports_strided_kv_pages() -> bool:
-    """Return True when installed b12x MLA and DSA indexer explicitly advertise strided interleaved KV slab support."""
-    try:
-        from b12x.attention import dsa_indexer as dsa
-    except ImportError:
-        return False
+def _is_offset_strided_page_cache(cache: torch.Tensor | None) -> bool:
+    return _is_strided_page_cache(cache) and int(cache.storage_offset()) != 0
+
+
+def supports_mla_strided_kv_pages() -> bool:
+    """Return True when installed b12x compressed_sparse_mla advertises interleaved KV slab support."""
     mla_probe = getattr(mla, "supports_interleaved_kv_pages", None)
-    dsa_probe = getattr(dsa, "supports_interleaved_kv_pages", None)
-    if not (callable(mla_probe) and callable(dsa_probe)):
-        return False
-    return bool(mla_probe() and dsa_probe())
+    return bool(callable(mla_probe) and mla_probe())
 
 
 def validate_mla_compute_mode(mode):
@@ -84,7 +81,7 @@ class PreparedCompressedCacheWriter:
             raise ValueError("snapshot cache writers require history, row IDs, and a prefix extent")
         if (history is None) != (history_rows is None):
             raise ValueError("history and history_rows must be supplied together")
-        if kind == "indexed" and _is_strided_page_cache(cache) and not supports_strided_kv_pages():
+        if kind == "indexed" and _is_strided_page_cache(cache) and not supports_mla_strided_kv_pages():
             raise ValueError(
                 "strided indexed KV cache views require a b12x build with strided interleaved KV slab support"
             )
@@ -183,7 +180,7 @@ class PreparedCompressedMLA:
                  cache_format="deepseek_v41", decode_row_capacity=None, compute_mode="auto",
                  mxfp8_wo_bases=None, positions=None, cos_sin_cache=None, mxfp8_heads_per_group=None):
         validate_mla_compute_mode(compute_mode)
-        if _is_strided_page_cache(indexed) and not supports_strided_kv_pages():
+        if _is_offset_strided_page_cache(indexed) and not supports_mla_strided_kv_pages():
             raise ValueError(
                 "strided indexed KV cache views require a b12x build with strided interleaved KV slab support"
             )

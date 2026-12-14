@@ -233,9 +233,11 @@ def test_interleaved_contract_registers_single_plane_and_preserves_selene_codec_
         prev_end = field.offset + field.length
 
 
-def test_supports_strided_kv_pages_requires_explicit_public_mla_and_dsa_probes(monkeypatch):
+def test_supports_interleaved_kv_pages_probes_are_decoupled_and_strict(monkeypatch):
     from b12x.attention import dsa_indexer as dsa
     from hyperflare_recipes.components import compressed_mla as comp_mla
+    from hyperflare_recipes.components import mxfp4_indexer as comp_idx
+    from hyperflare_recipes.recipes.deepseek41 import pool as ds_pool
 
     for mla_val, dsa_val, expected in (
         (True, True, True),
@@ -259,7 +261,9 @@ def test_supports_strided_kv_pages_requires_explicit_public_mla_and_dsa_probes(m
             monkeypatch.setattr(
                 dsa, "supports_interleaved_kv_pages", (lambda v=dsa_val: v), raising=False
             )
-        assert comp_mla.supports_strided_kv_pages() is expected
+        assert comp_mla.supports_mla_strided_kv_pages() is (mla_val is True)
+        assert comp_idx.supports_dsa_strided_kv_pages() is (dsa_val is True)
+        assert ds_pool.supports_interleaved_kv_pages() is expected
 
 
 def test_interleaved_kv_pages_parameter_manifest_and_validation(monkeypatch):
@@ -314,16 +318,20 @@ def test_prepare_rank_and_components_reject_interleaved_when_b12x_unsupported(tm
     from hyperflare_recipes.recipes.deepseek41 import bootstrap as ds_bootstrap
     from hyperflare_recipes.recipes.deepseek41 import pool as ds_pool
 
-    monkeypatch.setattr(comp_mla, "supports_strided_kv_pages", lambda: False)
+    # Decoupled component probes: MLA checks only MLA support; DSA indexer checks only DSA support.
+    monkeypatch.setattr(comp_mla, "supports_mla_strided_kv_pages", lambda: False)
+    monkeypatch.setattr(comp_idx, "supports_dsa_strided_kv_pages", lambda: True)
     monkeypatch.setattr(ds_pool, "supports_interleaved_kv_pages", lambda: False)
 
-    # Programmatic component constructors reject strided indexed/index_k_cache views when unsupported.
-    strided_latent = torch.empty_strided((2, 18_432), (113_920, 1), dtype=torch.uint8)
-    strided_index = torch.empty_strided((2, 4_352), (113_920, 1), dtype=torch.uint8)
+    # Programmatic component constructors reject strided indexed/interleaved views when MLA unsupported.
+    slab = torch.zeros((2, 113_920), dtype=torch.uint8)
+    strided_latent_offset0 = slab[:, :18_432]
+    strided_latent_nonzero_offset = slab[:, 22_784 : 22_784 + 18_432]
+    strided_index = slab[:, 18_432 : 18_432 + 4_352]
     with pytest.raises(ValueError, match="strided interleaved KV slab support"):
         comp_mla.PreparedCompressedCacheWriter(
             torch.zeros((4, 512), dtype=torch.bfloat16),
-            strided_latent,
+            strided_latent_offset0,
             torch.zeros((4,), dtype=torch.int64),
             page_size=64,
             kind="indexed",
@@ -338,11 +346,36 @@ def test_prepare_rank_and_components_reject_interleaved_when_b12x_unsupported(tm
             torch.zeros((4,), dtype=torch.int32),
             torch.zeros((16,), dtype=torch.float32),
             torch.zeros((4, 16, 512), dtype=torch.bfloat16),
-            indexed=strided_latent,
+            indexed=strided_latent_nonzero_offset,
             session=object(),
             name="mla",
             workspace=None,
         )
+
+    # Pre-existing row-strided indexed caches at storage_offset == 0 (e.g. test_indexed_bf16_mla_capture_cuda.py)
+    # must pass PreparedCompressedMLA's interleaved-slab guard on stock b12x and reach mla.plan().
+    class _ReachedPlan(Exception):
+        pass
+
+    monkeypatch.setattr(comp_mla.mla, "plan", lambda *_a, **_kw: (_ for _ in ()).throw(_ReachedPlan()))
+    row_strided_offset0 = torch.zeros((2, 64 * 288 + 256), dtype=torch.uint8)[:, : 64 * 288]
+    with pytest.raises(_ReachedPlan):
+        comp_mla.PreparedCompressedMLA(
+            torch.zeros((4, 16, 512), dtype=torch.bfloat16),
+            torch.zeros((2, 128 * 528), dtype=torch.uint8),
+            torch.zeros((4, 128), dtype=torch.int32),
+            torch.zeros((4,), dtype=torch.int32),
+            torch.zeros((16,), dtype=torch.float32),
+            torch.zeros((4, 16, 512), dtype=torch.bfloat16),
+            indexed=row_strided_offset0,
+            session=object(),
+            name="mla",
+            workspace=None,
+        )
+
+    # DSA indexer rejects strided index_k_cache solely on DSA support (independent of MLA support).
+    monkeypatch.setattr(comp_mla, "supports_mla_strided_kv_pages", lambda: True)
+    monkeypatch.setattr(comp_idx, "supports_dsa_strided_kv_pages", lambda: False)
     with pytest.raises(ValueError, match="strided interleaved KV slab support"):
         comp_idx.PreparedMXFP4Indexer(
             torch.zeros((4, 32, 128), dtype=torch.bfloat16),
@@ -421,3 +454,45 @@ def test_interleaved_kv_pages_requires_b12x_support(monkeypatch):
 
     # Default off does not require interleaved b12x support.
     RECIPE.parameters.validate(ctx)
+
+
+def test_validate_raises_usage_error_not_module_not_found_when_b12x_missing(monkeypatch):
+    import sys
+
+    for key in list(sys.modules):
+        if key == "b12x" or key.startswith("b12x."):
+            monkeypatch.setitem(sys.modules, key, None)
+    monkeypatch.setitem(sys.modules, "b12x", None)
+    monkeypatch.setitem(sys.modules, "b12x.attention", None)
+    monkeypatch.setitem(sys.modules, "b12x.attention.compressed_sparse_mla", None)
+    monkeypatch.setitem(sys.modules, "b12x.attention.dsa_indexer", None)
+
+    ctx = ParameterContext(world_size=4, recipe=RECIPE)
+    params = replace(RECIPE.parameters, interleaved_kv_pages=True)
+    with pytest.raises(UsageError, match="strided interleaved KV slab support"):
+        params.validate(ctx)
+
+
+def test_interleaved_page_layout_pads_non_256_multiple_planes():
+    padded_model = ModelConfig({
+        "num_hidden_layers": 6,
+        "hidden_size": 5120,
+        "sliding_window": 128,
+        "compress_ratios": [0, 0, 4, 4, 2, 2],
+        "kv_source_layer_ids": [2, 4],
+        "index_source_layer_ids": [2, 4],
+    }, {})
+    planes, slab_bytes = interleaved_page_layout(padded_model)
+    # ratio=4: latent=32*288=9216 (aligned), index=32*68=2176 (padded +128B to 2304).
+    # ratio=2: latent=64*288=18432 (aligned), index=64*68=4352 (aligned).
+    assert [(p.name, p.offset, p.nbytes) for p in planes] == [
+        ("layer2.latent_page", 0, 9_216),
+        ("layer2.index_page", 9_216, 2_176),
+        ("layer4.latent_page", 11_520, 18_432),
+        ("layer4.index_page", 29_952, 4_352),
+    ]
+    assert slab_bytes == 34_304
+    assert slab_bytes == page_bytes(padded_model, interleaved_kv_pages=True)
+    assert slab_bytes == page_bytes(padded_model, interleaved_kv_pages=False) + 128
+    assert all(p.offset % INTERLEAVED_KV_PLANE_ALIGNMENT == 0 for p in planes)
+    assert slab_bytes % INTERLEAVED_KV_PLANE_ALIGNMENT == 0

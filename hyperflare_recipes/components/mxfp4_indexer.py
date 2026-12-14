@@ -24,6 +24,21 @@ def _bind_accepts_request_ids(fn) -> bool:
         return False
 
 
+def _is_strided_page_cache(cache: torch.Tensor | None) -> bool:
+    return (
+        cache is not None
+        and cache.ndim == 2
+        and int(cache.shape[0]) > 0
+        and int(cache.stride(0)) != int(cache.shape[1])
+    )
+
+
+def supports_dsa_strided_kv_pages() -> bool:
+    """Return True when installed b12x dsa_indexer advertises interleaved KV slab support."""
+    dsa_probe = getattr(dsa, "supports_interleaved_kv_pages", None)
+    return bool(callable(dsa_probe) and dsa_probe())
+
+
 def supports_wide_mxfp4_indexer() -> bool:
     """Return True when the installed b12x MXFP4 indexer supports 2048-row batches.
 
@@ -129,11 +144,7 @@ class PreparedMXFP4Indexer:
         ):
             raise ValueError("token_pages must be int32 [rows, blocks] on the query device")
         self.token_pages = token_pages
-        from hyperflare_recipes.components.compressed_mla import (
-            _is_strided_page_cache,
-            supports_strided_kv_pages,
-        )
-        if _is_strided_page_cache(cache) and not supports_strided_kv_pages():
+        if _is_strided_page_cache(cache) and not supports_dsa_strided_kv_pages():
             raise ValueError(
                 "strided index_k_cache views require a b12x build with strided interleaved KV slab support"
             )
