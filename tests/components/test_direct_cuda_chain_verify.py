@@ -75,9 +75,9 @@ def _make_state(device: torch.device, batch: int, vocab: int, seeds: list[int], 
 
 
 def test_scratch_layout_direct_cuda_omits_safe_probability_buffers():
-    batch, width, vocab = 128, 8, 129280
+    batch, width, vocab, compact_rows = 128, 8, 129280, 192
     direct = PreparedStochasticVerification.scratch_layout(
-        batch, width, vocab, compact_target=True, direct_cuda=True
+        batch, width, vocab, compact_target=True, direct_cuda=True, compact_rows=compact_rows
     )
     assert "safe_draft_probs" not in direct
     assert "safe_target_probs" not in direct
@@ -87,12 +87,89 @@ def test_scratch_layout_direct_cuda_omits_safe_probability_buffers():
         "offset",
         "independent_accepted",
         "emitted_drafts",
+        "pos_buf",
+        "u_buf",
+        "tile_sums",
+        "tile_last",
+        "compact_used",
     }
+    assert direct["compact_used"] == ((compact_rows,), torch.int32)
+    direct_dense = PreparedStochasticVerification.scratch_layout(batch, width, vocab, direct_cuda=True)
+    assert "compact_used" not in direct_dense
     legacy_compact = PreparedStochasticVerification.scratch_layout(
         batch, width, vocab, consume_inputs=True, compact_target=True
     )
     assert "safe_draft_probs" not in legacy_compact
     assert legacy_compact["safe_target_probs"] == ((batch, width, vocab), torch.float32)
+
+
+def test_direct_cuda_verify_avoids_emitted_drafts_aliasing_and_uses_scratch(monkeypatch):
+    from hyperflare_recipes.components.speculation import SpeculativeAcceptance
+
+    batch, width, vocab = 4, 1, 128
+    state = _make_state("cpu", batch, vocab, [1, 2, 3, 4])
+    rng = SpeculativeRngState.allocate("cpu", capacity=batch)
+    slots = torch.arange(batch, dtype=torch.int32)
+    generations = torch.ones(batch, dtype=torch.int64)
+    live = torch.tensor([batch], dtype=torch.int32)
+    draft_probs = torch.empty((batch, 0, vocab), dtype=torch.float32)
+    draft_ids = torch.empty((batch, 0), dtype=torch.int64)
+    target_probs = torch.full((batch, width, vocab), 1.0 / vocab, dtype=torch.float32)
+    op = PreparedStochasticVerification(
+        draft_probs, draft_ids, target_probs, state, slots, generations, live, rng=rng,
+    )
+    layout = PreparedStochasticVerification.scratch_layout(batch, width, vocab, direct_cuda=True)
+    scratch = {name: torch.empty(shape, dtype=dtype) for name, (shape, dtype) in layout.items()}
+    calls = []
+
+    def _fake_wrap(kernel):
+        class _Launcher:
+            def __getitem__(self, _grid):
+                def _call(*args, **kwargs):
+                    calls.append((kernel, args, kwargs))
+                return _call
+        return _Launcher()
+
+    monkeypatch.setattr(torch.library, "wrap_triton", _fake_wrap)
+    out = SpeculativeAcceptance.allocate(batch, width, "cpu")
+    valid = torch.ones((batch,), dtype=torch.bool)
+    safe = slots.long()
+    op._run_direct_cuda_verify(
+        scratch, draft_probs, target_probs, draft_ids, valid, safe, generations,
+        None, None, None, None, out, slots=slots,
+    )
+    assert len(calls) == 3
+    prefix_args = calls[0][1]
+    # ids_arg (2), sl_arg (5), tl_arg (6) must be read-only slots, never aliased to emitted_drafts (13).
+    assert prefix_args[2] is slots
+    assert prefix_args[5] is slots
+    assert prefix_args[6] is slots
+    assert prefix_args[13] is scratch["emitted_drafts"]
+    assert prefix_args[10] is scratch["pos_buf"]
+    assert prefix_args[11] is scratch["u_buf"]
+    assert calls[1][1][7] is scratch["tile_sums"]
+    assert calls[1][1][8] is scratch["tile_last"]
+
+
+def test_supports_flashinfer_reuse_out_warns_once_on_cuda_exception(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+    from hyperflare_recipes.components import speculation as spec_mod
+
+    monkeypatch.setattr(spec_mod, "_WARNED_REUSE_OUT_FALLBACK", False)
+    fake_sampling = SimpleNamespace(
+        get_sampling_module=lambda: (_ for _ in ()).throw(RuntimeError("boom")),
+    )
+    monkeypatch.setitem(sys.modules, "flashinfer", SimpleNamespace(sampling=fake_sampling))
+    monkeypatch.setitem(sys.modules, "flashinfer.sampling", fake_sampling)
+    with pytest.warns(RuntimeWarning, match="reuse-out probe failed"):
+        assert spec_mod._supports_flashinfer_reuse_out("cuda:0") is False
+    # Second call does not emit a duplicate warning.
+    import warnings as _warnings
+    with _warnings.catch_warnings(record=True) as caught:
+        _warnings.simplefilter("always")
+        assert spec_mod._supports_flashinfer_reuse_out("cuda:0") is False
+    assert not caught
 
 
 @_REQUIRES_CUDA
