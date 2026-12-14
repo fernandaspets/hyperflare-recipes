@@ -718,28 +718,35 @@ def _should_use_request_page_table(
 def _compressed_mla_mode(*, mode: str, mla_tokens: int, heads: int) -> str:
     """Select compressed sparse MLA execution mode from stage, token count, and local query heads.
 
-    Wide-head configurations (``heads >= 32``, such as DP-Attention with 64 local query heads)
-    use single-pass ``extend`` for ``verify`` and ``decode`` at ``mla_tokens >= 24``. Narrower
-    head partitions (``heads < 32``, such as TP4 with 16 local query heads) switch ``verify`` to
-    ``extend`` at ``mla_tokens >= 128``. Prefill always uses ``extend``; draft stays on ``decode``.
+    Prefill always uses single-pass ``extend`` and draft stays on ``decode``.
+    Wide-head configurations (``heads >= 32``, e.g., DP-Attention 64H or TP2 32H)
+    switch ``decode`` and ``verify`` to ``extend`` once ``mla_tokens * heads >= 1536``
+    (``mla_tokens >= 24`` at 64H, ``mla_tokens >= 48`` at 32H). Narrower head
+    partitions (``heads < 32``, e.g., TP3 24H or TP4 16H) keep ``decode`` on split-KV
+    and switch ``verify`` to ``extend`` once ``mla_tokens >= 128`` and
+    ``mla_tokens * heads >= 1536``.
     """
     if mode == "prefill":
         return "extend"
+    tokens = int(mla_tokens)
+    local_heads = int(heads)
     if mode == "verify":
-        min_tokens = 24 if int(heads) >= 32 else 128
-        return "extend" if int(mla_tokens) >= min_tokens else "decode"
-    if mode == "decode" and int(heads) >= 32 and int(mla_tokens) >= 24:
+        if tokens * local_heads >= 1536 and (local_heads >= 32 or tokens >= 128):
+            return "extend"
+        return "decode"
+    if mode == "decode" and local_heads >= 32 and tokens * local_heads >= 1536:
         return "extend"
     return "decode"
 
 
-def _supports_fused_mxfp8_wo(*, mode, mla_tokens, heads, output_weight, angles, device,
-                             dfly_indexed=False):
+def _supports_fused_mxfp8_wo(*, mla_mode=None, mode=None, mla_tokens, heads, output_weight, angles, device):
     """Return True when SM120/SM121 single-pass extend can fuse inv-RoPE MXFP8 WO into MLA."""
+    if mla_mode is None:
+        if mode is None:
+            raise ValueError("_supports_fused_mxfp8_wo requires mla_mode or mode")
+        mla_mode = _compressed_mla_mode(mode=mode, mla_tokens=mla_tokens, heads=heads)
     return (
-        mode in ("prefill", "verify", "decode")
-        and not dfly_indexed
-        and _compressed_mla_mode(mode=mode, mla_tokens=mla_tokens, heads=heads) == "extend"
+        mla_mode == "extend"
         and mla_tokens > 32
         and heads % 8 == 0
         and angles is not None
@@ -911,9 +918,8 @@ class PreparedAttention:
         mla_mode = _compressed_mla_mode(mode=mode, mla_tokens=mla_tokens, heads=local_heads)
         self.mla_mode = mla_mode
         self.fused_mxfp8_wo = _supports_fused_mxfp8_wo(
-            mode=mode, mla_tokens=mla_tokens, heads=local_heads,
+            mla_mode=mla_mode, mla_tokens=mla_tokens, heads=local_heads,
             output_weight=output_weight, angles=self.angles, device=device,
-            dfly_indexed=self.dfly_indexed,
         )
         attended_mxfp8_bases = None
         if self.fused_mxfp8_wo:
