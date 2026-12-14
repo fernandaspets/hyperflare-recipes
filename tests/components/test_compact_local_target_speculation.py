@@ -378,10 +378,6 @@ def test_triton_compact_kernels_interpret():
     compact_logits[7, 13] = float("nan")  # row 63 col 1 NaN
     compact_logits[8:] = float("nan")
     dense_logits = _expand_logits(compact_logits, sample_indices, sample_limits, width)
-    words = (vocab + 31) // 32
-    packed_grammar = torch.full((batch, width, words), -1, dtype=torch.int32)
-    packed_grammar[0, 1, 0] = 0x55555555
-
     c_scores = torch.zeros((compact_rows, vocab), dtype=torch.float32)
     c_bmax = torch.zeros((compact_rows, blocks), dtype=torch.float32)
     c_max = torch.empty((compact_rows,), dtype=torch.float32)
@@ -390,13 +386,12 @@ def test_triton_compact_kernels_interpret():
     c_topp = torch.empty((compact_rows,), dtype=torch.float32)
     _target_scores_compact_kernel[(compact_rows, blocks)](
         compact_logits, state.histogram, candidates, slots, state.parameters,
-        state.grammar_mask, state.grammar_enabled, c_scores, c_bmax, packed_grammar,
+        state.grammar_mask, state.grammar_enabled, c_scores, c_bmax,
         token_requests, query_start_loc, token_limits,
         state.histogram.stride(0), state.grammar_mask.stride(0), 0, candidates.stride(0),
-        packed_grammar.stride(0), packed_grammar.stride(1),
         CAPACITY=state.capacity, BATCH=batch, WIDTH=width, V=vocab,
         PREFIX_OFFSET=0, MAX_PREFIX=width - 1,
-        HAS_3D_GRAMMAR=False, HAS_PACKED_GRAMMAR=True, HAS_TOKEN_LIMITS=True,
+        HAS_3D_GRAMMAR=False, HAS_TOKEN_LIMITS=True,
         BLOCK=block, BLOCKS=blocks,
     )
     _target_scores_compact_finish[(compact_rows,)](
@@ -406,7 +401,7 @@ def test_triton_compact_kernels_interpret():
         c_max, c_valid, c_topk, c_topp,
         candidates.stride(0), CAPACITY=state.capacity, BATCH=batch,
         WIDTH=width, V=vocab, PREFIX_OFFSET=0, MAX_PREFIX=width - 1,
-        HAS_3D_GRAMMAR=False, GRAMMAR_ROWS=0, HAS_PACKED_GRAMMAR=True,
+        HAS_3D_GRAMMAR=False, GRAMMAR_ROWS=0,
         HAS_TOKEN_LIMITS=True, BLOCKS=blocks, BLOCK_COUNT=block_count,
         RUNNING_STATE=RUNNING,
     )
@@ -419,12 +414,14 @@ def test_triton_compact_kernels_interpret():
     d_topp = torch.empty((batch * width,), dtype=torch.float32)
     _target_scores_kernel[(batch * width, blocks)](
         dense_logits, state.histogram, candidates, slots, state.parameters,
-        state.grammar_mask, state.grammar_enabled, d_scores, d_bmax, packed_grammar,
+        state.grammar_mask, state.grammar_enabled, token_limits, slots,
+        d_scores, d_bmax,
         state.histogram.stride(0), state.grammar_mask.stride(0), 0, candidates.stride(0),
-        packed_grammar.stride(0), packed_grammar.stride(1),
+        batch * width,
         CAPACITY=state.capacity, WIDTH=width, V=vocab,
         PREFIX_OFFSET=0, MAX_PREFIX=width - 1,
-        HAS_3D_GRAMMAR=False, HAS_PACKED_GRAMMAR=True, BLOCK=block, BLOCKS=blocks,
+        HAS_3D_GRAMMAR=False, HAS_TOKEN_LIMITS=True, HAS_SAMPLE_INDICES=False, COL_OFFSET=0,
+        BLOCK=block, BLOCKS=blocks,
     )
     _target_scores_finish[(batch * width,)](
         d_bmax, candidates, slots, generations, live_rows,
@@ -433,7 +430,7 @@ def test_triton_compact_kernels_interpret():
         d_max, d_valid, d_topk, d_topp,
         candidates.stride(0), CAPACITY=state.capacity, BATCH=batch,
         WIDTH=width, V=vocab, PREFIX_OFFSET=0, MAX_PREFIX=width - 1,
-        HAS_3D_GRAMMAR=False, GRAMMAR_ROWS=0, HAS_PACKED_GRAMMAR=True,
+        HAS_3D_GRAMMAR=False, GRAMMAR_ROWS=0,
         HAS_TOKEN_LIMITS=True, BLOCKS=blocks, BLOCK_COUNT=block_count,
         RUNNING_STATE=RUNNING, COL_OFFSET=0, TOTAL_WIDTH=width,
     )
@@ -704,7 +701,7 @@ def test_triton_compact_finish_cross_tile_duplicate_slot_interpret():
         c_max, c_valid, c_topk, c_topp,
         candidates.stride(0), CAPACITY=batch, BATCH=batch,
         WIDTH=width, V=vocab, PREFIX_OFFSET=0, MAX_PREFIX=width - 1,
-        HAS_3D_GRAMMAR=False, GRAMMAR_ROWS=0, HAS_PACKED_GRAMMAR=False,
+        HAS_3D_GRAMMAR=False, GRAMMAR_ROWS=0,
         HAS_TOKEN_LIMITS=True, BLOCKS=blocks, BLOCK_COUNT=block_count,
         RUNNING_STATE=RUNNING,
     )
@@ -718,7 +715,7 @@ def test_triton_compact_finish_cross_tile_duplicate_slot_interpret():
         d_max, d_valid, d_topk, d_topp,
         candidates.stride(0), CAPACITY=batch, BATCH=batch,
         WIDTH=width, V=vocab, PREFIX_OFFSET=0, MAX_PREFIX=width - 1,
-        HAS_3D_GRAMMAR=False, GRAMMAR_ROWS=0, HAS_PACKED_GRAMMAR=False,
+        HAS_3D_GRAMMAR=False, GRAMMAR_ROWS=0,
         HAS_TOKEN_LIMITS=True, BLOCKS=blocks, BLOCK_COUNT=block_count,
         RUNNING_STATE=RUNNING, COL_OFFSET=0, TOTAL_WIDTH=width,
     )

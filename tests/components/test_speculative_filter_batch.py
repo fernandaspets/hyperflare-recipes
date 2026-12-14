@@ -139,3 +139,33 @@ assert int(out[129]) == 0
     env = {**os.environ, "TRITON_INTERPRET": "1"}
     proc = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True)
     assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+
+
+def test_filter_probabilities_falls_back_when_softmax_out_unavailable(monkeypatch):
+    """Mirror test_bootstrap_construction's stubbed FlashInfer environment (no softmax_out op)."""
+    from types import SimpleNamespace
+    from flashinfer import sampling as fi_sampling
+    from hyperflare_recipes.components import speculation as spec_mod
+
+    monkeypatch.setattr(
+        fi_sampling,
+        "get_sampling_module",
+        lambda: SimpleNamespace(softmax=lambda workspace, tensor, *a: torch.empty_like(tensor)),
+    )
+    assert spec_mod._supports_flashinfer_softmax_out(torch.device("cpu")) is False
+    if not hasattr(torch.ops.flashinfer, "softmax_out"):
+        assert spec_mod._supports_flashinfer_softmax_out(torch.device("cuda")) is False
+
+    seen = {}
+    op = object.__new__(spec_mod.PreparedSpeculativeDistributions)
+
+    def _fake_run(scratch, logits, filter_fn, *, reuses_scores=False, **kwargs):
+        seen["filter_fn"] = filter_fn
+        seen["reuses_scores"] = reuses_scores
+        return "ok"
+
+    op._run = _fake_run
+    monkeypatch.setattr(spec_mod, "_supports_flashinfer_softmax_out", lambda _dev: False)
+    assert op.run({}, torch.empty((2, 2, 8))) == "ok"
+    assert seen["filter_fn"] is spec_mod.filter_probabilities_out
+    assert seen["reuses_scores"] is False
