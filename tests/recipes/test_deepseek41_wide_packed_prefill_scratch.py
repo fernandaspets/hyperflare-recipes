@@ -774,3 +774,94 @@ def test_decoder_suffix_capacity_and_auxiliary_spec_single_source_of_truth():
         max_block_slots=6,
     )
     assert decoder.decoder_auxiliary_spec(512, dfly) == ((512, 4, 2048), torch.int32)
+
+
+def test_packed_suffix_runtime_routes_sub_dma_256_to_collective_and_keeps_512_1024_on_dma(monkeypatch):
+    from b12x.comm import pcie
+    from hyperflare_recipes.recipes.deepseek41 import bootstrap as ds_bootstrap
+
+    class _FakeDma:
+        pass
+
+    monkeypatch.setattr(pcie, "DmaAllReduce", _FakeDma)
+    dma = _FakeDma()
+    roce_like = object()
+
+    # Under PCIe DmaAllReduce on TP4/TP2/TP8:
+    # (2, 1024, 2048) has a 256-row suffix (< 512 DMA cutoff) -> route to collective.
+    # (4, 512, 2048) (512 rows) and (8, 256, 2048) (1024 rows) qualify for DMA -> stay on DMA.
+    # (4, 128, 512) has no suffix packing (suffix_cap == 0) -> False.
+    for world in (2, 4, 8):
+        assert ds_bootstrap._packed_suffix_uses_collective(
+            use_packed_prefill_collective=True,
+            decoder_start=20,
+            batch_rows=2,
+            req_tokens=1024,
+            packed_tokens=2048,
+            prefill_collective=dma,
+            world_size=world,
+            stream_overlap=True,
+        ) is True
+        assert ds_bootstrap._packed_suffix_uses_collective(
+            use_packed_prefill_collective=True,
+            decoder_start=20,
+            batch_rows=4,
+            req_tokens=512,
+            packed_tokens=2048,
+            prefill_collective=dma,
+            world_size=world,
+            stream_overlap=True,
+        ) is False
+        assert ds_bootstrap._packed_suffix_uses_collective(
+            use_packed_prefill_collective=True,
+            decoder_start=20,
+            batch_rows=8,
+            req_tokens=256,
+            packed_tokens=2048,
+            prefill_collective=dma,
+            world_size=world,
+            stream_overlap=True,
+        ) is False
+        assert ds_bootstrap._packed_suffix_uses_collective(
+            use_packed_prefill_collective=True,
+            decoder_start=20,
+            batch_rows=4,
+            req_tokens=128,
+            packed_tokens=512,
+            prefill_collective=dma,
+            world_size=world,
+            stream_overlap=True,
+        ) is False
+
+    # Non-DMA prefill collective (e.g. RoCE) routes all packed suffixes to collective when active,
+    # and disabled prefill_collective or decoder_start=None returns False.
+    assert ds_bootstrap._packed_suffix_uses_collective(
+        use_packed_prefill_collective=True,
+        decoder_start=20,
+        batch_rows=4,
+        req_tokens=512,
+        packed_tokens=2048,
+        prefill_collective=roce_like,
+        world_size=4,
+        stream_overlap=True,
+    ) is True
+    assert ds_bootstrap._packed_suffix_uses_collective(
+        use_packed_prefill_collective=False,
+        decoder_start=20,
+        batch_rows=2,
+        req_tokens=1024,
+        packed_tokens=2048,
+        prefill_collective=dma,
+        world_size=4,
+        stream_overlap=True,
+    ) is False
+    assert ds_bootstrap._packed_suffix_uses_collective(
+        use_packed_prefill_collective=True,
+        decoder_start=None,
+        batch_rows=2,
+        req_tokens=1024,
+        packed_tokens=2048,
+        prefill_collective=dma,
+        world_size=4,
+        stream_overlap=True,
+    ) is False

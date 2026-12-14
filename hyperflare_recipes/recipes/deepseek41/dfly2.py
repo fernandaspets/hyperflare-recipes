@@ -229,7 +229,7 @@ class PreparedDFly2Context:
             else:
                 kept = counts.long().clamp(0, 128)
                 out_ends = kept.cumsum(0)
-                last = (out_ends - 1).clamp(0, auxiliary.shape[0] - 1)
+                last = torch.where(kept > 0, (out_ends - 1).clamp(0, auxiliary.shape[0] - 1), 0)
         else:
             last = (m.query_start_loc[:-1] + counts - 1).long().clamp(0, auxiliary.shape[0] - 1)
         active = counts > 0

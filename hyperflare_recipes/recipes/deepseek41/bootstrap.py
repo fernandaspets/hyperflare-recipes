@@ -334,7 +334,7 @@ class PreparationConfig(BasePreparationConfig):
 
     @property
     def wide_packed_prefill(self) -> bool:
-        return bool(getattr(self.parameters, "wide_packed_prefill", False))
+        return self.parameters.wide_packed_prefill
 
     @property
     def packed_prefill_shapes(self) -> tuple[tuple[int, int, int], ...]:
@@ -693,6 +693,31 @@ def _prefill_uses_dma(capacity: int, world: int, *, stream_overlap: bool) -> boo
         if ((capacity // 2) * 5120) % align != 0:
             return False
     return True
+
+
+def _packed_suffix_uses_collective(
+    *,
+    use_packed_prefill_collective: bool,
+    decoder_start: int | None,
+    batch_rows: int,
+    req_tokens: int,
+    packed_tokens: int,
+    prefill_collective,
+    world_size: int,
+    stream_overlap: bool,
+) -> bool:
+    """Route sub-DMA wide packed decoder suffixes (e.g. 256 rows on (2, 1024, 2048)) onto collective."""
+    if not use_packed_prefill_collective or decoder_start is None:
+        return False
+    suffix_cap = decoder_suffix_capacity(batch_rows, req_tokens, packed_tokens)
+    if suffix_cap <= 0:
+        return False
+    from b12x.comm import pcie
+
+    return (
+        not isinstance(prefill_collective, pcie.DmaAllReduce)
+        or not _prefill_uses_dma(suffix_cap, world_size, stream_overlap=stream_overlap)
+    )
 
 
 def _prefill_dma_tokens(config) -> int:
@@ -2084,12 +2109,22 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                         or _prefill_uses_dma(packed_tokens, shard.world_size, stream_overlap=config.stream_overlap)
                     )
                 )
+                use_packed_suffix_collective = _packed_suffix_uses_collective(
+                    use_packed_prefill_collective=use_packed_prefill_collective,
+                    decoder_start=weights.config.decoder_start,
+                    batch_rows=batch_rows,
+                    req_tokens=req_tokens,
+                    packed_tokens=packed_tokens,
+                    prefill_collective=prefill_collective,
+                    world_size=shard.world_size,
+                    stream_overlap=config.stream_overlap,
+                )
                 decoder = decoder_factory(
                     mode_weights, tables, scratch[name], metadata[name], pool,
                     mode="prefill",
                     scoring=None,
                     runtime=prefill_collective if use_packed_prefill_collective else collective,
-                    suffix_runtime=None,
+                    suffix_runtime=collective if use_packed_suffix_collective else None,
                     vocabulary_runtime=vocabulary_collective,
                     coordinator=coordinator, session=session, name=name, workspace=arena,
                     encoder_only=False,
