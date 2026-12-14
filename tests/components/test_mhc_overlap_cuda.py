@@ -366,20 +366,26 @@ def test_split_lagged_mhc_eager_and_compiled_match_reference(monkeypatch, tokens
 @torch.no_grad()
 def test_split_lagged_mhc_inline_mxfp8_mma_parity_and_tail_pad_cuda(tokens):
     """Verify inline a_scale_mma parity (incl. neutral 127 tail padding from 0xFF poison), sibling runner separation, compile, and CUDAGraph replay."""
-    from b12x.norm.mhc import compile_cluster_post_y_norm
+    from b12x.norm.mhc import _split_lagged, compile_cluster_post_y_norm
     from b12x.preparation import PreparationSession
     from hyperflare_recipes.components.mhc_overlap import (
         SplitLaggedMHC,
         _compile_supports_emit_mxfp8_mma,
         pack_mxfp8_scale_mma,
+        supports_split_lagged,
     )
 
     _require_sm120()
     if not _compile_supports_emit_mxfp8_mma(compile_cluster_post_y_norm):
         pytest.skip("b12x compile_cluster_post_y_norm does not support emit_mxfp8_mma")
 
-    device = torch.device("cuda:0")
+    device = torch.device("cuda", torch.cuda.current_device())
     hidden = 5120
+    max_tokens = int(getattr(_split_lagged, "SPLIT_LAGGED_MAX_TOKENS", 128))
+    if tokens > max_tokens or not supports_split_lagged(device, tokens, hidden, torch.bfloat16):
+        pytest.skip(
+            f"installed b12x split-lagged mHC does not support tokens={tokens} (max_tokens={max_tokens})"
+        )
     torch.manual_seed(700 + tokens)
 
     x = torch.randn((tokens, hidden), device=device, dtype=torch.bfloat16) * 0.5
@@ -469,10 +475,36 @@ def test_split_lagged_mhc_inline_mxfp8_mma_parity_and_tail_pad_cuda(tokens):
     try:
         with torch.cuda.graph(graph, stream=cap_stream):
             g_out = compiled_fn(gx, gr, gpp, gpc, gpm)
+        for t in g_out:
+            t.zero_()
         with torch.cuda.stream(cap_stream):
             graph.replay()
         torch.cuda.synchronize()
         for a, b in zip(g_out, eager, strict=True):
+            assert torch.equal(a, b)
+
+        # Mutate inputs and replay again to confirm live outputs update and match eager.
+        torch.manual_seed(909 + tokens)
+        nx = torch.randn_like(gx) * 0.5
+        nr = torch.randn_like(gr) * 0.5
+        npp = torch.rand_like(gpp)
+        npc = torch.softmax(torch.randn_like(gpc), dim=-1)
+        npm = torch.softmax(torch.randn_like(gpm), dim=-1)
+        torch.cuda.synchronize()
+        with torch.cuda.stream(cap_stream):
+            gx.copy_(nx)
+            gr.copy_(nr)
+            gpp.copy_(npp)
+            gpc.copy_(npc)
+            gpm.copy_(npm)
+            graph.replay()
+        torch.cuda.synchronize()
+        replayed = tuple(t.clone() for t in g_out)
+        assert not torch.equal(replayed[0], eager[0])
+        assert not torch.equal(replayed[4], eager[4])
+        expected = step(gx, gr, gpp, gpc, gpm)
+        torch.cuda.synchronize()
+        for a, b in zip(replayed, expected, strict=True):
             assert torch.equal(a, b)
     finally:
         graph.reset()
