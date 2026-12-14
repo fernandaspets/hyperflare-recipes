@@ -15,20 +15,36 @@ _MAX_STRIPS = 8
 def _device_l2_bytes(device: torch.device) -> int:
     if device.type != "cuda":
         return 0
-    return int(torch.cuda.get_device_properties(device).L2_cache_size)
+    return int(getattr(torch.cuda.get_device_properties(device), "L2_cache_size", 0) or 0)
 
 
-def _l2_row_strip(rows: int, vocabulary: int, element_size: int, l2_bytes: int) -> int:
-    """Choose rows per strip so active rows stay within one third of device L2 capacity.
+def _l2_row_strip(
+    rows: int,
+    vocabulary: int,
+    element_size: int,
+    l2_bytes: int,
+    *,
+    in_place: bool = True,
+) -> int:
+    """Choose rows per strip so active rows stay L2-resident across all four passes.
 
-    Enforces a minimum strip occupancy floor and caps total strip launches so small-L2
-    devices avoid excessive serialized kernel launches.
+    Targets one third of device L2 per tensor (leaving room for separate output
+    buffers out-of-place within two thirds of L2), enforces a minimum strip
+    occupancy floor, and caps total strip launches to ``_MAX_STRIPS``. If the
+    floored or launch-capped strip would exceed two thirds of device L2, falls
+    back to ``rows`` (a single unstriped 4-launch sweep) rather than multiplying
+    launches without L2 residency.
     """
     if rows <= 1 or vocabulary <= 0 or element_size <= 0 or l2_bytes <= 0:
         return rows
-    target_rows = (l2_bytes // 3) // (vocabulary * element_size)
+    row_bytes = vocabulary * element_size
+    target_rows = (l2_bytes // 3) // row_bytes
     min_for_launch_cap = (rows + _MAX_STRIPS - 1) // _MAX_STRIPS
-    return min(rows, max(_MIN_STRIP_ROWS, min_for_launch_cap, target_rows))
+    strip_rows = min(rows, max(_MIN_STRIP_ROWS, min_for_launch_cap, target_rows))
+    live_factor = 1 if in_place else 2
+    if strip_rows >= rows or strip_rows * row_bytes * live_factor > (2 * l2_bytes) // 3:
+        return rows
+    return strip_rows
 
 
 @triton.jit(do_not_specialize=("row_offset",))
@@ -126,7 +142,9 @@ class PreparedProbabilityNormalization:
             return output
         in_place = probabilities is output
         l2_bytes = self._l2_bytes if probabilities.device == self._device else _device_l2_bytes(probabilities.device)
-        strip_rows = _l2_row_strip(rows_cur, self.vocabulary, probabilities.element_size(), l2_bytes)
+        strip_rows = _l2_row_strip(
+            rows_cur, self.vocabulary, output.element_size(), l2_bytes, in_place=in_place
+        )
         maxima, masses, totals = self.maxima, self.masses, self.totals
         if maxima is None or maxima.shape[0] < strip_rows or maxima.device != probabilities.device:
             maxima = torch.empty((strip_rows, self.blocks), dtype=torch.float32, device=probabilities.device)
