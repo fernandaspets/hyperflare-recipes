@@ -102,8 +102,68 @@ assert int(out[70]) == 2
 assert int(out[2]) == 1
 assert int(out[12]) == 1
 assert int(out[64]) == 0
+
+# 3. Verify causal_prefix capacity lift (>64) and tiled markov/speculation duplicate checks.
+from hyperflare_recipes.components import causal_prefix as cp_mod
+from hyperflare_recipes.components.markov_sampling import _row_live
+from hyperflare_recipes.components.speculation import _target_scores_finish
+
+assert cp_mod.MAX_CAUSAL_PREFIX_CAPACITY == 512
+b_cp, d_cp, cap_cp = 128, 3, 256
+conf_cp = torch.full((b_cp, d_cp), 0.9, dtype=torch.float32)
+slots_cp = torch.arange(b_cp, dtype=torch.int64)
+sub_cp = torch.ones((b_cp,), dtype=torch.bool)
+src_ok = torch.ones((b_cp,), dtype=torch.bool)
+limits_cp = torch.full((b_cp,), d_cp + 1, dtype=torch.int32)
+out_len = torch.zeros((b_cp,), dtype=torch.int32)
+out_val = torch.zeros((b_cp,), dtype=torch.bool)
+cp_mod._allocate[(1,)](
+    conf_cp, slots_cp, sub_cp, src_ok, limits_cp, out_len, out_val,
+    conf_cp.stride(0), conf_cp.stride(1),
+    B=b_cp, D=d_cp, P=b_cp * 2, CAPACITY=cap_cp, BLOCK=b_cp,
+)
+assert bool(out_val.all()) and int(out_len.sum()) == b_cp * 2
+slots_cp[120] = 3  # duplicate across >64 batch
+cp_mod._allocate[(1,)](
+    conf_cp, slots_cp, sub_cp, src_ok, limits_cp, out_len, out_val,
+    conf_cp.stride(0), conf_cp.stride(1),
+    B=b_cp, D=d_cp, P=b_cp * 2, CAPACITY=cap_cp, BLOCK=b_cp,
+)
+assert not bool(out_val.any()) and int(out_len.sum()) == 0
+
+@triton.jit
+def _probe_markov_live(Slots, Generations, LiveRows, Generation, Status, Out,
+                       CAPACITY: tl.constexpr, BATCH: tl.constexpr, RUNNING: tl.constexpr):
+    row = tl.program_id(0)
+    tl.store(Out + row, _row_live(Slots, Generations, LiveRows, Generation, Status, row, CAPACITY, BATCH, RUNNING).to(tl.int32))
+
+status = torch.full((capacity,), 1, dtype=torch.int32)
+out_m = torch.empty(batch_size, dtype=torch.int32)
+_probe_markov_live[(batch_size,)](slots, req_gen, live_rows, generation, status, out_m, CAPACITY=capacity, BATCH=batch_size, RUNNING=1)
+assert int(out_m[5]) == 0 and int(out_m[70]) == 0 and int(out_m[12]) == 1 and int(out_m[129]) == 0
+
+block_max = torch.zeros((batch_size, 1), dtype=torch.float32)
+cands = torch.zeros((batch_size, 1), dtype=torch.int64)
+top_k = torch.full((capacity,), 16, dtype=torch.int32)
+params = torch.zeros((capacity, 6), dtype=torch.float32)
+params[:, 1] = 1.0
+gram_en = torch.zeros((capacity,), dtype=torch.int32)
+max_out = torch.empty((batch_size,), dtype=torch.float32)
+valid_out = torch.empty((batch_size,), dtype=torch.bool)
+pk_out = torch.empty((batch_size,), dtype=torch.int32)
+pp_out = torch.empty((batch_size,), dtype=torch.float32)
+_target_scores_finish[(batch_size,)](
+    block_max, cands, slots, req_gen, live_rows,
+    generation, status, top_k, params, gram_en, slots, slots,
+    max_out, valid_out, pk_out, pp_out, cands.stride(0),
+    CAPACITY=capacity, BATCH=batch_size, WIDTH=1, V=64, PREFIX_OFFSET=0,
+    MAX_PREFIX=0, HAS_3D_GRAMMAR=False, GRAMMAR_ROWS=0,
+    HAS_PACKED_GRAMMAR=False, HAS_TOKEN_LIMITS=False,
+    BLOCKS=1, BLOCK_COUNT=16, RUNNING_STATE=1,
+)
+assert not bool(valid_out[5]) and not bool(valid_out[70]) and bool(valid_out[12]) and not bool(valid_out[129])
 """
-    env = {**os.environ, "TRITON_INTERPRET": "1"}
+    env = {**os.environ, "TRITON_INTERPRET": "1", "PYTHONPATH": "."}
     proc = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True)
     assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
 

@@ -153,10 +153,24 @@ def _target_scores_finish(
     maximum = tl.where(has_nan != 0, float("nan"), tl.max(maxima, 0))
     live_rows = tl.load(LiveRows)
     selected, slot, safe = _selected_row(Slots, Generations, Generation, live_rows, row, CAPACITY, BATCH)
-    sharing = 0
-    for other in tl.static_range(BATCH):
-        other_selected, other_slot, _ = _selected_row(Slots, Generations, Generation, live_rows, other, CAPACITY, BATCH)
-        sharing += (other_selected & (other_slot == slot)).to(tl.int32)
+    sharing = tl.full((), 0, tl.int32)
+    tile = tl.arange(0, 64)
+    for base in range(0, BATCH, 64):
+        other = base + tile
+        in_b = other < BATCH
+        other_slot = tl.load(Slots + other, mask=in_b, other=-1).to(tl.int64)
+        other_safe = tl.minimum(tl.maximum(other_slot, 0), CAPACITY - 1)
+        other_sel = (
+            in_b
+            & (other < live_rows)
+            & (live_rows >= 0)
+            & (live_rows <= BATCH)
+            & (other_slot >= 0)
+            & (other_slot < CAPACITY)
+        )
+        other_gen = tl.load(Generation + other_safe, mask=in_b, other=0)
+        other_req_gen = tl.load(Generations + other, mask=in_b, other=1)
+        sharing += tl.sum((other_sel & (other_gen == other_req_gen) & (other_slot == slot)).to(tl.int32), axis=0)
     live = selected & (sharing <= 1) & (tl.load(Status + safe) == RUNNING_STATE)
     prefix_valid = True
     for idx in tl.static_range(MAX_PREFIX):
