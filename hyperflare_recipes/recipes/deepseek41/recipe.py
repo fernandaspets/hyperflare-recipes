@@ -836,6 +836,8 @@ class DeepSeek41Parameters(RecipeParameters):
                         if spec_enabled else 24
                     ),
                     vocabulary_parallel_sampling=narrow_vp,
+                    speculative_schedule=self.speculative_schedule,
+                    split_speculative_drafts=self.split_speculative_drafts,
                 )
                 narrow_bytes = narrow_weight_bytes + narrow_coll_bytes
             weights_bytes += replicated + ep_buffers + narrow_bytes

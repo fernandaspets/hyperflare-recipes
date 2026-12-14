@@ -162,9 +162,15 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
     (plus matching `narrow-` graphs when `--dp-ep-narrow-max-fleet-concurrency`
     is positive). `--split-speculative-drafts N` (default `0`) preserves the
     configured depth at zero; positive values require `split` or `both`, set
-    split `W=N+1` and `D=N`, omit split verifiers with `P > B*W`, and size split
-    storage and grammar buffers to the selected geometry. Fused graphs under
-    `both` retain the configured full depth. Wide and narrow catalogs each
+    split `W=N+1` and `D=N`, omit split verifiers with `P > B*W` (back-filling
+    `(B, B*W)` when filtering would drop a batch bucket), and size split
+    storage, grammar buffers, and (under `split`) target-side decode/verify
+    buffers to the selected geometry. Because `PreparedDraft` executes the full
+    `B * draft_tokens` 3-layer DSpark backbone and slices outputs via
+    `logit_slice`, draft-side compute savings apply to head projection and
+    Markov sampling (plus target verification), not the draft backbone. Fused
+    graphs under `both` retain the configured full depth. Wide and narrow
+    catalogs each
     allocate their own zero-initialized
     `SplitProposalStorage` (declared in `export_zero_ranges` so the exporter
     omits disposable bridge tensors from the serialized core image and zeroes

@@ -296,6 +296,27 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.split_speculative_drafts
 
     @property
+    def resolved_split_drafts(self) -> int:
+        """Resolved draft depth for split speculative graphs, or 0 when speculation is disabled."""
+        if not self.draft_tokens:
+            return 0
+        return self.split_speculative_drafts or self.draft_tokens
+
+    @property
+    def emitted_packed_speculative_shapes(self) -> tuple[tuple[int, int], ...]:
+        """Packed speculative `(batch, packed_tokens)` shapes emitted on the wide catalog."""
+        if self.speculative_schedule == "split" and self.split_speculative_drafts:
+            return _split_packed_shapes(self.packed_speculative_shapes, self.split_speculative_drafts)
+        return self.packed_speculative_shapes
+
+    @property
+    def emitted_narrow_packed_speculative_shapes(self) -> tuple[tuple[int, int], ...]:
+        """Packed speculative `(batch, packed_tokens)` shapes emitted on the narrow catalog."""
+        if self.speculative_schedule == "split" and self.split_speculative_drafts:
+            return _split_packed_shapes(self.narrow_packed_speculative_shapes, self.split_speculative_drafts)
+        return self.narrow_packed_speculative_shapes
+
+    @property
     def exported_speculative_widths(self) -> tuple[int, ...]:
         widths = tuple(self.speculative_widths)
         if not self.dspark or not self.split_speculative_drafts:
@@ -621,7 +642,7 @@ class PreparationConfig(BasePreparationConfig):
     def decode_tokens(self):
         return max(
             self.request_capacity,
-            max((tokens for _, tokens in self.packed_speculative_shapes), default=0),
+            max((tokens for _, tokens in self.emitted_packed_speculative_shapes), default=0),
         )
 
     @property
@@ -661,7 +682,7 @@ class PreparationConfig(BasePreparationConfig):
 
     @property
     def completion_token_capacity(self):
-        return max(self.speculative_widths) if self.dspark else 1
+        return max(self.exported_speculative_widths) if self.dspark else 1
 
     @property
     def narrow_sizing(self) -> NarrowCatalogSizing | None:
@@ -678,6 +699,8 @@ class PreparationConfig(BasePreparationConfig):
             draft_block_size=self.draft_block_size,
             token_capacity=self.speculative_token_capacity,
             graph_budget=self.speculative_graph_budget,
+            speculative_schedule=self.speculative_schedule,
+            split_speculative_drafts=self.split_speculative_drafts,
         )
 
     @property
@@ -876,6 +899,47 @@ def _validate_shared_packed_grammar_buffers(
         )
 
 
+def _resolve_split_drafts(config) -> int:
+    resolved = getattr(config, "resolved_split_drafts", None)
+    if resolved is not None:
+        return int(resolved)
+    return int(getattr(config, "split_speculative_drafts", 0) or config.draft_tokens)
+
+
+def _speculative_memory_report(
+    config,
+    *,
+    wide_packed_graph_count: int,
+    narrow_graphs: int | None = None,
+) -> dict:
+    """Build consistent `memory_report` speculative catalog entries matching emitted graphs."""
+    schedule = config.speculative_schedule
+    split_drafts = config.split_speculative_drafts
+    report: dict = {
+        "speculative_shapes": config.speculative_shapes,
+        "packed_speculative_shapes": config.emitted_packed_speculative_shapes,
+        "speculative_graph_budget": config.speculative_graph_budget,
+        "packed_speculative_graphs": wide_packed_graph_count,
+    }
+    if schedule == "both":
+        report["split_packed_speculative_shapes"] = _split_packed_shapes(
+            config.packed_speculative_shapes, split_drafts
+        )
+    if config.dp_ep_narrow_enabled:
+        report.update(
+            narrow_graphs=narrow_graphs,
+            narrow_prefill_capacities=config.narrow_prefill_capacities,
+            narrow_packed_prefill_shapes=config.narrow_packed_prefill_shapes,
+            narrow_speculative_shapes=config.narrow_speculative_shapes,
+            narrow_packed_speculative_shapes=config.emitted_narrow_packed_speculative_shapes,
+        )
+        if schedule == "both":
+            report["narrow_split_packed_speculative_shapes"] = _split_packed_shapes(
+                config.narrow_packed_speculative_shapes, split_drafts
+            )
+    return report
+
+
 def _allocate_shared_split_buffers(
     config,
     *,
@@ -898,7 +962,7 @@ def _allocate_shared_split_buffers(
         state.prefix_limits = torch.zeros(slots, dtype=torch.int32, device=device)
         buffers["speculative_prefix_limits"] = state.prefix_limits
     schedule = getattr(config, "speculative_schedule", "fused")
-    split_drafts = getattr(config, "split_speculative_drafts", 0) or config.draft_tokens
+    split_drafts = _resolve_split_drafts(config)
     if schedule in ("split", "both") and getattr(config, "packed_grammar_mask", False):
         split_packed = _split_packed_shapes(
             all_packed, getattr(config, "split_speculative_drafts", 0),
@@ -952,7 +1016,7 @@ def _prepare_speculation_catalog(
 
     schedule = getattr(config, "speculative_schedule", "fused")
     split_draft_tokens = getattr(config, "split_speculative_drafts", 0)
-    split_drafts = split_draft_tokens or config.draft_tokens
+    split_drafts = _resolve_split_drafts(config)
     packed_grammar_mask = getattr(config, "packed_grammar_mask", False)
     raw_width1 = config.speculative_shapes if speculative_shapes is None else speculative_shapes
     raw_packed = config.packed_speculative_shapes if packed_speculative_shapes is None else packed_speculative_shapes
@@ -2485,7 +2549,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         if snapshots < 1:
             raise ValueError("snapshot budget must hold a complete DeepSeek continuation")
         slots, blocks = config.request_capacity, config.context // PAGE_TOKENS
-        execution_rows = slots * (max(config.speculative_widths) if config.dspark else 1)
+        target_max_width = max(config.exported_speculative_widths) if config.dspark else 1
+        execution_rows = slots * target_max_width
         state_rows = snapshots + execution_rows
         pages = (config.prefill_chunk_size + PAGE_TOKENS - 1) // PAGE_TOKENS + 2 * slots
         if config.kv_pages is not None:
@@ -2507,7 +2572,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         commands = StateCommands.allocate(device, capacity=slots)
         completion = CompletionOutputs.allocate((2, slots, VECTOR_TOKENS_FIELD + config.completion_token_capacity), device=device)
         verification_samples = (
-            slots * max(config.speculative_widths)
+            slots * target_max_width
             if config.packed_verification else config.decode_tokens
         )
         collective, prefill_collective, vocabulary_collective, result_collective, draft_vocabulary_collective = _collective_runtimes(
@@ -2623,7 +2688,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             default=0,
         )
         narrow_verification_samples = (
-            config.narrow_max_batch * max(config.speculative_widths)
+            config.narrow_sizing.verification_samples
             if config.dp_ep_narrow_enabled else 0
         )
         narrow_peer_before = _peer_storage_owned_bytes(core_storage.peer_storage)
@@ -3241,18 +3306,17 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         server_config.update(speculative_widths=exported_widths,
             speculative_token_capacity=config.exported_speculative_token_capacity,
             speculative_fixed_width=config.speculative_fixed_width)
-        memory.update(speculative_shapes=config.speculative_shapes,
-            packed_speculative_shapes=config.packed_speculative_shapes,
-            speculative_graph_budget=config.speculative_graph_budget,
-            packed_speculative_graphs=len(config.packed_speculative_shapes))
-        if config.dp_ep_narrow_enabled:
-            memory.update(
-                narrow_graphs=sum(1 for name in graphs if name.startswith("narrow-")),
-                narrow_prefill_capacities=config.narrow_prefill_capacities,
-                narrow_packed_prefill_shapes=config.narrow_packed_prefill_shapes,
-                narrow_speculative_shapes=config.narrow_speculative_shapes,
-                narrow_packed_speculative_shapes=config.narrow_packed_speculative_shapes,
+        memory.update(
+            _speculative_memory_report(
+                config,
+                wide_packed_graph_count=wide_packed_graph_count,
+                narrow_graphs=(
+                    sum(1 for name in graphs if name.startswith("narrow-"))
+                    if config.dp_ep_narrow_enabled
+                    else None
+                ),
             )
+        )
     split_device_resources = split_buffers.device_resources
     disposable = [tables.buffers(), *split_device_resources]
     if repack_scratch is not None:

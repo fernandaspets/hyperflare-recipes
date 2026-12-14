@@ -381,11 +381,12 @@ def test_split_speculative_schedule_emits_paired_proposal_and_verify_graphs(regi
 
 
 @pytest.mark.parametrize("schedule", ["split", "both"])
-@pytest.mark.parametrize("split_drafts", [0, 3, 7])
+@pytest.mark.parametrize("split_drafts", [0, 1, 3, 7])
 def test_uniform_split_depth_preserves_fused_geometry_and_filters_split_shapes(
     register_catalog, schedule, split_drafts,
 ):
     from hyperflare_recipes.recipes.deepseek41.bootstrap import _speculative_packed_graph_count
+    from hyperflare_recipes.recipes.deepseek41.config import _split_packed_shapes
     from hyperflare_recipes.recipes.deepseek41.recipe import RECIPE
 
     params = replace(
@@ -395,13 +396,11 @@ def test_uniform_split_depth_preserves_fused_geometry_and_filters_split_shapes(
     )
     config = PreparationConfig(parameters=params)
     assert config.draft_tokens == 7 and max(config.speculative_widths) == 8
+    assert config.resolved_split_drafts == (split_drafts or 7)
     records, _, storage, constructed, hosts = register_catalog(config)
-    depth = split_drafts or config.draft_tokens
+    depth = config.resolved_split_drafts
     width = depth + 1
-    legal = tuple(
-        shape for shape in config.packed_speculative_shapes
-        if not split_drafts or shape[1] <= shape[0] * width
-    )
+    legal = _split_packed_shapes(config.packed_speculative_shapes, split_drafts)
     legal_batches = {batch for batch, _ in legal}
     assert (storage.max_width, storage.max_batch) == (width, max(legal_batches))
     assert hosts == [("proposal_confidence", (2, config.request_capacity, 7), torch.float32)]
@@ -418,15 +417,24 @@ def test_uniform_split_depth_preserves_fused_geometry_and_filters_split_shapes(
     }
     for name, forward, signature in proposals:
         assert (signature.token_capacity, signature.draft_tokens) == (width, depth)
+        assert signature.token_capacity in config.exported_speculative_widths
+        assert signature.packed_token_capacity <= config.exported_speculative_token_capacity
         assert signature.confidence_width == depth
         assert forward.source.width == width
         assert forward.source.name == f"proposal{signature.batch_capacity}x{width}"
     for name, forward, signature in verifiers:
         assert (signature.token_capacity, signature.draft_tokens) == (width, depth)
+        assert signature.token_capacity in config.exported_speculative_widths
+        assert signature.packed_token_capacity <= config.exported_speculative_token_capacity
         assert signature.confidence_width == 0
         assert forward.proposal_width == width
         assert forward.target.options["reported_verification_width"] == width
-        assert forward.target.width == min(depth, signature.packed_token_capacity - 1) + 1
+        expected_target_width = (
+            width
+            if (schedule == "split" and signature.batch_capacity > 1)
+            else min(depth, signature.packed_token_capacity - 1) + 1
+        )
+        assert forward.target.width == expected_target_width
         assert forward.target.options["target_token_capacity"] == signature.packed_token_capacity
 
     expected_count = len(legal_batches) + len(legal) + (len(config.packed_speculative_shapes) if schedule == "both" else 0)
@@ -562,11 +570,12 @@ def test_packed_grammar_mask_publishes_drafts_and_binds_only_split_verifiers(reg
             assert forward.target.options.get("packed_grammar_mask") is None
 
 
-@pytest.mark.parametrize("split_drafts", [0, 3])
+@pytest.mark.parametrize("split_drafts", [0, 1, 3])
 def test_dual_catalog_dp_ep_shares_packed_grammar_buffers_with_disjoint_split_storage(
     monkeypatch, register_catalog, split_drafts,
 ):
     from hyperflare_recipes.recipes.deepseek41.bootstrap import _speculative_packed_graph_count
+    from hyperflare_recipes.recipes.deepseek41.config import _split_packed_shapes
     from hyperflare_recipes.recipes.deepseek41.recipe import RECIPE, DeepSeek41Parameters
 
     monkeypatch.setattr(DeepSeek41Parameters, "_pcie_ep_all_to_all_available", staticmethod(lambda: True))
@@ -582,16 +591,14 @@ def test_dual_catalog_dp_ep_shares_packed_grammar_buffers_with_disjoint_split_st
     )
     config = PreparationConfig(parameters=params, devices=(0, 1, 2, 3))
     records, buffers, split_storage, split_hosts, _, hosts = register_catalog(config, dual=True)
-    depth = split_drafts or config.draft_tokens
+    depth = config.resolved_split_drafts
     width = depth + 1
-    wide_legal = tuple(
-        shape for shape in config.packed_speculative_shapes
-        if not split_drafts or shape[1] <= shape[0] * width
-    )
-    narrow_legal = tuple(
-        shape for shape in config.narrow_packed_speculative_shapes
-        if not split_drafts or shape[1] <= shape[0] * width
-    )
+    wide_legal = _split_packed_shapes(config.packed_speculative_shapes, split_drafts)
+    narrow_legal = _split_packed_shapes(config.narrow_packed_speculative_shapes, split_drafts)
+    assert config.emitted_packed_speculative_shapes == wide_legal
+    assert config.emitted_narrow_packed_speculative_shapes == narrow_legal
+    if split_drafts == 1:
+        assert (4, 8) in narrow_legal and (6, 12) in narrow_legal
     wide_max_batch = max(batch for batch, _ in wide_legal)
     narrow_max_batch = max(batch for batch, _ in narrow_legal)
     shared_max_batch = max(wide_max_batch, narrow_max_batch)
@@ -620,6 +627,13 @@ def test_dual_catalog_dp_ep_shares_packed_grammar_buffers_with_disjoint_split_st
     assert len(narrow_split) == _speculative_packed_graph_count(
         config.narrow_packed_speculative_shapes, "split", narrow_legal,
     )
+    if split_drafts == 1:
+        narrow_names = {n for n, _, _ in narrow_split}
+        assert "narrow-packed-verify4x2-drafts1-tokens8" in narrow_names
+        assert "narrow-packed-verify6x2-drafts1-tokens12" in narrow_names
+    for _, _, sig in (*wide_split, *narrow_split):
+        assert sig.token_capacity in config.exported_speculative_widths
+        assert sig.packed_token_capacity <= config.exported_speculative_token_capacity
     drafts = buffers["packed_grammar_drafts"]
     for group, expected_storage in ((wide_split, wide_storage), (narrow_split, narrow_storage)):
         for name, forward, sig in group:
@@ -981,26 +995,47 @@ def test_adjust_weights_bytes_accounts_for_split_storage_and_packed_grammar_mask
         == expected_wide.nbytes + expected_narrow_w4.nbytes + expected_dp_mask
     )
 
-    dp_shallow = replace(dp_split, split_speculative_drafts=3)
-    shallow_wide = tuple(
-        (batch, packed) for batch, packed in dp_cfg.packed_speculative_shapes
-        if packed <= batch * 4
+    from hyperflare_recipes.recipes.deepseek41.config import (
+        _split_packed_shapes,
+        dp_ep_narrow_collective_bytes,
     )
-    shallow_narrow = tuple(
-        (batch, packed) for batch, packed in dp_cfg.narrow_packed_speculative_shapes
-        if packed <= batch * 4
-    )
-    shallow_wide_b = max(batch for batch, _ in shallow_wide)
-    shallow_narrow_b = max(batch for batch, _ in shallow_narrow)
-    expected_shallow_wide = SplitProposalStorage.allocate(shallow_wide_b, 4, 129280, device="cpu")
-    expected_shallow_narrow = SplitProposalStorage.allocate(
-        shallow_narrow_b, 4, 32320, device="cpu", mass_blocks=127,
-    )
-    expected_shallow_mask = max(shallow_wide_b, shallow_narrow_b) * 4 * 4040 * 4
-    assert (
-        dp_shallow.adjust_weights_bytes(seed_bytes, ctx4) - dp_fused.adjust_weights_bytes(seed_bytes, ctx4)
-        == expected_shallow_wide.nbytes + expected_shallow_narrow.nbytes + expected_shallow_mask
-    )
+
+    for split_d in (1, 3):
+        width_d = split_d + 1
+        dp_shallow = replace(dp_split, split_speculative_drafts=split_d)
+        shallow_wide = _split_packed_shapes(dp_cfg.packed_speculative_shapes, split_d)
+        shallow_narrow = _split_packed_shapes(dp_cfg.narrow_packed_speculative_shapes, split_d)
+        if split_d == 1:
+            assert (4, 8) in shallow_narrow and (6, 12) in shallow_narrow
+        shallow_wide_b = max(batch for batch, _ in shallow_wide)
+        shallow_narrow_b = max(batch for batch, _ in shallow_narrow)
+        expected_shallow_wide = SplitProposalStorage.allocate(shallow_wide_b, width_d, 129280, device="cpu")
+        expected_shallow_narrow = SplitProposalStorage.allocate(
+            shallow_narrow_b, width_d, 32320, device="cpu", mass_blocks=127,
+        )
+        expected_shallow_mask = max(shallow_wide_b, shallow_narrow_b) * width_d * 4040 * 4
+        coll_common = dict(
+            max_fleet_concurrency=32,
+            prefill_chunk=dp_fused.prefill_chunk,
+            packed_prefill=dp_fused.packed_prefill,
+            speculation=True,
+            widths=dp_fused.speculation.widths,
+            draft_tokens=dp_fused.speculation.draft_tokens,
+            token_capacity=dp_fused.speculation.effective_token_capacity(64),
+            graph_budget=dp_fused.speculation.effective_graph_budget(64),
+            vocabulary_parallel_sampling=True,
+        )
+        narrow_coll_delta = (
+            dp_ep_narrow_collective_bytes(
+                4, **coll_common, speculative_schedule="split", split_speculative_drafts=split_d,
+            )
+            - dp_ep_narrow_collective_bytes(4, **coll_common)
+        )
+        assert narrow_coll_delta <= 0
+        assert (
+            dp_shallow.adjust_weights_bytes(seed_bytes, ctx4) - dp_fused.adjust_weights_bytes(seed_bytes, ctx4)
+            == narrow_coll_delta + expected_shallow_wide.nbytes + expected_shallow_narrow.nbytes + expected_shallow_mask
+        )
 
     # Dual-catalog DP-EP W=8 uses full-vocab narrow storage (no tile_masses).
     ctx8 = ParameterContext(world_size=8, gpus=(SimpleNamespace(capability=(12, 0)),) * 8)
@@ -1173,3 +1208,80 @@ def test_split_packed_shapes_preserves_narrow_batch_4_and_6_at_drafts_1():
     assert 6 in plan.split_proposal_batches
     assert (4, 8) in plan.split_packed
     assert (6, 12) in plan.split_packed
+
+
+def test_shallow_split_trims_target_sizing_and_memory_report_while_preserving_draft_backbone(monkeypatch):
+    from hyperflare_recipes.recipes.deepseek41.bootstrap import (
+        _speculative_memory_report,
+        _speculative_packed_graph_count,
+    )
+    from hyperflare_recipes.recipes.deepseek41.recipe import DeepSeek41Parameters, SpeculationParameters
+
+    monkeypatch.setattr(DeepSeek41Parameters, "_pcie_ep_all_to_all_available", staticmethod(lambda: True))
+    base = DeepSeek41Parameters(
+        dp_ep=True,
+        max_concurrency_per_rank=64,
+        dp_ep_narrow_max_fleet_concurrency=32,
+        speculation=SpeculationParameters(
+            draft_tokens=7,
+            max_draft_tokens=7,
+            token_capacity=512,
+            packed_verification=True,
+            draft_prefix_selection="gpu",
+            graph_budget=64,
+        ),
+    )
+    fused_cfg = PreparationConfig(parameters=base, devices=(0, 1, 2, 3))
+    split3_cfg = PreparationConfig(
+        parameters=replace(base, speculative_schedule="split", split_speculative_drafts=3),
+        devices=(0, 1, 2, 3),
+    )
+    split5_cfg = PreparationConfig(
+        parameters=replace(base, speculative_schedule="split", split_speculative_drafts=5),
+        devices=(0, 1, 2, 3),
+    )
+    both3_cfg = PreparationConfig(
+        parameters=replace(base, speculative_schedule="both", split_speculative_drafts=3),
+        devices=(0, 1, 2, 3),
+    )
+
+    # Target-side decode_tokens, pcie_all_reduce_tokens, completion_token_capacity, and narrow_sizing
+    # trim under split while draft_block_size stays at full draft_tokens=7 for PreparedDraft backbone.
+    assert fused_cfg.decode_tokens == 512
+    assert split3_cfg.decode_tokens == 256
+    assert split5_cfg.decode_tokens == 384
+    assert both3_cfg.decode_tokens == 512
+    assert split3_cfg.pcie_all_reduce_tokens == 5 * 256
+    assert split5_cfg.pcie_all_reduce_tokens == 5 * 384
+    assert split3_cfg.completion_token_capacity == 4
+    assert split5_cfg.completion_token_capacity == 6
+    assert both3_cfg.completion_token_capacity == 8
+    assert split3_cfg.draft_block_size == 7 and split5_cfg.draft_block_size == 7
+    assert split3_cfg.narrow_sizing.decode_tokens <= 32 * 4
+    assert split3_cfg.narrow_sizing.verification_samples == 32 * 4
+    assert fused_cfg.narrow_sizing.verification_samples == 32 * 8
+    assert split3_cfg.narrow_sizing.pcie_all_reduce_tokens < fused_cfg.narrow_sizing.pcie_all_reduce_tokens
+
+    # memory_report matches emitted split shapes and wide_packed_graph_count under split and both.
+    split5_wide_count = _speculative_packed_graph_count(
+        split5_cfg.packed_speculative_shapes, "split", split5_cfg.emitted_packed_speculative_shapes,
+    )
+    split5_mem = _speculative_memory_report(
+        split5_cfg, wide_packed_graph_count=split5_wide_count, narrow_graphs=42,
+    )
+    assert split5_mem["packed_speculative_shapes"] == split5_cfg.emitted_packed_speculative_shapes
+    assert max(t for _, t in split5_mem["packed_speculative_shapes"]) <= split5_cfg.exported_speculative_token_capacity
+    assert split5_mem["packed_speculative_graphs"] == split5_wide_count
+    assert split5_mem["narrow_packed_speculative_shapes"] == split5_cfg.emitted_narrow_packed_speculative_shapes
+    assert "split_packed_speculative_shapes" not in split5_mem
+
+    both3_wide_count = _speculative_packed_graph_count(
+        both3_cfg.packed_speculative_shapes, "both", split3_cfg.emitted_packed_speculative_shapes,
+    )
+    both3_mem = _speculative_memory_report(
+        both3_cfg, wide_packed_graph_count=both3_wide_count, narrow_graphs=84,
+    )
+    assert both3_mem["packed_speculative_shapes"] == both3_cfg.packed_speculative_shapes
+    assert both3_mem["split_packed_speculative_shapes"] == split3_cfg.emitted_packed_speculative_shapes
+    assert both3_mem["narrow_split_packed_speculative_shapes"] == split3_cfg.emitted_narrow_packed_speculative_shapes
+    assert both3_mem["packed_speculative_graphs"] == both3_wide_count

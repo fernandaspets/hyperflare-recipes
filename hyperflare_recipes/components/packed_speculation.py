@@ -263,7 +263,32 @@ def _publish_packed_grammar_drafts(Drafts, VerifyDrafts, HostDrafts, count, BLOC
     tl.store(HostDrafts + i, token.to(tl.int32), i < count)
 
 
-def _validate_split_cohort_storage(storage: SplitProposalStorage, batch: int, device) -> None:
+def _validate_split_cohort_storage(
+    storage: SplitProposalStorage, batch: int, proposal_width: int, device,
+) -> None:
+    prop_d = proposal_width - 1
+    if (
+        storage.candidates.ndim != 2
+        or storage.candidates.shape[0] < batch
+        or storage.candidates.shape[1] < proposal_width
+        or storage.candidates.dtype != torch.int64
+        or storage.candidates.device != device
+        or not storage.candidates.is_contiguous()
+        or storage.drafts.ndim != 2
+        or storage.drafts.shape[0] < batch
+        or storage.drafts.shape[1] < prop_d
+        or storage.drafts.dtype != torch.int64
+        or storage.drafts.device != device
+        or not storage.drafts.is_contiguous()
+        or storage.probabilities.ndim != 3
+        or storage.probabilities.shape[0] < batch
+        or storage.probabilities.shape[1] < prop_d
+        or storage.probabilities.shape[2] <= 0
+        or storage.probabilities.dtype != torch.float32
+        or storage.probabilities.device != device
+        or not storage.probabilities.is_contiguous()
+    ):
+        raise ValueError("split storage tensors must cover batch and proposal width with expected dtype/device")
     for tensor, dtype in (
         (storage.slots, torch.int64),
         (storage.generations, torch.int64),
@@ -292,19 +317,13 @@ class PreparedSplitProposalRound:
         _validate_prefix_limits(o, b, prefix_limits)
         _validate_confidence_output(o, s.width, confidence_output)
         device = o.pool.backing.device
-        if (storage.candidates.shape[0] < b or storage.candidates.shape[1] < s.width
-                or storage.probabilities.shape[0] < b or storage.probabilities.shape[1] < s.width - 1
-                or storage.drafts.shape[0] < b or storage.drafts.shape[1] < s.width - 1):
-            raise ValueError("split proposal storage must cover batch and proposal width")
-        _validate_split_cohort_storage(storage, b, device)
+        _validate_split_cohort_storage(storage, b, s.width, device)
         if packed_grammar_drafts is not None and (
                 packed_grammar_drafts.shape != (b, s.width - 1)
                 or packed_grammar_drafts.dtype != torch.int32
                 or packed_grammar_drafts.device != prefix_limits.device
                 or not packed_grammar_drafts.is_contiguous()
-                or storage.drafts.shape[1] != s.width - 1
-                or not storage.drafts.is_contiguous()
-                or storage.drafts.dtype != torch.int64):
+                or storage.drafts.shape[1] != s.width - 1):
             raise ValueError("split grammar output must be contiguous int32[batch, proposal depth]")
         self.packed_grammar_drafts = packed_grammar_drafts
         self.source, self.prefix_limits = s, prefix_limits
@@ -406,15 +425,12 @@ class PreparedSplitVerifyRound:
         if t.width > proposal_width:
             raise ValueError("split verify target width must not exceed proposal width")
         prop_d = proposal_width - 1
-        if (storage.candidates.shape[0] < b or storage.candidates.shape[1] < proposal_width
-                or storage.probabilities.shape[0] < b or storage.probabilities.shape[1] < prop_d
-                or storage.drafts.shape[0] < b or storage.drafts.shape[1] < prop_d
-                or storage.confidence.ndim != 2 or storage.confidence.shape[0] < b
+        _validate_split_cohort_storage(storage, b, proposal_width, device)
+        if (storage.confidence.ndim != 2 or storage.confidence.shape[0] < b
                 or storage.confidence.shape[1] < prop_d or storage.confidence.dtype != torch.float32
                 or storage.confidence.device != device or storage.confidence.stride(0) <= 0
                 or storage.confidence.stride(1) != 1):
             raise ValueError("split verify storage must cover batch and proposal width")
-        _validate_split_cohort_storage(storage, b, device)
         self.target, self.prefix_limits, self.storage = t, prefix_limits, storage
         self.proposal_width = proposal_width
         validation_input = torch.empty((2, o.requests.capacity), dtype=torch.bfloat16, device=device)

@@ -502,6 +502,8 @@ def narrow_catalog_sizing(
     draft_block_size: int | None = None,
     token_capacity: int | None = None,
     graph_budget: int | None = None,
+    speculative_schedule: str = "fused",
+    split_speculative_drafts: int = 0,
 ) -> NarrowCatalogSizing:
     """Derive all narrow catalog shape and collective row bounds without importing torch."""
     from hyperflare_recipes.components.packed_prefill import packed_prefill_shapes
@@ -538,9 +540,20 @@ def narrow_catalog_sizing(
         if speculation and draft_tokens > 0 and max_width > 1
         else ()
     )
+    trim_split_target = (
+        speculation
+        and speculative_schedule == "split"
+        and split_speculative_drafts > 0
+    )
+    emitted_spec_shapes = (
+        _split_packed_shapes(narrow_spec_shapes, split_speculative_drafts)
+        if trim_split_target
+        else narrow_spec_shapes
+    )
+    target_max_width = (split_speculative_drafts + 1) if trim_split_target else max_width
     decode_tokens = max(
         max_batch,
-        max((tokens for _, tokens in narrow_spec_shapes), default=0),
+        max((tokens for _, tokens in emitted_spec_shapes), default=0),
     )
     all_reduce_tokens = max(
         decode_tokens,
@@ -550,12 +563,12 @@ def narrow_catalog_sizing(
     pcie_ar_tokens = narrow_pcie_all_reduce_tokens(
         narrow_max_batch=max_batch,
         narrow_all_reduce_tokens=all_reduce_tokens,
-        narrow_packed_speculative_shapes=narrow_spec_shapes,
+        narrow_packed_speculative_shapes=emitted_spec_shapes,
         narrow_prefill_capacities=narrow_prefills,
         narrow_packed_prefill_shapes=narrow_packed_prefills,
     )
     dma_prefill_max = max((cap for cap in narrow_prefills if cap >= 512), default=0)
-    verification_samples = max_batch * max_width
+    verification_samples = max_batch * target_max_width
     max_prefill_samples = max((batch for batch, _, _ in narrow_packed_prefills), default=1)
     max_packed_prefill_tokens = max((packed for _, _, packed in narrow_packed_prefills), default=0)
     vocab_rows_vp = max(max_prefill_samples, max_batch, 1)
@@ -593,6 +606,8 @@ def dp_ep_narrow_collective_bytes(
     token_capacity: int | None = None,
     graph_budget: int | None = 24,
     vocabulary_parallel_sampling: bool = True,
+    speculative_schedule: str = "fused",
+    split_speculative_drafts: int = 0,
     text=TEXT_GEOMETRY,
 ) -> int:
     """Estimated per-rank PCIe IPC slab bytes for the narrow graph catalog's collective runtimes.
@@ -615,8 +630,19 @@ def dp_ep_narrow_collective_bytes(
         draft_tokens=draft_tokens,
         token_capacity=token_capacity,
         graph_budget=graph_budget,
+        speculative_schedule=speculative_schedule,
+        split_speculative_drafts=split_speculative_drafts,
     )
-    max_width = max(widths) if speculation and widths else 1
+    trim_split_target = (
+        speculation
+        and speculative_schedule == "split"
+        and split_speculative_drafts > 0
+    )
+    max_width = (
+        (split_speculative_drafts + 1)
+        if trim_split_target
+        else (max(widths) if speculation and widths else 1)
+    )
     base_shards = world_size if world_size in (4, 8) else 1
     eager_storage_shards = base_shards + 2 * (world_size - 1)
     ar_payload = sizing.pcie_all_reduce_tokens * hidden * 2
