@@ -71,13 +71,7 @@ class PreparedSparseIndexer:
         register_finalizer(session, finalize, workspace=workspace)
 
     def rebind_cache(self, cache):
-        """Bind a replacement index cache before capture without re-preparing.
-
-        Only the page count (``cache.shape[0]``) may vary at runtime; the
-        replacement tensor must preserve the prepared rank, page byte width,
-        exact prepared strides (contiguous non-overlapping pages), dtype, and
-        declared ``data_ptr`` alignment enforced by ``dsa_indexer.bind()``.
-        """
+        """Bind a replacement index cache before capture; its page count is a runtime bound."""
         self.inputs["index_k_cache"] = cache
         if self._finalize is not None:
             self._finalize()

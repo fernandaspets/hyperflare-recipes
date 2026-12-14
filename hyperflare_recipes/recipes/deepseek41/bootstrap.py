@@ -1712,6 +1712,13 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         shard=shard, lcm_shards=lcm_shards)
     with phase(progress, "Allocate model state and collectives"):
         interleaved_kv_pages = bool(getattr(config, "interleaved_kv_pages", False))
+        if interleaved_kv_pages:
+            from .pool import supports_interleaved_kv_pages
+
+            if not supports_interleaved_kv_pages():
+                raise RuntimeError(
+                    "--interleaved-kv-pages requires a b12x build with strided interleaved KV slab support"
+                )
         interleaved_kwargs = {"interleaved_kv_pages": True} if interleaved_kv_pages else {}
         layout = continuation_layout(
             weights.config,

@@ -329,3 +329,59 @@ def test_reference_sm103_rejects_interleaved_kv_pages_before_side_effects():
             tier_bytes=0,
         )
     assert touched == []
+
+
+def test_mxfp4_indexer_fixture_wraps_interleaved_non_distinct_page_table():
+    from types import SimpleNamespace
+    from hyperflare_recipes.fixtures import mxfp4_indexer as fix
+
+    pages, page_size = 8192, 64  # 1M context logical pages with interleaved 113,920B slab stride
+    slab_stride = 113_920
+    page_bytes = page_size * 68
+    state = SimpleNamespace(
+        caps=SimpleNamespace(max_page_table_width=pages, page_size=page_size),
+        quantize_query=lambda q, q_mxfp4, q_scales: None,
+        write_index_keys=lambda keys, index_k_cache, slot_mapping: None,
+    )
+    original_cache = torch.empty_strided((2, page_bytes), (slab_stride, 1), dtype=torch.uint8)
+    original = {
+        "q_mxfp4": torch.zeros((4, 32, 64), dtype=torch.uint8),
+        "q_scales": torch.zeros((4, 32, 4), dtype=torch.uint8),
+        "query_weights": torch.zeros((4, 32), dtype=torch.float32),
+        "index_k_cache": original_cache,
+        "page_table": torch.zeros((1, pages), dtype=torch.int32),
+        "cache_lengths": torch.zeros((4,), dtype=torch.int32),
+        "active_width": torch.zeros((1,), dtype=torch.int32),
+        "output_indices": torch.zeros((4, 128), dtype=torch.int32),
+        "candidate_indices": None,
+        "candidate_lengths": None,
+        "candidate_output": None,
+        "candidate_output_lengths": None,
+        "request_ids": None,
+    }
+    inputs = fix.Inputs(state, original)
+    pool_pages = inputs.arguments["index_k_cache"].shape[0]
+    expected_budget = fix._MAX_BENCHMARK_CACHE_BYTES // slab_stride
+    assert pool_pages == expected_budget < pages
+    assert inputs.arguments["index_k_cache"].stride() == (slab_stride, 1)
+    pt = inputs.arguments["page_table"]
+    assert int(pt.min().item()) == 0
+    assert int(pt.max().item()) < pool_pages
+    assert pt[0, :pool_pages + 3].tolist() == [i % pool_pages for i in range(pool_pages + 3)]
+
+
+def test_interleaved_kv_pages_requires_b12x_support(monkeypatch):
+    from dataclasses import replace
+    from ignition.errors import UsageError
+    from ignition.parameters import ParameterContext
+    from hyperflare_recipes.recipes.deepseek41 import pool as ds_pool
+    from hyperflare_recipes.recipes.deepseek41.recipe import RECIPE
+
+    monkeypatch.setattr(ds_pool, "supports_interleaved_kv_pages", lambda: False)
+    ctx = ParameterContext(world_size=4, recipe=RECIPE)
+    params = replace(RECIPE.parameters, interleaved_kv_pages=True)
+    with pytest.raises(UsageError, match="strided interleaved KV slab support"):
+        params.validate(ctx)
+
+    # Default off does not require interleaved b12x support.
+    RECIPE.parameters.validate(ctx)

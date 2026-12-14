@@ -159,3 +159,15 @@ class ContinuationPool(PagedStateStorage):
 
     def draft_index(self, ordinal):
         return self.region(f"draft_index{ordinal}")
+
+
+def supports_interleaved_kv_pages() -> bool:
+    """Return True when the installed b12x build supports strided interleaved KV slabs."""
+    try:
+        from b12x.attention._shared.mla import compressed_reference, kv_cache
+    except Exception:
+        return False
+    return (
+        hasattr(kv_cache, "cache_block_stride_bytes")
+        and hasattr(compressed_reference, "deepseek_v41_record_nbytes")
+    )

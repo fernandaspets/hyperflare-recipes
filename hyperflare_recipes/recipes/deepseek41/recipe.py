@@ -264,6 +264,13 @@ class DeepSeek41Parameters(RecipeParameters):
         super().validate(context)
         if self.interleaved_kv_pages and any(gpu.capability == (10, 3) for gpu in context.gpus):
             raise UsageError("reference SM103 preparation does not support --interleaved-kv-pages")
+        if self.interleaved_kv_pages:
+            from .pool import supports_interleaved_kv_pages
+
+            if not supports_interleaved_kv_pages():
+                raise UsageError(
+                    "--interleaved-kv-pages requires a b12x build with strided interleaved KV slab support"
+                )
         if self.speculation is not None and self.speculation.method == "dfly2":
             if self.speculation.draft_tokens < 1:
                 raise UsageError("DeepSeek V4.1 DFly2 requires positive draft depth")

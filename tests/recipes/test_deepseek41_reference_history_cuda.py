@@ -11,7 +11,7 @@ import torch
 from hyperflare_recipes.components.paged_batch import Metadata
 from ignition.preparation.compilation import compile_forward
 from hyperflare_recipes.recipes.deepseek41.reference_engram import ReferenceEngramHistory
-from tests.recipes.test_deepseek41_reference_cache import reference_config  # noqa: F401
+from tests.recipes.test_deepseek41_reference_cache import reference_config
 
 pytestmark = pytest.mark.skipif(os.environ.get("FLARE_RUN_CUDA_TESTS") != "1",
                                reason="requires an explicitly assigned SM103 GPU")
@@ -75,7 +75,6 @@ def test_reference_history_capture_acceptance_and_restore(reference_config, batc
     backing.fill_(73)
     histories = [[] for _ in range(batch)]
     snapshot = backing.clone()
-    snapshot_histories = [value.copy() for value in histories]
     try:
         for step in range(6):
             if step == 4:
