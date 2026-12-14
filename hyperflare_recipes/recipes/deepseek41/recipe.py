@@ -40,6 +40,7 @@ from .config import (
     DFLY2_DRAFT_DIRECTORY,
     DFLY2_REPOSITORY,
     DFLY2_REVISION,
+    _split_packed_shapes,
     dp_ep_collective_bytes,
     dp_ep_narrow_collective_bytes,
     dp_ep_narrow_weights_bytes,
@@ -898,6 +899,8 @@ class DeepSeek41Parameters(RecipeParameters):
                     self.speculation.effective_token_capacity(self.max_concurrency),
                     self.speculation.effective_graph_budget(self.max_concurrency),
                 )
+                if self.speculative_schedule == "split" and self.split_speculative_drafts > 0:
+                    spec_shapes = _split_packed_shapes(spec_shapes, self.split_speculative_drafts)
                 decode_tokens = max(decode_tokens, max((tokens for _, tokens in spec_shapes), default=0))
         packed_prefill_max = packed_prefill_max_tokens(
             packed_prefill_shapes(

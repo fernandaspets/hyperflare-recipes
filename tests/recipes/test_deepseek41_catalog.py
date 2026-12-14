@@ -246,6 +246,7 @@ def test_packed_catalog_skips_unused_full_depth_proposal_when_widest_below_draft
         max_active=4,
         request_capacity=4,
         draft_tokens=7,
+        resolved_split_drafts=7,
         speculative_widths=(1, 2, 3, 4, 5, 6, 7, 8),
         speculative_shapes=((4, 1),),
         packed_speculative_shapes=((4, 5), (4, 6)),
@@ -481,6 +482,7 @@ def test_dfly2_split_prepares_resolved_depth(register_catalog, split_drafts, sch
         request_capacity=4,
         draft_tokens=5,
         split_speculative_drafts=split_drafts,
+        resolved_split_drafts=depth,
         speculative_schedule=schedule,
         packed_grammar_mask=False,
         speculative_widths=(1, 2, 3, 4, 5, 6),
@@ -1262,26 +1264,59 @@ def test_shallow_split_trims_target_sizing_and_memory_report_while_preserving_dr
     assert fused_cfg.narrow_sizing.verification_samples == 32 * 8
     assert split3_cfg.narrow_sizing.pcie_all_reduce_tokens < fused_cfg.narrow_sizing.pcie_all_reduce_tokens
 
-    # memory_report matches emitted split shapes and wide_packed_graph_count under split and both.
+    # memory_report matches emitted split shapes and independent graph counts under split and both.
+    expected_split5_graphs = (
+        len(split5_cfg.emitted_packed_speculative_shapes)
+        + len({b for b, _ in split5_cfg.emitted_packed_speculative_shapes})
+    )
     split5_wide_count = _speculative_packed_graph_count(
         split5_cfg.packed_speculative_shapes, "split", split5_cfg.emitted_packed_speculative_shapes,
     )
+    assert split5_wide_count == expected_split5_graphs
     split5_mem = _speculative_memory_report(
         split5_cfg, wide_packed_graph_count=split5_wide_count, narrow_graphs=42,
     )
     assert split5_mem["packed_speculative_shapes"] == split5_cfg.emitted_packed_speculative_shapes
     assert max(t for _, t in split5_mem["packed_speculative_shapes"]) <= split5_cfg.exported_speculative_token_capacity
-    assert split5_mem["packed_speculative_graphs"] == split5_wide_count
+    assert split5_mem["packed_speculative_graphs"] == expected_split5_graphs
     assert split5_mem["narrow_packed_speculative_shapes"] == split5_cfg.emitted_narrow_packed_speculative_shapes
     assert "split_packed_speculative_shapes" not in split5_mem
 
+    expected_both3_graphs = (
+        len(both3_cfg.packed_speculative_shapes)
+        + len(split3_cfg.emitted_packed_speculative_shapes)
+        + len({b for b, _ in split3_cfg.emitted_packed_speculative_shapes})
+    )
     both3_wide_count = _speculative_packed_graph_count(
         both3_cfg.packed_speculative_shapes, "both", split3_cfg.emitted_packed_speculative_shapes,
     )
+    assert both3_wide_count == expected_both3_graphs
     both3_mem = _speculative_memory_report(
         both3_cfg, wide_packed_graph_count=both3_wide_count, narrow_graphs=84,
     )
     assert both3_mem["packed_speculative_shapes"] == both3_cfg.packed_speculative_shapes
     assert both3_mem["split_packed_speculative_shapes"] == split3_cfg.emitted_packed_speculative_shapes
     assert both3_mem["narrow_split_packed_speculative_shapes"] == split3_cfg.emitted_narrow_packed_speculative_shapes
-    assert both3_mem["packed_speculative_graphs"] == both3_wide_count
+    assert both3_mem["packed_speculative_graphs"] == expected_both3_graphs
+
+    # Under schedule == "both" with split_speculative_drafts == 0, omit redundant split_* keys.
+    both0_cfg = PreparationConfig(
+        parameters=replace(base, speculative_schedule="both", split_speculative_drafts=0),
+        devices=(0, 1, 2, 3),
+    )
+    both0_mem = _speculative_memory_report(
+        both0_cfg,
+        wide_packed_graph_count=_speculative_packed_graph_count(
+            both0_cfg.packed_speculative_shapes, "both", both0_cfg.packed_speculative_shapes,
+        ),
+        narrow_graphs=84,
+    )
+    assert "split_packed_speculative_shapes" not in both0_mem
+    assert "narrow_split_packed_speculative_shapes" not in both0_mem
+
+    # effective_ep_max_local_tokens trims decode_tokens under shallow split when prefill_chunk is small.
+    shallow_small_prefill = replace(
+        base, prefill_chunk=256, speculative_schedule="split", split_speculative_drafts=3,
+    )
+    full_small_prefill = replace(base, prefill_chunk=256, speculative_schedule="fused")
+    assert shallow_small_prefill.effective_ep_max_local_tokens(4) < full_small_prefill.effective_ep_max_local_tokens(4)

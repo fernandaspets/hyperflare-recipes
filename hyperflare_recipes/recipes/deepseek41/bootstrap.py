@@ -732,6 +732,11 @@ class PreparationConfig(BasePreparationConfig):
 
     @property
     def narrow_packed_speculative_shapes(self) -> tuple[tuple[int, int], ...]:
+        """Raw full-depth narrow packed speculative shapes before split-depth filtering.
+
+        Use `emitted_narrow_packed_speculative_shapes` for the shapes emitted under
+        `speculative_schedule == "split"` with positive `split_speculative_drafts`.
+        """
         sizing = self.narrow_sizing
         return () if sizing is None else sizing.packed_speculative_shapes
 
@@ -899,13 +904,6 @@ def _validate_shared_packed_grammar_buffers(
         )
 
 
-def _resolve_split_drafts(config) -> int:
-    resolved = getattr(config, "resolved_split_drafts", None)
-    if resolved is not None:
-        return int(resolved)
-    return int(getattr(config, "split_speculative_drafts", 0) or config.draft_tokens)
-
-
 def _speculative_memory_report(
     config,
     *,
@@ -921,7 +919,7 @@ def _speculative_memory_report(
         "speculative_graph_budget": config.speculative_graph_budget,
         "packed_speculative_graphs": wide_packed_graph_count,
     }
-    if schedule == "both":
+    if schedule == "both" and split_drafts > 0:
         report["split_packed_speculative_shapes"] = _split_packed_shapes(
             config.packed_speculative_shapes, split_drafts
         )
@@ -933,7 +931,7 @@ def _speculative_memory_report(
             narrow_speculative_shapes=config.narrow_speculative_shapes,
             narrow_packed_speculative_shapes=config.emitted_narrow_packed_speculative_shapes,
         )
-        if schedule == "both":
+        if schedule == "both" and split_drafts > 0:
             report["narrow_split_packed_speculative_shapes"] = _split_packed_shapes(
                 config.narrow_packed_speculative_shapes, split_drafts
             )
@@ -962,7 +960,7 @@ def _allocate_shared_split_buffers(
         state.prefix_limits = torch.zeros(slots, dtype=torch.int32, device=device)
         buffers["speculative_prefix_limits"] = state.prefix_limits
     schedule = getattr(config, "speculative_schedule", "fused")
-    split_drafts = _resolve_split_drafts(config)
+    split_drafts = config.resolved_split_drafts
     if schedule in ("split", "both") and getattr(config, "packed_grammar_mask", False):
         split_packed = _split_packed_shapes(
             all_packed, getattr(config, "split_speculative_drafts", 0),
@@ -1016,7 +1014,7 @@ def _prepare_speculation_catalog(
 
     schedule = getattr(config, "speculative_schedule", "fused")
     split_draft_tokens = getattr(config, "split_speculative_drafts", 0)
-    split_drafts = _resolve_split_drafts(config)
+    split_drafts = config.resolved_split_drafts
     packed_grammar_mask = getattr(config, "packed_grammar_mask", False)
     raw_width1 = config.speculative_shapes if speculative_shapes is None else speculative_shapes
     raw_packed = config.packed_speculative_shapes if packed_speculative_shapes is None else packed_speculative_shapes

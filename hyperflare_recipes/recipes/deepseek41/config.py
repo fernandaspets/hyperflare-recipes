@@ -471,7 +471,14 @@ def _dcp_all_gather_slab_bytes(world_size: int, max_rows: int, columns: int) -> 
 
 @dataclass(frozen=True)
 class NarrowCatalogSizing:
-    """Torch-free narrow catalog geometry shared by planning budgets and runtime allocation."""
+    """Torch-free narrow catalog geometry shared by planning budgets and runtime allocation.
+
+    ``packed_speculative_shapes`` holds the raw full-depth narrow shapes prior to
+    split-depth filtering; sibling row bounds (``decode_tokens``,
+    ``verification_samples``, ``pcie_all_reduce_tokens``) already reflect the
+    trimmed target width under ``speculative_schedule == "split"`` with positive
+    ``split_speculative_drafts``.
+    """
 
     batch_capacities: tuple[int, ...]
     max_batch: int
