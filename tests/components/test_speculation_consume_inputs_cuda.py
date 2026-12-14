@@ -77,9 +77,7 @@ def test_consume_inputs_matches_reference_compiled_and_captured(limited):
     op.functional()
     scratch = {
         name: torch.empty(shape, device=device, dtype=dtype)
-        for name, (shape, dtype) in PreparedStochasticVerification.scratch_layout(
-            batch, width, vocab, consume_inputs=True
-        ).items()
+        for name, (shape, dtype) in op.layout.items()
     }
     q_in = q.clone()
     p_in = p.clone()

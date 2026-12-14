@@ -73,7 +73,7 @@ def fixture(cls,alias,limited):
         assert not hasattr(op, 'safe_draft_probs') and not hasattr(op, 'safe_target_probs')
         assert op.probability_masks == ()
         if alias == 'disjoint':
-            assert workspace['safe_draft_probs'].isnan().all() and workspace['safe_target_probs'].isnan().all()
+            assert 'safe_draft_probs' not in workspace and 'safe_target_probs' not in workspace
     return eager,results
 
 

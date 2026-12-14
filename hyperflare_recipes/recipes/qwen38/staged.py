@@ -1105,10 +1105,7 @@ class _SpeculativeTailStage:
             token_limits=token_limits,
             sample_indices=sample_indices,
         )
-        verify_scratch = bind_scratch(
-            PreparedStochasticVerification.scratch_layout(b, ew, self.requests.vocab_size, consume_inputs=True),
-            device=slots.device,
-        )
+        verify_scratch = bind_scratch(self.verify.layout, device=slots.device)
         acceptance = self.verify.run(
             verify_scratch,
             draft_probabilities,

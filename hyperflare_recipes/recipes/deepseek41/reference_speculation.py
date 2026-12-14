@@ -351,7 +351,8 @@ class ReferenceSpeculation:
             verify_scratch = {
                 name: torch.empty(shape, dtype=dtype, device=logits.device)
                 for name, (shape, dtype) in self.verification.scratch_layout(
-                    self.rows, width, state.vocab_size, consume_inputs=consume_inputs
+                    self.rows, width, state.vocab_size, consume_inputs=consume_inputs,
+                    direct_cuda=logits.device.type == "cuda",
                 ).items()
             }
             acceptance = self.verification.run(

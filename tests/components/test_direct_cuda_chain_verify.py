@@ -583,3 +583,31 @@ def test_direct_cuda_sparse_rejection_matches_functional_reference(width: int):
             assert torch.equal(getattr(out, field), getattr(ref_out, field)), field
         for name in ("safe_ids", "independent_accepted", "emitted_drafts"):
             assert torch.equal(getattr(op, name), getattr(ref_op, name)), name
+
+
+def test_compact_target_validation_uses_non_aliasing_limits_arg_when_token_limits_none():
+    """Verify _validate_compact_target_finish never receives mutated valid as TokenLimits when token_limits is None."""
+    import ast
+    from pathlib import Path
+    import hyperflare_recipes.components.speculation as spec_mod
+
+    src = Path(spec_mod.__file__).read_text()
+    tree = ast.parse(src)
+    # Inspect every wrap_triton(_validate_compact_target_finish) call site to confirm args 4 and 5 are distinct.
+    checked = 0
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Subscript):
+            inner = node.func.value
+            if (
+                isinstance(inner, ast.Call)
+                and isinstance(inner.func, ast.Attribute)
+                and inner.func.attr == "wrap_triton"
+                and inner.args
+                and isinstance(inner.args[0], ast.Name)
+                and inner.args[0].id in ("_mark_compact_target_used", "_validate_compact_target_finish", "_expand_compact_probabilities")
+            ):
+                arg_names = [ast.unparse(a) for a in node.args]
+                assert "limits_arg" not in arg_names, f"found aliasing limits_arg in {inner.args[0].id}: {arg_names}"
+                assert "compact_limits_arg" in arg_names, f"expected compact_limits_arg in {inner.args[0].id}: {arg_names}"
+                checked += 1
+    assert checked == 4
