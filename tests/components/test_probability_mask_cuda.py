@@ -89,3 +89,65 @@ def test_probability_writes_preserve_reference_aliases(alias,limited):
     for a,b in zip([expected[0],*expected[1]],[actual[0],*actual[1]],strict=True):
         for x,y in zip(a,b,strict=True):
             assert torch.equal(x.contiguous().view(torch.uint8),y.contiguous().view(torch.uint8)), (alias,limited,x.shape,x.dtype)
+
+
+@pytest.mark.parametrize("filter_batch", [None, 2])
+@torch.no_grad()
+def test_filter_probabilities_reuse_out_matches_default_under_compile_forward(filter_batch):
+    """Compiled + CUDA-graph replay parity between _filter_probabilities_reuse_out and filter_probabilities_out."""
+    from hyperflare_recipes.components import speculation as spec_mod
+    from hyperflare_recipes.components.speculation import PreparedSpeculativeDistributions
+
+    device = torch.device("cuda", 0)
+    if not spec_mod._supports_flashinfer_reuse_out(device):
+        pytest.skip("FlashInfer sampling module does not expose softmax_out")
+
+    torch._dynamo.reset()
+    batch, width, vocab = 4, 3, 128
+    state = DeviceRequestState.allocate(device, vocab_size=vocab, capacity=batch)
+    for row in range(batch):
+        state.admit(
+            row,
+            RequestAdmission(
+                generation=5, seed=201 + row, max_new_tokens=20, eos_token_ids=(),
+                temperature=0.8, top_p=0.9, top_k=32,
+            ),
+            [1, 2],
+        )
+    gen = torch.Generator(device=device).manual_seed(17)
+    logits = torch.randn((batch, width, vocab), dtype=torch.bfloat16, device=device, generator=gen)
+    slots = torch.arange(batch, dtype=torch.int32, device=device)
+    epochs = torch.full((batch,), 5, dtype=torch.int64, device=device)
+    live = torch.tensor([batch], dtype=torch.int32, device=device)
+    candidates = torch.zeros((batch, width), dtype=torch.int64, device=device)
+
+    def _run_compiled(use_reuse: bool):
+        op = PreparedSpeculativeDistributions(
+            logits.clone(), state, slots, epochs, live, candidates, filter_batch=filter_batch,
+        )
+        op.prepare()
+        op._use_reuse_filter = use_reuse
+        scratch = {name: torch.empty(shape, dtype=dtype, device=device) for name, (shape, dtype) in op.layout.items()}
+        op.functional()
+        out = torch.empty((batch, width, vocab), dtype=torch.float32, device=device)
+
+        def step():
+            out.copy_(op.run(scratch, logits))
+
+        compiled = compile_forward(step)
+        compiled()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            compiled()
+        out.fill_(float("nan"))
+        torch.cuda.synchronize()
+        before = torch.cuda.memory_stats()["allocation.all.allocated"]
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.cuda.memory_stats()["allocation.all.allocated"] == before
+        return out.cpu().clone(), scratch["valid"].cpu().clone()
+
+    ref_probs, ref_valid = _run_compiled(use_reuse=False)
+    got_probs, got_valid = _run_compiled(use_reuse=True)
+    assert torch.equal(got_valid, ref_valid)
+    torch.testing.assert_close(got_probs, ref_probs, rtol=1e-5, atol=1e-6)

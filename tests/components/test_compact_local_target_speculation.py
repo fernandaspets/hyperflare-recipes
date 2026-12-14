@@ -4,6 +4,9 @@
 """Unit and Triton-interpreter tests for compact local full-vocab target speculation."""
 
 import os
+from pathlib import Path
+import subprocess
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -26,7 +29,6 @@ from hyperflare_recipes.components.speculation import (
     _validate_compact_target_finish,
 )
 from hyperflare_recipes.recipes.deepseek41 import decoder as ds_decoder_mod
-from hyperflare_recipes.recipes.inkling2 import mini_decoder as inkling_mini_decoder_mod
 from ignition.components.sampling import DeviceRequestState, RUNNING
 
 
@@ -236,9 +238,11 @@ def test_compact_distributions_cpu_parity(filter_batch, reuses_scores):
         probs = torch.softmax(scores, dim=-1)
         if reuses_scores:
             scores.copy_(probs)
-            return scores
+            out.fill_(float("nan"))
+            return None
         out.copy_(probs)
-        return out
+        scores.fill_(float("nan"))
+        return None
 
     def fake_norm_compact(inp, _params, out, valid):
         out.copy_(inp)
@@ -329,8 +333,8 @@ def test_compact_stochastic_verification_cpu_parity(monkeypatch):
     dense_verify._prepared = True
     compact_verify.probability_masks[0].run_disjoint = _cpu_mask
     dense_verify.probability_masks[0].run_disjoint = _cpu_mask
-    dense_verify.probability_masks[1].run_disjoint = lambda s, d, v, l, dm: d.copy_(
-        torch.where((v[:, None] & (torch.arange(s.shape[1])[None, :] < l[:, None]))[:, :, None], s, dm)
+    dense_verify.probability_masks[1].run_disjoint = lambda s, d, v, lim, dm: d.copy_(
+        torch.where((v[:, None] & (torch.arange(s.shape[1])[None, :] < lim[:, None]))[:, :, None], s, dm)
     )
 
     monkeypatch.setattr(spec_mod, "verify_chain", _capture("compact"))
@@ -345,9 +349,27 @@ def test_compact_stochastic_verification_cpu_parity(monkeypatch):
     assert torch.equal(captured["compact"][2], captured["dense"][2])
 
 
+def _run_in_triton_interpreter(test_name: str) -> None:
+    repo_root = Path(__file__).resolve().parents[2]
+    env = {**os.environ, "TRITON_INTERPRET": "1"}
+    env["PYTHONPATH"] = (
+        f"{repo_root}{os.pathsep}{env['PYTHONPATH']}" if env.get("PYTHONPATH") else str(repo_root)
+    )
+    proc = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", f"{Path(__file__).resolve()}::{test_name}"],
+        cwd=repo_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+
+
 def test_triton_compact_kernels_interpret():
     if os.environ.get("TRITON_INTERPRET") != "1":
-        pytest.skip("run with TRITON_INTERPRET=1 to interpret Triton compact target kernels on CPU")
+        _run_in_triton_interpreter("test_triton_compact_kernels_interpret")
+        return
     torch.manual_seed(31)
     # Keep DeviceRequestState capacity <= 64 so the end-to-end kernel parity test
     # also runs under uv.lock's pinned ignition (MAX_CONCURRENCY = 64).
@@ -662,7 +684,10 @@ def test_triton_compact_finish_cross_tile_duplicate_slot_interpret():
     request capacity at 64 while wider serving runtimes invoke BATCH > 64 (e.g. 128).
     """
     if os.environ.get("TRITON_INTERPRET") != "1":
-        pytest.skip("run with TRITON_INTERPRET=1 to interpret Triton compact target kernels on CPU")
+        _run_in_triton_interpreter(
+            "test_triton_compact_finish_cross_tile_duplicate_slot_interpret"
+        )
+        return
     batch, width, vocab, blocks, block_count = 130, 3, 64, 2, 16
     slots = torch.arange(batch, dtype=torch.int32)
     slots[70] = slots[3]
@@ -765,3 +790,78 @@ def test_compact_verification_consume_inputs_cpu_and_missing_scratch(monkeypatch
     torch.testing.assert_close(seen["sd"][0, 1], dummy)
     torch.testing.assert_close(seen["sd"][1, 0], dummy)
     torch.testing.assert_close(seen["sd"][1, 1], dummy)
+
+
+def test_compact_prepare_scores_validates_runtime_operands_and_resolves_metadata_once(monkeypatch):
+    monkeypatch.setattr(spec_mod, "probability_filter_workspace_size", lambda rows, vocab: max(64, rows * 16))
+    batch, width, vocab, compact_rows = 4, 3, 16, 6
+    state, slots, generations, live_rows = _make_request_state(batch, vocab)
+    candidates = torch.zeros((batch, width), dtype=torch.int64)
+    token_limits = torch.full((batch,), width, dtype=torch.int32)
+    token_requests, query_start_loc, sample_indices, sample_limits = _pack_metadata(
+        [2, 2, 1, 1], width, compact_rows
+    )
+    logits = torch.randn((compact_rows, vocab), dtype=torch.float32)
+
+    op = PreparedSpeculativeDistributions(
+        logits.clone(), state, slots, generations, live_rows, candidates,
+        token_limits=token_limits,
+        compact_batch=batch, compact_width=width,
+        token_requests=token_requests, query_start_loc=query_start_loc,
+        sample_indices=sample_indices, sample_limits=sample_limits,
+    )
+    op._prepared = True
+    op.library_scratch = (torch.zeros(64, dtype=torch.uint8), torch.zeros(64, dtype=torch.uint8))
+    op.normalization = SimpleNamespace(
+        run=lambda src, _params, dst, _valid: dst.copy_(src),
+        functional=lambda: None,
+    )
+    op.functional(dynamic_inputs=True)
+    scratch = _alloc_layout(op.layout)
+
+    def _ok_filter(scores, _tk, _tp, _s0, _s1, out, _ws):
+        out.copy_(torch.softmax(scores, dim=-1))
+
+    # 1. Resolve compact metadata only once per _run_compact call.
+    resolve_calls = 0
+    orig_resolve = op._resolve_compact_metadata
+
+    def _counted_resolve(*args, **kwargs):
+        nonlocal resolve_calls
+        resolve_calls += 1
+        return orig_resolve(*args, **kwargs)
+
+    monkeypatch.setattr(op, "_resolve_compact_metadata", _counted_resolve)
+    op._run(
+        scratch, logits.clone(), _ok_filter,
+        candidates=candidates, slots=slots, generations=generations, live_rows=live_rows,
+        token_limits=token_limits, token_requests=token_requests, query_start_loc=query_start_loc,
+        sample_indices=sample_indices, sample_limits=sample_limits,
+    )
+    assert resolve_calls == 1
+
+    # 2. Invalid runtime operands fail closed with ValueError.
+    common = dict(
+        candidates=candidates, slots=slots, generations=generations, live_rows=live_rows,
+        token_limits=token_limits, token_requests=token_requests, query_start_loc=query_start_loc,
+        sample_indices=sample_indices, sample_limits=sample_limits,
+    )
+    # Wrong logits dtype (float16)
+    with pytest.raises(ValueError, match="float32/bfloat16"):
+        op._run(scratch, logits.to(torch.float16), _ok_filter, **common)
+    # Missing slots after functional(dynamic_inputs=True)
+    with pytest.raises(ValueError):
+        op._run(scratch, logits.clone(), _ok_filter, **{**common, "slots": None})
+    # Non-unit column stride on candidates
+    strided_cand = torch.zeros((batch, width * 2), dtype=torch.int64)[:, ::2]
+    with pytest.raises(ValueError, match="candidate_prefix_ids"):
+        op._run(scratch, logits.clone(), _ok_filter, **{**common, "candidates": strided_cand})
+    # Wrong candidates dtype
+    with pytest.raises(ValueError, match="candidate_prefix_ids"):
+        op._run(scratch, logits.clone(), _ok_filter, **{**common, "candidates": candidates.to(torch.int32)})
+    # Missing token_limits when prepared with token_limits
+    with pytest.raises(ValueError, match="token limits"):
+        op._run(scratch, logits.clone(), _ok_filter, **{**common, "token_limits": None})
+    # Wrong token_limits dtype
+    with pytest.raises(ValueError, match="token_limits"):
+        op._run(scratch, logits.clone(), _ok_filter, **{**common, "token_limits": token_limits.to(torch.int64)})

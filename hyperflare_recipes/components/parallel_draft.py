@@ -40,6 +40,13 @@ def _supports_compact_logits(decoder_factory) -> bool:
 
 
 
+def _speculative_filter_batch(rows: int, width: int, *, compact: bool) -> int | None:
+    """Bound speculative probability-filter workspace rows to <= 256 without slicing below 1."""
+    if compact:
+        return 256 if rows > 256 else None
+    return max(1, 256 // width) if rows * width > 256 else None
+
+
 def _draft_accepts_param(draft_factory, param_name: str) -> bool:
     try:
         return param_name in inspect.signature(draft_factory).parameters
@@ -292,7 +299,15 @@ class PreparedParallelDraftRound:
             **({"compact_logits": True} if request_compact_target_logits else {}),
         )
         self.use_compact_target_logits = bool(not proposal_only and getattr(self.decoder, "compact_logits", False))
-        self.use_compact_target_probs = False
+        decoder_local_logits = None if proposal_only else getattr(self.decoder, "local_logits", None)
+        self.use_compact_target_probs = bool(
+            self.use_compact_target_logits
+            and not self.vocabulary_parallel
+            and not self.sparse_verification
+            and decoder_local_logits is not None
+            and decoder_local_logits.ndim == 2
+            and tuple(decoder_local_logits.shape) == (self.target_token_capacity, o.requests.vocab_size)
+        )
         self.context = None if proposal_only else forwards.context(
             o.weights,
             self.decoder.auxiliary,
@@ -424,17 +439,10 @@ class PreparedParallelDraftRound:
                 workspace=None,
             )
         else:
-            local_logits = getattr(self.decoder, "local_logits", None)
-            compact_target_probs = bool(
-                compact_target
-                and local_logits is not None
-                and local_logits.ndim == 2
-                and tuple(local_logits.shape) == (self.target_token_capacity, o.requests.vocab_size)
-            )
-            self.use_compact_target_probs = compact_target_probs
+            compact_target_probs = self.use_compact_target_probs
             if compact_target_probs:
-                compact_target_logits = local_logits
-                filter_batch = 256 if self.target_token_capacity > 256 else None
+                compact_target_logits = self.decoder.local_logits
+                filter_batch = _speculative_filter_batch(self.target_token_capacity, w, compact=True)
                 target = PreparedSpeculativeDistributions(
                     compact_target_logits, *args, self.drafts,
                     token_limits=o.inputs.query_lengths[:b],
@@ -448,7 +456,7 @@ class PreparedParallelDraftRound:
                     sample_limits=self.metadata.lengths,
                 )
             elif compact_target:
-                filter_batch = max(1, 256 // w) if b * w > 256 else None
+                filter_batch = _speculative_filter_batch(b, w, compact=False)
                 target = PreparedSpeculativeDistributions(
                     self.decoder.scratch.logits, *args, self.drafts,
                     token_limits=o.inputs.query_lengths[:b],
@@ -458,7 +466,7 @@ class PreparedParallelDraftRound:
                     filter_batch=filter_batch,
                 )
             else:
-                filter_batch = max(1, 256 // w) if b * w > 256 else None
+                filter_batch = _speculative_filter_batch(b, w, compact=False)
                 target = PreparedSpeculativeDistributions(
                     self.decoder.scratch.logits.view(b, w, -1), *args, self.drafts,
                     token_limits=o.inputs.query_lengths[:b],
@@ -1406,7 +1414,7 @@ class PreparedParallelDraftRound:
         else:
             target_scratch = {name: torch.empty(shape, dtype=dtype, device=logits.device)
                               for name, (shape, dtype) in target.layout.items()}
-            use_compact_probs = bool(getattr(self, "use_compact_target_probs", False))
+            use_compact_probs = self.use_compact_target_probs
             consume_inputs = isinstance(verify, PreparedStochasticVerification)
             verify_scratch = {
                 name: torch.empty(shape, dtype=dtype, device=logits.device)
