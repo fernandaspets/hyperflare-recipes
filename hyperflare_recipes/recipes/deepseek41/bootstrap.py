@@ -771,7 +771,38 @@ class _SharedSplitBuffers:
 
     @property
     def split_proposal_storage_bytes(self) -> int:
-        return sum(getattr(storage, "nbytes", 0) for storage in self.storages)
+        """Deduplicated persistent device bytes across split storages (never double-counting aliased views)."""
+        ranges_by_storage: dict[tuple, list[tuple[int, int]]] = {}
+        fallback_total = 0
+        for storage in self.storages:
+            tensors = getattr(storage, "tensors", ())
+            if not tensors:
+                fallback_total += int(getattr(storage, "nbytes", 0))
+                continue
+            for tensor in tensors:
+                if tensor.nbytes == 0:
+                    continue
+                untyped = tensor.untyped_storage()
+                try:
+                    ptr = untyped.data_ptr() if tensor.device.type != "meta" else 0
+                except Exception:
+                    ptr = 0
+                key = (tensor.device, "ptr", ptr) if ptr else (tensor.device, "cdata", untyped._cdata)
+                start = tensor.storage_offset() * tensor.element_size()
+                ranges_by_storage.setdefault(key, []).append((start, start + tensor.nbytes))
+        total = fallback_total
+        for spans in ranges_by_storage.values():
+            spans.sort()
+            cur_start, cur_end = spans[0]
+            for start, end in spans[1:]:
+                if start <= cur_end:
+                    if end > cur_end:
+                        cur_end = end
+                else:
+                    total += cur_end - cur_start
+                    cur_start, cur_end = start, end
+            total += cur_end - cur_start
+        return total
 
     @property
     def packed_grammar_mask_bytes(self) -> int:

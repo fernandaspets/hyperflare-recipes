@@ -240,6 +240,22 @@ def test_split_proposal_storage_aliases_narrow_probabilities_onto_wide():
     assert narrow_bf16.probability_block_scales.data_ptr() == wide_bf16.probability_block_scales.data_ptr()
     assert narrow_bf16.drafts.data_ptr() != wide_bf16.drafts.data_ptr()
 
+    # _SharedSplitBuffers.split_proposal_storage_bytes must NOT double-count aliased narrow tensors.
+    vp_shared = bootstrap._SharedSplitBuffers(storages=[wide_bf16, narrow_vp])
+    expected_vp = wide_bf16.nbytes + narrow_vp.nbytes - narrow_vp.probabilities.nbytes
+    assert vp_shared.split_proposal_storage_bytes == expected_vp
+    assert vp_shared.split_proposal_storage_bytes < wide_bf16.nbytes + narrow_vp.nbytes
+
+    bf16_shared = bootstrap._SharedSplitBuffers(storages=[wide_bf16, narrow_bf16])
+    expected_bf16 = (
+        wide_bf16.nbytes
+        + narrow_bf16.nbytes
+        - narrow_bf16.probabilities.nbytes
+        - narrow_bf16.probability_block_scales.nbytes
+    )
+    assert bf16_shared.split_proposal_storage_bytes == expected_bf16
+    assert bf16_shared.split_proposal_storage_bytes < wide_bf16.nbytes + narrow_bf16.nbytes
+
 
 def test_packed_prefill_swa_window_matches_solo_at_128_and_diverges_above_128():
     """At length <= 128, packed SWA window indices match solo suffix replay; > 128 resets replay_start."""

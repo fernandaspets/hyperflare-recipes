@@ -80,6 +80,19 @@ _LOGPROB_GATHER_BLOCK = 1024
 MARKOV_SCALE_BLOCK = 128
 
 
+def _supports_flashinfer_softmax_out(device) -> bool:
+    """Return True only when the loaded FlashInfer sampling module exposes softmax_out."""
+    if torch.device(device).type != "cuda":
+        return False
+    try:
+        from flashinfer import sampling as flashinfer_sampling
+
+        flashinfer_sampling.get_sampling_module()
+    except Exception:
+        return False
+    return hasattr(torch.ops.flashinfer, "softmax_out")
+
+
 @torch.compiler.allow_in_graph
 def _filter_probabilities_reuse_out(logits, top_k, top_p, row_states, softmax_workspace,
                                     output, top_p_workspace):
@@ -1846,7 +1859,10 @@ class PreparedSpeculativeDistributions:
     def run(self, scratch, logits, *, candidates=None, slots=None, generations=None, live_rows=None, token_limits=None,
             token_requests=None, query_start_loc=None, sample_indices=None, sample_limits=None,
             probabilities_out=None):
-        use_reuse = filter_probabilities_out is _DEFAULT_FILTER_PROBABILITIES_OUT
+        use_reuse = (
+            filter_probabilities_out is _DEFAULT_FILTER_PROBABILITIES_OUT
+            and _supports_flashinfer_softmax_out(logits.device)
+        )
         filter_fn = _filter_probabilities_reuse_out if use_reuse else filter_probabilities_out
         return self._run(scratch, logits, filter_fn, reuses_scores=use_reuse,
             candidates=candidates, slots=slots, generations=generations, live_rows=live_rows,
@@ -1855,7 +1871,10 @@ class PreparedSpeculativeDistributions:
 
     def run_chunk(self, scratch, chunk_logits, row_offset: int, *, candidates=None, slots=None,
                   generations=None, live_rows=None, token_limits=None):
-        use_reuse = filter_probabilities_out is _DEFAULT_FILTER_PROBABILITIES_OUT
+        use_reuse = (
+            filter_probabilities_out is _DEFAULT_FILTER_PROBABILITIES_OUT
+            and _supports_flashinfer_softmax_out(chunk_logits.device)
+        )
         filter_fn = _filter_probabilities_reuse_out if use_reuse else filter_probabilities_out
         return self._run(scratch, chunk_logits, filter_fn, reuses_scores=use_reuse,
             candidates=candidates, slots=slots, generations=generations, live_rows=live_rows,

@@ -192,10 +192,10 @@ class SplitProposalStorage:
     probability_block_scales: torch.Tensor | None = None
 
     @property
-    def nbytes(self) -> int:
-        """Total device bytes across all persistent split proposal tensors."""
-        return sum(
-            tensor.nbytes
+    def tensors(self) -> tuple[torch.Tensor, ...]:
+        """All allocated persistent device tensors in this split proposal storage."""
+        return tuple(
+            tensor
             for tensor in (
                 self.probabilities,
                 self.candidates,
@@ -216,6 +216,11 @@ class SplitProposalStorage:
             )
             if tensor is not None
         )
+
+    @property
+    def nbytes(self) -> int:
+        """Total device bytes across all persistent split proposal tensors."""
+        return sum(tensor.nbytes for tensor in self.tensors)
 
     @classmethod
     def allocate(

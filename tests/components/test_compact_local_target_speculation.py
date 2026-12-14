@@ -419,12 +419,17 @@ def test_triton_compact_kernels_interpret():
     d_topp = torch.empty((batch * width,), dtype=torch.float32)
     _target_scores_kernel[(batch * width, blocks)](
         dense_logits, state.histogram, candidates, slots, state.parameters,
-        state.grammar_mask, state.grammar_enabled, d_scores, d_bmax, packed_grammar,
+        state.grammar_mask, state.grammar_enabled,
+        token_limits, sample_indices,
+        d_scores, d_bmax, packed_grammar,
         state.histogram.stride(0), state.grammar_mask.stride(0), 0, candidates.stride(0),
+        batch * width,
         packed_grammar.stride(0), packed_grammar.stride(1),
         CAPACITY=state.capacity, WIDTH=width, V=vocab,
         PREFIX_OFFSET=0, MAX_PREFIX=width - 1,
-        HAS_3D_GRAMMAR=False, HAS_PACKED_GRAMMAR=True, BLOCK=block, BLOCKS=blocks,
+        HAS_3D_GRAMMAR=False, HAS_PACKED_GRAMMAR=True,
+        HAS_TOKEN_LIMITS=True, HAS_SAMPLE_INDICES=False, COL_OFFSET=0,
+        BLOCK=block, BLOCKS=blocks,
     )
     _target_scores_finish[(batch * width,)](
         d_bmax, candidates, slots, generations, live_rows,

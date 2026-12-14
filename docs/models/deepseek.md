@@ -160,11 +160,18 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
     `confidence_width = D`) and
     `packed-verify{B}x{W}-drafts{D}-tokens{P}` (`confidence_width = 0`) graphs
     (plus matching `narrow-` graphs when `--dp-ep-narrow-max-fleet-concurrency`
-    is positive). Wide and narrow catalogs each allocate their own zero-initialized
+    is positive). Wide and narrow catalogs each allocate a zero-initialized
     `SplitProposalStorage` (declared in `export_zero_ranges` so the exporter
     omits disposable bridge tensors from the serialized core image and zeroes
-    them at load; dominant term `max_split_batch * D * vocab_shard * 4` bytes
-    for FP32 proposal probabilities). With `--speculative-schedule both` and
+    them at load); full-vocabulary fused Markov catalogs store proposal
+    probabilities as block-scaled BF16 mantissas (`MARKOV_SCALE_BLOCK = 128`,
+    dominant term `max_split_batch * D * (vocab * 2 + ceil(vocab / 128) * 4)`
+    bytes; vocabulary-parallel sampling, DFly2, and NVFP4 Markov heads fall
+    back to FP32 `max_split_batch * D * vocab_shard * 4` bytes). Under
+    dual-catalog `--dp-ep`, narrow split proposal probability (and block-scale)
+    buffers alias wide storage across strictly serialized rounds, so
+    `memory_report["split_proposal_storage_bytes"]` counts deduplicated unique
+    device bytes without double-counting aliased views. With `--speculative-schedule both` and
     `--packed-grammar-mask` disabled, split verification graphs reuse each fused
     twin's prepared target forward. Enabling `--packed-grammar-mask` (default
     off, requires `--speculative-schedule` in `{split, both}`) allocates one
