@@ -8,6 +8,8 @@ import triton
 import triton.language as tl
 
 _BLOCK = 4096
+_MIN_STRIP_ROWS = 16
+_MAX_STRIPS = 8
 
 
 def _device_l2_bytes(device: torch.device) -> int:
@@ -17,14 +19,19 @@ def _device_l2_bytes(device: torch.device) -> int:
 
 
 def _l2_row_strip(rows: int, vocabulary: int, element_size: int, l2_bytes: int) -> int:
-    """Choose rows per strip so active rows stay within one third of device L2 capacity."""
+    """Choose rows per strip so active rows stay within one third of device L2 capacity.
+
+    Enforces a minimum strip occupancy floor and caps total strip launches so small-L2
+    devices avoid excessive serialized kernel launches.
+    """
     if rows <= 1 or vocabulary <= 0 or element_size <= 0 or l2_bytes <= 0:
         return rows
     target_rows = (l2_bytes // 3) // (vocabulary * element_size)
-    return min(rows, max(1, target_rows))
+    min_for_launch_cap = (rows + _MAX_STRIPS - 1) // _MAX_STRIPS
+    return min(rows, max(_MIN_STRIP_ROWS, min_for_launch_cap, target_rows))
 
 
-@triton.jit
+@triton.jit(do_not_specialize=("row_offset",))
 def _maxima(Probabilities, Params, Maxima, row_offset, V: tl.constexpr, WIDTH: tl.constexpr,
             PARAM_STRIDE: tl.constexpr, BLOCKS: tl.constexpr, BLOCK: tl.constexpr):
     local_row, block = tl.program_id(0), tl.program_id(1)
@@ -38,7 +45,7 @@ def _maxima(Probabilities, Params, Maxima, row_offset, V: tl.constexpr, WIDTH: t
     tl.store(Maxima + local_row * BLOCKS + block, maximum)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=("row_offset",))
 def _filter(Probabilities, Params, Maxima, Masses, Output, row_offset,
             V: tl.constexpr, WIDTH: tl.constexpr, PARAM_STRIDE: tl.constexpr,
             BLOCKS: tl.constexpr, REDUCE: tl.constexpr, BLOCK: tl.constexpr,
@@ -66,7 +73,7 @@ def _filter(Probabilities, Params, Maxima, Masses, Output, row_offset,
     tl.store(Masses + local_row * BLOCKS + block, mass)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=("row_offset",))
 def _totals(Masses, Totals, Valid, row_offset, BLOCKS: tl.constexpr, REDUCE: tl.constexpr):
     local_row = tl.program_id(0)
     row = row_offset + local_row
@@ -77,7 +84,7 @@ def _totals(Masses, Totals, Valid, row_offset, BLOCKS: tl.constexpr, REDUCE: tl.
     tl.store(Totals + local_row, tl.maximum(mass, 1.1754943508222875e-38))
 
 
-@triton.jit
+@triton.jit(do_not_specialize=("row_offset",))
 def _apply(Output, Valid, Totals, row_offset, V: tl.constexpr, BLOCK: tl.constexpr):
     local_row, block = tl.program_id(0), tl.program_id(1)
     row = row_offset + local_row

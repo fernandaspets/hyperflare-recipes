@@ -86,6 +86,34 @@ def _make_inputs(batch: int, width: int, vocabulary: int, seed: int, device: tor
     return probs, params, valid
 
 
+def _pytorch_reference(probabilities: torch.Tensor, params: torch.Tensor, valid: torch.Tensor):
+    """Independent pure-PyTorch oracle for min-p filtering and normalization."""
+    batch, width, vocab = probabilities.shape
+    rows = batch * width
+    flat = probabilities.reshape(rows, vocab).to(torch.float32)
+    out = torch.empty_like(flat)
+    out_valid = valid.reshape(rows).clone()
+    min_p = params[:, 2].to(torch.float32)
+    one_hot_zero = torch.zeros(vocab, dtype=torch.float32, device=probabilities.device)
+    one_hot_zero[0] = 1.0
+    for r in range(rows):
+        row = flat[r]
+        mp = float(min_p[r // width].item())
+        if mp == 0.0:
+            filtered = torch.where(row > 0.0, row, torch.zeros_like(row))
+        else:
+            largest = torch.max(row)
+            filtered = torch.where((row > 0.0) & (row >= largest * mp), row, torch.zeros_like(row))
+        mass = filtered.sum(dtype=torch.float32)
+        is_valid = bool(out_valid[r].item()) and bool((mass > 0.0) and torch.isfinite(mass))
+        out_valid[r] = is_valid
+        if is_valid:
+            out[r] = filtered / mass
+        else:
+            out[r] = one_hot_zero
+    return out.reshape(batch, width, vocab), out_valid.reshape(valid.shape)
+
+
 def test_l2_row_strip_sizing():
     assert _device_l2_bytes(torch.device("cpu")) == 0
     assert _l2_row_strip(128, _VOCAB, 4, 0) == 128
@@ -93,9 +121,58 @@ def test_l2_row_strip_sizing():
     assert _l2_row_strip(1, _VOCAB, 4, _L2_96_MIB) == 1
     assert _l2_row_strip(128, _VOCAB, 4, _L2_96_MIB) == 64
     assert _l2_row_strip(48, _VOCAB, 4, _L2_96_MIB) == 48
-    assert _l2_row_strip(1024, _VOCAB, 4, _L2_96_MIB) == 64
+    assert _l2_row_strip(512, _VOCAB, 4, _L2_96_MIB) == 64
+    # Launch cap bounds strip count to <= 8 on large row counts and small-L2 devices.
+    assert _l2_row_strip(1024, _VOCAB, 4, _L2_96_MIB) == 128
+    assert _l2_row_strip(512, 154880, 4, 24 * 1024 * 1024) == 64
+    assert _l2_row_strip(64, 154880, 4, 24 * 1024 * 1024) == 16
     assert _l2_row_strip(512, 17, 4, _L2_96_MIB) == 512
-    assert _l2_row_strip(16, 64 * 1024 * 1024, 4, _L2_96_MIB) == 1
+    # Occupancy floor prevents 1-row launch starvation on huge vocabularies.
+    assert _l2_row_strip(16, 64 * 1024 * 1024, 4, _L2_96_MIB) == 16
+    assert _l2_row_strip(32, 64 * 1024 * 1024, 4, _L2_96_MIB) == 16
+
+
+def test_kernels_do_not_specialize_row_offset():
+    for kernel in (_maxima, _filter, _totals, _apply):
+        assert "row_offset" in kernel.do_not_specialize
+
+
+def test_striped_matches_independent_pytorch_oracle_in_interpreter():
+    import subprocess
+    import sys
+
+    script = """
+import torch
+import hyperflare_recipes.components.probability_normalization as pn
+from tests.components.test_probability_normalization_l2_strip import _make_inputs, _pytorch_reference
+
+# Force multi-strip execution on CPU across both vocab sizes.
+l2_bytes = 3 * 16 * 5000 * 4
+pn._device_l2_bytes = lambda _device: l2_bytes
+for batch, width, vocab in ((37, 1, 5000), (11, 3, 4100)):
+    probs, params, valid = _make_inputs(batch, width, vocab, seed=700 + batch * 13 + width, device=torch.device("cpu"))
+    ref_out, ref_valid = _pytorch_reference(probs, params, valid)
+    expected_strip = pn._l2_row_strip(batch * width, vocab, 4, l2_bytes)
+    assert expected_strip < batch * width
+    for in_place in (True, False):
+        cand_in = probs.clone()
+        cand_out = cand_in if in_place else torch.full_like(probs, float("nan"))
+        cand_valid = valid.clone()
+        op = pn.PreparedProbabilityNormalization(cand_out, cand_valid)
+        assert op.strip_rows == expected_strip
+        assert op.maxima.shape == (expected_strip, op.blocks)
+        op.maxima.fill_(float("nan"))
+        op.masses.fill_(float("nan"))
+        op.totals.fill_(float("nan"))
+        returned = op(cand_in, params)
+        assert returned is cand_out
+        assert torch.equal(cand_valid, ref_valid), f"valid mismatch for {(batch, width, in_place)}"
+        assert torch.allclose(cand_out, ref_out, atol=1e-6, rtol=1e-5), f"out mismatch for {(batch, width, in_place)}"
+        if not in_place:
+            assert torch.equal(cand_in.view(torch.int32), probs.view(torch.int32))
+"""
+    env = {**os.environ, "TRITON_INTERPRET": "1", "CUDA_VISIBLE_DEVICES": ""}
+    subprocess.run([sys.executable, "-c", script], env=env, check=True)
 
 
 @_CUDA_SKIP
