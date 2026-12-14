@@ -1151,17 +1151,23 @@ def test_mxfp4_indexer_component_query_start_loc_validation_and_fake_op(monkeypa
     def _inv_with_qsl(caps, *, query_start_loc=None, request_ids=None, **_kw):
         return object()
 
-    def _inv_without_qsl(caps, *, request_ids=None, **_kw):
+    def _inv_with_var_kwargs(caps, **tensors):
+        return object()
+
+    def _inv_without_qsl(caps, *, request_ids=None):
         return object()
 
     monkeypatch.setattr(comp.dsa, "bind", _bind_with_qsl)
     monkeypatch.setattr(comp.dsa, "invocation_from_tensors", _inv_with_qsl)
     assert comp.supports_mxfp4_query_start_loc() is True
-    # Missing query_start_loc on invocation_from_tensors disables support.
+    # Real b12x dsa.invocation_from_tensors(caps, **tensors) uses VAR_KEYWORD and must be accepted.
+    monkeypatch.setattr(comp.dsa, "invocation_from_tensors", _inv_with_var_kwargs)
+    assert comp.supports_mxfp4_query_start_loc() is True
+    # Missing query_start_loc (and no **kwargs) on invocation_from_tensors disables support.
     monkeypatch.setattr(comp.dsa, "invocation_from_tensors", _inv_without_qsl)
     assert comp.supports_mxfp4_query_start_loc() is False
     monkeypatch.setattr(comp.dsa, "bind", _bind_without_qsl)
-    monkeypatch.setattr(comp.dsa, "invocation_from_tensors", _inv_with_qsl)
+    monkeypatch.setattr(comp.dsa, "invocation_from_tensors", _inv_with_var_kwargs)
     assert comp.supports_mxfp4_query_start_loc() is False
 
     # Passing both request_ids and query_start_loc to _select raises ValueError.

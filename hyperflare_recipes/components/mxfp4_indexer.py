@@ -24,6 +24,14 @@ def _bind_accepts_param(fn, name: str) -> bool:
         return False
 
 
+def _callable_accepts_kwarg(fn, name: str) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
 def supports_wide_mxfp4_indexer() -> bool:
     """Return True when the installed b12x MXFP4 indexer supports 2048-row batches.
 
@@ -43,7 +51,7 @@ def supports_mxfp4_query_start_loc() -> bool:
     """Return True when public ``b12x.attention.dsa_indexer`` accepts ``query_start_loc``."""
     return (
         _bind_accepts_param(dsa.bind, "query_start_loc")
-        and _bind_accepts_param(dsa.invocation_from_tensors, "query_start_loc")
+        and _callable_accepts_kwarg(dsa.invocation_from_tensors, "query_start_loc")
     )
 
 
@@ -260,9 +268,9 @@ class PreparedMXFP4Indexer:
                 raise ValueError("indexer query_start_loc must match the prepared contract")
             active_request_ids = None
             active_query_start_loc = None
+            query_device = query.device if query is not None else quantized[0].device
             if self.uses_multiquery:
                 query_rows = query.shape[0] if query is not None else self.layouts["q_mxfp4"][0][0]
-                query_device = query.device if query is not None else quantized[0].device
                 if self.has_request_ids:
                     if request_ids is None:
                         raise ValueError("indexer request_ids must match the prepared contract")
@@ -289,7 +297,7 @@ class PreparedMXFP4Indexer:
                 layout = self.layouts[name]
                 if layout is None:
                     return None
-                return torch.empty_strided(layout[0], layout[1], dtype=layout[2], device=query.device)
+                return torch.empty_strided(layout[0], layout[1], dtype=layout[2], device=query_device)
             if quantized is None:
                 packed, scales = allocate("q_mxfp4"), allocate("q_scales")
                 _quantize(query, packed, scales, self.plan.handle)
@@ -297,7 +305,7 @@ class PreparedMXFP4Indexer:
                 packed, scales = quantized
             output = allocate("output_indices")
             candidates_out, counts_out = allocate("candidate_output"), allocate("candidate_output_lengths")
-            scratch, = (torch.empty(shape, dtype=dtype, device=query.device) for shape, dtype in self.scratch_layout)
+            scratch, = (torch.empty(shape, dtype=dtype, device=query_device) for shape, dtype in self.scratch_layout)
             _select(packed, scales, weights, self.cache, active_pages, lengths, active, output, scratch,
                     candidates, counts, candidates_out, counts_out, active_request_ids, self.plan.handle,
                     active_query_start_loc)

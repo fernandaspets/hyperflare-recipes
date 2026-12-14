@@ -1099,6 +1099,8 @@ class PreparedAttention:
                 width_cap=width_cap,
                 page_table_stride0=metadata.page_table.stride(0),
             )
+            # RoCE row-sharding can index_select per-token metadata.requests, whereas CSR
+            # query_start_loc requires contiguous global query rows and therefore excludes sharded prefill.
             self.use_query_start_loc = (
                 not self.use_request_page_table
                 and _should_use_query_start_loc(
@@ -1112,6 +1114,8 @@ class PreparedAttention:
                     page_table_stride0=metadata.page_table.stride(0),
                 )
             )
+            if self.use_query_start_loc and idx_tokens > self.indexer_query_rows:
+                raise ValueError("CSR query_start_loc indexing requires a single-chunk selector")
             decl_request_ids = (
                 metadata.requests[:idx_tokens].clamp(0, num_requests - 1).to(torch.int32).contiguous()
                 if self.use_request_page_table
@@ -1625,7 +1629,6 @@ class PreparedAttention:
                 selected, candidates, candidate_counts = self._run_selectors(
                     index_query, index_weights, m, m.token_page_table, geometry.lengths,
                     geometry.active_width, candidates, candidate_counts,
-                    req_source=m.requests[:source.shape[0]],
                 )
         return (query, window_cache, (selected, candidates, candidate_counts), geometry, layer_angles, records)
 
@@ -1640,20 +1643,24 @@ class PreparedAttention:
         candidates,
         candidate_counts,
         *,
-        req_source,
+        shard_inputs=None,
+        rank_rows=None,
         quantized_list=None,
     ):
         use_req_table = getattr(self, "use_request_page_table", False)
         use_qstart_table = getattr(self, "use_query_start_loc", False)
         use_req_any = use_req_table and any(getattr(sel, "uses_multiquery", False) for sel in self.selectors)
         use_qstart_any = use_qstart_table and any(getattr(sel, "uses_multiquery", False) for sel in self.selectors)
-        if use_qstart_any and len(self.selectors) != 1:
-            raise ValueError("CSR query_start_loc indexing requires a single-chunk selector")
-        selector_req_ids = (
-            req_source.clamp(0, metadata.page_table.shape[0] - 1).to(torch.int32).contiguous()
-            if use_req_any
-            else None
-        )
+        total_rows = index_query.shape[0]
+        if use_req_any:
+            req_source = (
+                shard_inputs.requests
+                if shard_inputs is not None and shard_inputs.requests is not None
+                else (metadata.requests if rank_rows is None else rank_rows(metadata.requests))
+            )[:total_rows]
+            selector_req_ids = req_source.clamp(0, metadata.page_table.shape[0] - 1).to(torch.int32).contiguous()
+        else:
+            selector_req_ids = None
         selector_qstart = (
             metadata.query_start_loc.to(torch.int32).contiguous()
             if use_qstart_any
@@ -1663,7 +1670,6 @@ class PreparedAttention:
         step = getattr(self, "indexer_query_rows", None)
         if step is None:
             step = indexer_query_rows_for_layer(self.layer, self.candidate_source)
-        total_rows = index_query.shape[0]
         for ordinal, selector in enumerate(self.selectors):
             first = ordinal * step
             last = min(total_rows, first + step)
@@ -1849,15 +1855,10 @@ class PreparedAttention:
                     index_query = self._project_index_q_with_rope(query_low, index_layer_angles, source.shape[0])
                     index_weights = self.index_weight(source)
                     index_weights.mul_(128 ** -.5 * 32 ** -.5)
-                req_source = (
-                    shard_inputs.requests
-                    if shard_inputs is not None and shard_inputs.requests is not None
-                    else rank_rows(m.requests)
-                )[:source.shape[0]]
                 selected, candidates, candidate_counts = self._run_selectors(
                     index_query, index_weights, m, page_table, lengths,
                     geometry.active_width, candidates, candidate_counts,
-                    req_source=req_source, quantized_list=quantized_list,
+                    shard_inputs=shard_inputs, rank_rows=rank_rows, quantized_list=quantized_list,
                 )
                 dependency = selected
         if self.concurrent_query is not None:
