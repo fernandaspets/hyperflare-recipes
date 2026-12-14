@@ -550,7 +550,12 @@
     (`--ep-combine-codec mxfp8`, `--ep-dispatch-codec bf16`,
     `--ep-expert-layout contiguous`, and chunks exceeding `ep_max_local_tokens`),
     and profile auxiliary-stream SM co-residency between `PreparedEpAllToAll`
-    and `PreparedMLP` shared experts. Close when locked multi-GPU replay,
+    and `PreparedMLP` shared experts. For `--ep-hetero-recv-tokens`, land and
+    verify `local-inference-lab/flashinfer#501` (`prepared_moe_mxfp8_live_out`
+    and `state.bind(..., live_tokens=...)`) and run SM120 Layer 2/3
+    qualification measuring before/after `dynamic_tile_m` / `csf_inline_scales`
+    tile selection, 4 -> 19 obligation cold-tuning time, padded-tail parity,
+    and serving latency. Close when locked multi-GPU replay,
     export, and native serving pass on qualified SM120 topologies.
 
 [ ] Complete contract approval, companion runtime wiring, and SM120

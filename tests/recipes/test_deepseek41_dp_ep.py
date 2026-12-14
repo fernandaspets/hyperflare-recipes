@@ -2226,6 +2226,8 @@ def test_split_mhc_dp_ep_threads_ffn_sinkhorn_dependency_to_ep_dispatch():
             fx_ep.ep_values = torch.empty((strip_tokens * 2, 8), dtype=torch.bfloat16)
             fx_ep.ep_scales = None
             fx_ep._dummy_scale = torch.empty((1,), dtype=torch.uint8)
+            fx_ep.ep_valid_tokens = None
+            fx_ep._dummy_valid_tokens = torch.zeros((1,), dtype=torch.int32)
             fx_ep.ep_topk_ids = torch.empty((strip_tokens * 2, 2), dtype=torch.int32)
             fx_ep.ep_topk_weights = torch.empty((strip_tokens * 2, 2), dtype=torch.float32)
             fx_layer.ep_a2a = fx_ep

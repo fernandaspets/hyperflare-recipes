@@ -3118,12 +3118,7 @@ class PreparedEpAllToAll:
     def finish_dispatch(self, pending, *, dependencies=()):
         source, topk_ids, topk_weights, live, token = pending
         scales_arg = self.ep_scales if self.ep_scales is not None else self._dummy_scale
-        valid_arg = getattr(self, "ep_valid_tokens", None)
-        if valid_arg is None:
-            valid_arg = getattr(self, "_dummy_valid_tokens", None)
-        if valid_arg is None:
-            valid_arg = persistent_zeros((1,), torch.int32, live.device)
-            self._dummy_valid_tokens = valid_arg
+        valid_arg = self.ep_valid_tokens if self.ep_valid_tokens is not None else self._dummy_valid_tokens
         _ep_dispatch_wait(
             live,
             token,

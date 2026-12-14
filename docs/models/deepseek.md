@@ -95,7 +95,13 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
     dispatch onto the main stream if contention appears.
     `--ep-hetero-recv-tokens N` sets the minimum cross-rank total EP MoE receive
     token capacity per rank graph for heterogeneous waves (summed across all
-    ranks, at most `world_size * 4,096`; `0` disables the floor). Defaults
+    ranks, at most `world_size * 4,096`; `0` disables the floor). When active,
+    `PreparedLayer` selects crossover-split P5 MoE `benchmark_live_tokens`
+    tuning representatives (expanding a C1024 hetero-EP catalog from 4 to 19
+    P5 MoE tuning obligations and requiring re-export of prior `--dp-ep` cores)
+    and forwards `PreparedEpAllToAll.ep_valid_tokens` into prequantized MXFP8
+    `PreparedRoutedExperts` execution when `b12x.moe.fused_moe.prepared_moe_mxfp8_live_out`
+    (`local-inference-lab/flashinfer#501`) is available. Defaults
     preserve checkpoint precision (`mxfp8` dispatch matching `W4A8_MX` MoE
     activations, lossless `bf16` combine, `interleaved` expert layout, and `0`
     heterogeneous receive floor) and record derived `ep_max_local_tokens`

@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
+# SPDX-License-Identifier: Apache-2.0
+
 """Unit tests for forwarding EP ep_valid_tokens into live-token MXFP8 MoE execution."""
 
 from __future__ import annotations
@@ -129,6 +133,31 @@ def test_prepared_routed_experts_dispatches_live_tokens_with_fallback(monkeypatc
     assert moe_mod.supports_live_tokens_mxfp8() is False
     experts(src, ids, wts, a_scales=sc, live_tokens=live)
     assert calls[-1][0] == "base"
+
+    # Non-MXFP8 functional paths and eager/bound mode fail closed when live_tokens is passed.
+    bf16_experts = object.__new__(moe_mod.PreparedRoutedExperts)
+    bf16_experts.output = None
+    bf16_experts.output_layout = ((4, 32), (32, 1), torch.bfloat16)
+    bf16_experts.workspace_nbytes = 16
+    bf16_experts.scale_layouts = ()
+    bf16_experts.scale_inputs = []
+    bf16_experts.integrated_routing = False
+    bf16_experts.prequantized_input = False
+    bf16_experts.grouped_output = False
+    bf16_experts.plan = SimpleNamespace(handle=7)
+    bf16_experts.precision = {"a4_prefill": None}
+    with pytest.raises(ValueError, match="live_tokens requires functional prequantized MXFP8"):
+        bf16_experts(torch.zeros((4, 32), dtype=torch.bfloat16), ids, wts, live_tokens=live)
+
+    bf16_experts.integrated_routing = True
+    with pytest.raises(ValueError, match="live_tokens requires functional prequantized MXFP8"):
+        bf16_experts(torch.zeros((4, 32), dtype=torch.bfloat16), ids, wts, live_tokens=live)
+
+    bound_experts = object.__new__(moe_mod.PreparedRoutedExperts)
+    bound_experts.output = torch.zeros((4, 32), dtype=torch.bfloat16)
+    bound_experts.binding = object()
+    with pytest.raises(ValueError, match="live_tokens requires functional prequantized MXFP8"):
+        bound_experts(live_tokens=live)
 
 
 def test_benchmark_call_forwards_live_tokens_only_when_supported(monkeypatch):

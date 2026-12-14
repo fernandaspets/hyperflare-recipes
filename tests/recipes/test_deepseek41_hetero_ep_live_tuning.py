@@ -65,7 +65,7 @@ def test_expert_benchmark_inputs_pads_tail_routes_and_weights(monkeypatch):
     assert torch.all(inputs.router.weights[12:] == 0)
 
 
-def test_expert_benchmark_inputs_clamps_full_or_oversized_live_tokens_and_validates(monkeypatch):
+def test_expert_benchmark_inputs_normalizes_full_and_rejects_oversized_live_tokens(monkeypatch):
     import b12x.moe.fused_moe.workloads as workloads
 
     seen_tokens = []
@@ -77,7 +77,7 @@ def test_expert_benchmark_inputs_clamps_full_or_oversized_live_tokens_and_valida
     monkeypatch.setattr(workloads, "make_tuning_routes", fake_make_tuning_routes)
 
     source = torch.zeros((32, 16), dtype=torch.bfloat16)
-    for value in (None, 32, 64):
+    for value in (None, 32):
         inputs = ExpertBenchmarkInputs(
             source,
             experts=8,
@@ -86,7 +86,16 @@ def test_expert_benchmark_inputs_clamps_full_or_oversized_live_tokens_and_valida
             benchmark_live_tokens=value,
         )
         assert inputs.benchmark_live_tokens is None
-    assert seen_tokens == [32, 32, 32]
+    assert seen_tokens == [32, 32]
+
+    with pytest.raises(ValueError, match="must not exceed token capacity"):
+        ExpertBenchmarkInputs(
+            source,
+            experts=8,
+            top_k=2,
+            allocate_router=_fake_allocate_router,
+            benchmark_live_tokens=64,
+        )
 
     for bad in (0, -4, True, 1.5):
         with pytest.raises(ValueError, match="benchmark_live_tokens must be a positive integer"):
@@ -159,7 +168,36 @@ def test_prepared_routed_experts_sets_tuning_live_tokens_invocation_key(monkeypa
         session=object(), name="layer0.experts", benchmark_live_tokens=32,
     )
     assert captured["invocation"]["tuning_live_tokens"] == 32
+    assert captured["invocation"]["tuning_live_tokens_binding"] is False
     assert captured["requests"][0]["benchmark_call"].keywords["benchmark_live_tokens"] == 32
+
+    # Prequantized MXFP8 builds distinguish P5 cache keys when prepared_moe_mxfp8_live_out is present vs absent.
+    mxfp8_src = torch.zeros((128, 64), dtype=torch.float8_e4m3fn)
+    mxfp8_scales = torch.full((128, 2), 127, dtype=torch.uint8)
+    monkeypatch.setattr(fused_moe, "prepared_moe_mxfp8_live_out", lambda *a: None, raising=False)
+    captured.clear()
+    moe.PreparedRoutedExperts(
+        mxfp8_src, experts, ids, weights, output,
+        session=object(), name="layer0.experts", a_scales=mxfp8_scales, benchmark_live_tokens=32,
+    )
+    assert captured["invocation"]["tuning_live_tokens"] == 32
+    assert captured["invocation"]["tuning_live_tokens_binding"] is True
+
+    monkeypatch.setattr(fused_moe, "prepared_moe_mxfp8_live_out", None, raising=False)
+    captured.clear()
+    moe.PreparedRoutedExperts(
+        mxfp8_src, experts, ids, weights, output,
+        session=object(), name="layer0.experts", a_scales=mxfp8_scales, benchmark_live_tokens=32,
+    )
+    assert captured["invocation"]["tuning_live_tokens"] == 32
+    assert captured["invocation"]["tuning_live_tokens_binding"] is False
+
+    # Oversized benchmark_live_tokens > source.shape[0] fails closed.
+    with pytest.raises(ValueError, match="must not exceed token capacity"):
+        moe.PreparedRoutedExperts(
+            source, experts, ids, weights, output,
+            session=object(), name="layer0.experts", benchmark_live_tokens=256,
+        )
 
     captured.clear()
     moe.PreparedRoutedExperts(
@@ -167,6 +205,7 @@ def test_prepared_routed_experts_sets_tuning_live_tokens_invocation_key(monkeypa
         session=object(), name="layer0.experts", benchmark_live_tokens=128,
     )
     assert "tuning_live_tokens" not in captured["invocation"]
+    assert "tuning_live_tokens_binding" not in captured["invocation"]
     assert captured["requests"][0]["benchmark_call"].keywords["benchmark_live_tokens"] is None
 
 
@@ -296,9 +335,53 @@ def test_dp_ep_benchmark_live_tokens_boundaries_and_validation():
 
 
 def test_dp_ep_benchmark_live_tokens_c1024_obligation_delta_vs_fixed_1024_floor():
+    from dataclasses import replace
+    from ignition.components.capacity import proposal_shapes
+    from ignition.parameters import SpeculationParameters
+    from hyperflare_recipes.recipes.deepseek41.bootstrap import PreparationConfig
     from hyperflare_recipes.recipes.deepseek41.decoder import _dp_ep_benchmark_live_tokens
 
-    # Wide C1024 (D=5/W=6 + wide packed prefill) hetero-EP MoE shapes:
+    # Derive standard DP-EP (64/rank) catalog shapes directly from PreparationConfig so
+    # catalog updates in bootstrap.py are exercised automatically.
+    base = PreparationConfig()
+    cfg64 = PreparationConfig(
+        devices=(0, 1, 2, 3),
+        parameters=replace(
+            base.parameters,
+            dp_ep=True,
+            max_concurrency_per_rank=64,
+            ep_hetero_recv_tokens=12288,
+            packed_prefill=True,
+            speculation=SpeculationParameters(
+                draft_tokens=5,
+                max_draft_tokens=7,
+                token_capacity=384,
+                packed_verification=True,
+                draft_prefix_selection="gpu",
+                graph_budget=64,
+            ),
+        ),
+    )
+    cfg_decode_tokens = sorted(
+        {*cfg64.batch_capacities, *(tokens for _, tokens in cfg64.packed_speculative_shapes)}
+    )
+    cfg_prefill_tokens = sorted(
+        {*cfg64.prefill_capacities, *(packed for _, _, packed in cfg64.packed_prefill_shapes)}
+    )
+    cfg_draft_tokens = sorted({b * cfg64.draft_block_size for b, _ in proposal_shapes(cfg64.max_active, cfg64.draft_tokens)})
+    assert cfg_decode_tokens and cfg_prefill_tokens and cfg_draft_tokens
+    for t in cfg_decode_tokens:
+        live = _dp_ep_benchmark_live_tokens(
+            world_size=4, max_local_tokens=t, max_ep_tokens=max(4 * t, 12288), num_experts=96, top_k=6
+        )
+        assert live is None or 0 < live < max(4 * t, 12288)
+    for t in cfg_draft_tokens:
+        live = _dp_ep_benchmark_live_tokens(
+            world_size=4, max_local_tokens=t, max_ep_tokens=max(4 * t, 5120), num_experts=32, top_k=3
+        )
+        assert live is None or 0 < live < max(4 * t, 5120)
+
+    # Wide C1024 (256/rank, D=5/W=6 + wide packed prefill) hetero-EP MoE shapes:
     # (max_local_tokens, max_ep_tokens, num_experts, top_k, reserve_sms)
     target_decode_verify = [
         (t, 12288, 96, 6, 2)

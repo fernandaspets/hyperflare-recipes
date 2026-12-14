@@ -13,6 +13,30 @@ from ignition.preparation.scratch import planned_scratch
 from ignition.preparation.tuning import benchmark_resource
 
 
+def supports_live_tokens_mxfp8() -> bool:
+    """True when installed b12x fused_moe exports prepared_moe_mxfp8_live_out."""
+    from b12x.moe import fused_moe
+
+    return callable(getattr(fused_moe, "prepared_moe_mxfp8_live_out", None))
+
+
+def normalize_benchmark_live_tokens(benchmark_live_tokens: int | None, tokens: int) -> int | None:
+    """Validate benchmark_live_tokens in [1, tokens], returning None when omitted or equal to tokens."""
+    if benchmark_live_tokens is None:
+        return None
+    if (
+        isinstance(benchmark_live_tokens, bool)
+        or not isinstance(benchmark_live_tokens, int)
+        or benchmark_live_tokens < 1
+    ):
+        raise ValueError("benchmark_live_tokens must be a positive integer")
+    if benchmark_live_tokens > tokens:
+        raise ValueError(
+            f"benchmark_live_tokens ({benchmark_live_tokens}) must not exceed token capacity ({tokens})"
+        )
+    return benchmark_live_tokens if benchmark_live_tokens < tokens else None
+
+
 class ExpertBenchmarkInputs:
     """Deterministic activation and routing cases outside serving storage."""
 
@@ -31,16 +55,10 @@ class ExpertBenchmarkInputs:
             raise ValueError(
                 f"EP expert layout must be 'interleaved' or 'contiguous', got {ep_expert_layout!r}"
             )
-        if benchmark_live_tokens is not None and (
-            isinstance(benchmark_live_tokens, bool)
-            or not isinstance(benchmark_live_tokens, int)
-            or benchmark_live_tokens < 1
-        ):
-            raise ValueError("benchmark_live_tokens must be a positive integer")
         self.ep_local_world_size = ep_local_world_size
         self.ep_expert_layout = ep_expert_layout
         tokens, hidden = source.shape
-        live_n = benchmark_live_tokens if (benchmark_live_tokens is not None and benchmark_live_tokens < tokens) else None
+        live_n = normalize_benchmark_live_tokens(benchmark_live_tokens, int(tokens))
         self.benchmark_live_tokens = live_n
         self.live_tokens = (
             torch.tensor([live_n], dtype=torch.int32, device=source.device)
@@ -158,8 +176,6 @@ def benchmark_call(state, *, source, experts, top_k, session, name, workspace,
                    allocate_router, router_plan, precision=None, integrated_query=None, output_template=None,
                    a_scales=None, ep_local_world_size: int = 1, ep_expert_layout: str = "interleaved",
                    benchmark_live_tokens: int | None = None):
-    from b12x.moe import fused_moe
-
     operands = benchmark_resource(session, ("moe_inputs", name),
         lambda: ExpertBenchmarkInputs(source, experts=experts.num_experts,
             top_k=top_k, allocate_router=allocate_router, router_plan=router_plan,
@@ -173,7 +189,7 @@ def benchmark_call(state, *, source, experts, top_k, session, name, workspace,
         if (
             operands.live_tokens is not None
             and operands.a_scales is not None
-            and callable(getattr(fused_moe, "prepared_moe_mxfp8_live_out", None))
+            and supports_live_tokens_mxfp8()
         )
         else {}
     )

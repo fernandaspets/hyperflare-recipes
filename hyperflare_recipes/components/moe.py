@@ -45,9 +45,7 @@ def supports_route_topk_ep_local() -> bool:
     return _callable_has_parameter(fused_moe.RouteTopKInvocation, "ep_world_size")
 
 
-def supports_live_tokens_mxfp8() -> bool:
-    """True when installed b12x fused_moe exports prepared_moe_mxfp8_live_out."""
-    return callable(getattr(fused_moe, "prepared_moe_mxfp8_live_out", None))
+supports_live_tokens_mxfp8 = moe_fixtures.supports_live_tokens_mxfp8
 
 
 def supports_execution_ep_local() -> bool:
@@ -429,16 +427,8 @@ class PreparedRoutedExperts:
             raise ValueError(
                 f"EP expert layout must be 'interleaved' or 'contiguous', got {ep_expert_layout!r}"
             )
-        if benchmark_live_tokens is not None and (
-            isinstance(benchmark_live_tokens, bool)
-            or not isinstance(benchmark_live_tokens, int)
-            or benchmark_live_tokens < 1
-        ):
-            raise ValueError("benchmark_live_tokens must be a positive integer")
-        resolved_bench_live = (
-            benchmark_live_tokens
-            if (benchmark_live_tokens is not None and benchmark_live_tokens < int(source.shape[0]))
-            else None
+        resolved_bench_live = moe_fixtures.normalize_benchmark_live_tokens(
+            benchmark_live_tokens, int(source.shape[0])
         )
         integrated_query = router.plan.query if self.route_inputs else None
         ep_invocation = {
@@ -459,10 +449,19 @@ class PreparedRoutedExperts:
         self.scale_plan = fused_moe.plan_scale_expansion(
             experts, routes=ids.numel(), ids_dtype=ids.dtype, invocation=scale_invocation,
         ) if experts.has_csf_blocks else None
+        live_binding_extras = (
+            {"tuning_live_tokens_binding": bool(self.prequantized_input and supports_live_tokens_mxfp8())}
+            if resolved_bench_live is not None
+            else {}
+        )
         invocation = (
             scale_invocation
-            if a4_prefill_terms is None
-            else FrozenMapping({**scale_invocation, "a4_prefill_terms": a4_prefill_terms})
+            if (a4_prefill_terms is None and not live_binding_extras)
+            else FrozenMapping({
+                **scale_invocation,
+                **({"a4_prefill_terms": a4_prefill_terms} if a4_prefill_terms is not None else {}),
+                **live_binding_extras,
+            })
         )
         ep_capacity_kwargs = (
             {"ep_local_world_size": ep_local_world_size}
@@ -682,6 +681,8 @@ class PreparedRoutedExperts:
             storage = [torch.empty_strided(shape, stride, dtype=dtype, device=source.device)
                        for shape, stride, dtype in self.scale_layouts]
             if self.integrated_routing:
+                if live_tokens is not None:
+                    raise ValueError("live_tokens requires functional prequantized MXFP8 expert preparation")
                 if router_logits is None or selected_logits is None:
                     raise ValueError("integrated experts require router logits and selected-logit destinations")
                 options = self.router.runtime_options(image_mask=image_mask, num_valid_tokens=num_valid_tokens)
@@ -692,17 +693,20 @@ class PreparedRoutedExperts:
             elif getattr(self, "prequantized_input", False):
                 if a_scales is None:
                     raise ValueError("prequantized functional experts require a_scales")
-                live_op = getattr(fused_moe, "prepared_moe_mxfp8_live_out", None)
-                if live_tokens is not None and callable(live_op):
-                    live_op(source, a_scales, weights, ids, output, scratch, self.scale_inputs, storage,
+                if live_tokens is not None and supports_live_tokens_mxfp8():
+                    fused_moe.prepared_moe_mxfp8_live_out(
+                        source, a_scales, weights, ids, output, scratch, self.scale_inputs, storage,
                         self.plan.handle, True, None, None, None, None, None, False,
-                        self.precision.get("a4_prefill"), live_tokens)
+                        self.precision.get("a4_prefill"), live_tokens,
+                    )
                 else:
                     prepared_moe_mxfp8_out(source, a_scales, weights, ids, output, scratch, self.scale_inputs, storage,
                         self.plan.handle, True, None, None, None, None, None, False,
                         self.precision.get("a4_prefill"))
             elif a_scales is not None:
                 raise ValueError("a_scales requires prequantized MXFP8 expert preparation")
+            elif live_tokens is not None:
+                raise ValueError("live_tokens requires functional prequantized MXFP8 expert preparation")
             elif prequant_a_values is not None and prequant_a_scales is not None:
                 prepared_moe_prequant_out(source, prequant_a_values, prequant_a_scales, weights, ids, output,
                     scratch, self.scale_inputs, storage, self.plan.handle, True, None, None, None, None, None,
@@ -716,6 +720,8 @@ class PreparedRoutedExperts:
 
                 return WeightedGroupSource(output, weights, ids, self.num_experts)
             return output
+        if live_tokens is not None:
+            raise ValueError("live_tokens requires functional prequantized MXFP8 expert preparation")
         fused_moe.run(binding=self.binding)
         return self.output
 
