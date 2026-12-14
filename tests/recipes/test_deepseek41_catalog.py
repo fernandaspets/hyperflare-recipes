@@ -1148,3 +1148,28 @@ def test_exported_speculative_widths_for_split_speculative_drafts():
     assert max(t for _, _, t in high_split5_ref.packed_speculative_depth_shapes) == 384
     assert max(w for _, w, _ in high_both_ref.packed_speculative_depth_shapes) == 8
     assert max(t for _, _, t in high_both_ref.packed_speculative_depth_shapes) == 512
+
+
+def test_split_packed_shapes_preserves_narrow_batch_4_and_6_at_drafts_1():
+    from hyperflare_recipes.recipes.deepseek41.bootstrap import _plan_speculative_packed_schedule
+    from hyperflare_recipes.recipes.deepseek41.config import (
+        _split_packed_shapes,
+        narrow_packed_speculative_shapes,
+    )
+
+    narrow_w8 = narrow_packed_speculative_shapes(32, 8)
+    assert all(p >= 12 for b, p in narrow_w8 if b == 4)
+    assert all(p >= 16 for b, p in narrow_w8 if b == 6)
+
+    split_d1 = _split_packed_shapes(narrow_w8, split_draft_tokens=1)
+    batches = {b for b, _ in split_d1}
+    assert batches == {b for b, _ in narrow_w8}
+    assert (4, 8) in split_d1
+    assert (6, 12) in split_d1
+    assert all(b + 1 <= p <= b * 2 for b, p in split_d1)
+
+    plan = _plan_speculative_packed_schedule(narrow_w8, "split", draft_tokens=7, split_draft_tokens=1)
+    assert 4 in plan.split_proposal_batches
+    assert 6 in plan.split_proposal_batches
+    assert (4, 8) in plan.split_packed
+    assert (6, 12) in plan.split_packed

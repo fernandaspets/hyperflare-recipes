@@ -704,11 +704,25 @@ def _split_packed_shapes(
     packed_shapes: tuple[tuple[int, int], ...],
     split_draft_tokens: int,
 ) -> tuple[tuple[int, int], ...]:
-    """Filter split verification geometry only for an explicitly shallow draft depth."""
+    """Filter split verification geometry only for an explicitly shallow draft depth.
+
+    Preserves every batch bucket present in ``packed_shapes``: if filtering
+    ``packed <= batch * (split_draft_tokens + 1)`` removes every rung for a
+    batch (for example narrow ``batch=4`` starting at 12 or ``batch=6``
+    starting at 16 when ``split_draft_tokens == 1``), retain
+    ``(batch, batch * (split_draft_tokens + 1))`` so that batch keeps a
+    full-wave split verifier.
+    """
     if not split_draft_tokens:
         return tuple(packed_shapes)
     width = split_draft_tokens + 1
-    return tuple((batch, packed) for batch, packed in packed_shapes if packed <= batch * width)
+    filtered = [(batch, packed) for batch, packed in packed_shapes if packed <= batch * width]
+    present_batches = {batch for batch, _ in filtered}
+    for batch in sorted({b for b, _ in packed_shapes} - present_batches):
+        cap = batch * width
+        if cap >= batch + 1:
+            filtered.append((batch, cap))
+    return tuple(sorted(set(filtered)))
 
 
 def split_speculative_storage_bytes(
