@@ -1221,6 +1221,102 @@ def test_create_ep_all_to_all_runtime_forwards_alias_from_when_supported(monkeyp
     )
     assert legacy_calls == [(1792, 3)]
 
+    partial_calls = []
+
+    class _PartialAliasEp:
+        def __init__(
+            self, group, device, *, max_local_tokens, hidden_size, local_experts,
+            topk, dispatch_codec, combine_codec, expert_layout, num_banks, ipc=None,
+            alias_from=None,
+        ):
+            partial_calls.append((alias_from, max_local_tokens, topk))
+
+    monkeypatch.setattr(pcie, "EpAllToAll", _PartialAliasEp, raising=False)
+    assert ep_all_to_all_supports_alias() is False
+    create_ep_all_to_all_runtime(
+        None, "cuda:0", max_local_tokens=1792, hidden_size=5120, local_experts=16,
+        topk=3, num_banks=4, alias_from=owner,
+    )
+    assert partial_calls == [(None, 1792, 3)]
+
+
+def test_bootstrap_draft_ep_alias_lifecycle_no_mtp_and_fail_closed(monkeypatch):
+    """Verify --no-mtp guard, fail-closed is_aliased check, and aliased teardown/accounting."""
+    from types import SimpleNamespace
+    from hyperflare_recipes.recipes.deepseek41 import bootstrap as ds_boot
+
+    shard = SimpleNamespace(world_size=4)
+    owner = SimpleNamespace(
+        is_aliased=False,
+        slab_bytes=1024,
+        resets=0,
+        zero_ranges=lambda: [("owner", 0, 1024)],
+    )
+    owner.reset_state = lambda: setattr(owner, "resets", owner.resets + 1)
+
+    # 1. --no-mtp (weights.config.draft is None) must not fail with AttributeError.
+    no_mtp_cfg = SimpleNamespace(
+        dp_ep=True, dspark=False, is_dfly2=False, request_capacity=32, draft_block_size=1,
+        ep_dispatch_codec="mxfp8", ep_combine_codec="bf16", ep_expert_layout="interleaved",
+    )
+    no_mtp_weights = SimpleNamespace(config=SimpleNamespace(text={"hidden_size": 5120, "num_experts_per_tok": 6}, draft=None))
+    assert ds_boot._create_draft_ep_collective(
+        None, "cuda:0", config=no_mtp_cfg, weights=no_mtp_weights, shard=shard,
+        ep_collective=owner, ep_max_local=2048, peer_storage=None,
+    ) is None
+
+    # 2. Aliasing-capable build that fails to set is_aliased=True must fail closed.
+    mtp_cfg = SimpleNamespace(
+        dp_ep=True, dspark=True, is_dfly2=False, request_capacity=32, draft_block_size=7,
+        ep_dispatch_codec="mxfp8", ep_combine_codec="bf16", ep_expert_layout="interleaved",
+    )
+    mtp_weights = SimpleNamespace(
+        config=SimpleNamespace(
+            text={"hidden_size": 5120, "num_experts_per_tok": 6},
+            draft=SimpleNamespace(experts=128, top_k=3),
+        )
+    )
+    monkeypatch.setattr(ds_boot, "ep_all_to_all_supports_alias", lambda: True)
+    monkeypatch.setattr(
+        ds_boot,
+        "create_ep_all_to_all_runtime",
+        lambda *a, **kw: SimpleNamespace(is_aliased=False, slab_bytes=512),
+    )
+    with pytest.raises(RuntimeError, match="is_aliased=False"):
+        ds_boot._create_draft_ep_collective(
+            None, "cuda:0", config=mtp_cfg, weights=mtp_weights, shard=shard,
+            ep_collective=owner, ep_max_local=2048, peer_storage=None,
+        )
+
+    # 3. Successful alias engages is_aliased=True and skips duplicate reset/slab/zero_ranges,
+    #    while ordering draft_ep_collective before owner in close_ep_runtimes.
+    aliased_draft = SimpleNamespace(
+        is_aliased=True,
+        slab_bytes=512,
+        resets=0,
+        zero_ranges=lambda: [("draft", 0, 512)],
+    )
+    aliased_draft.reset_state = lambda: setattr(aliased_draft, "resets", aliased_draft.resets + 1)
+    monkeypatch.setattr(ds_boot, "create_ep_all_to_all_runtime", lambda *a, **kw: aliased_draft)
+    got = ds_boot._create_draft_ep_collective(
+        None, "cuda:0", config=mtp_cfg, weights=mtp_weights, shard=shard,
+        ep_collective=owner, ep_max_local=2048, peer_storage=None,
+    )
+    assert got is aliased_draft
+
+    synced = []
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda dev: synced.append(dev))
+    ep_runtimes, close_ep_runtimes, ep_slab_bytes, ep_zero_ranges = ds_boot._finalize_ep_runtimes(
+        owner, aliased_draft, device="cuda:0", group=None,
+    )
+    assert ep_runtimes == (owner, aliased_draft)
+    assert close_ep_runtimes == (aliased_draft, owner)
+    assert owner.resets == 1
+    assert aliased_draft.resets == 0
+    assert synced == ["cuda:0"]
+    assert ep_slab_bytes == 1024
+    assert ep_zero_ranges == (("owner", 0, 1024),)
+
 
 def test_can_alias_draft_ep_collective_and_recipe_planning_parity(monkeypatch):
     """Planner and bootstrap share one alias gate and honor installed b12x alias support."""

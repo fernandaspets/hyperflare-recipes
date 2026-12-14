@@ -2713,7 +2713,7 @@ class AsyncOrderedCollective:
 
 
 def ep_all_to_all_supports_alias() -> bool:
-    """Return True when the installed `b12x.comm.pcie.EpAllToAll` accepts `alias_from`."""
+    """Return True when the installed `b12x.comm.pcie.EpAllToAll` accepts `alias_from` and `alias_scratch`."""
     import inspect
 
     try:
@@ -2728,7 +2728,7 @@ def ep_all_to_all_supports_alias() -> bool:
         params = inspect.signature(ep_cls.__init__).parameters
     except (TypeError, ValueError):
         return False
-    return "alias_from" in params
+    return "alias_from" in params and "alias_scratch" in params
 
 
 def create_ep_all_to_all_runtime(
@@ -2773,10 +2773,9 @@ def create_ep_all_to_all_runtime(
             params = inspect.signature(ep_cls.__init__).parameters
         except (TypeError, ValueError):
             params = {}
-        if "alias_from" in params:
+        if "alias_from" in params and "alias_scratch" in params:
             kwargs["alias_from"] = alias_from
-            if "alias_scratch" in params:
-                kwargs["alias_scratch"] = bool(alias_scratch)
+            kwargs["alias_scratch"] = bool(alias_scratch)
     return ep_cls(group, device, **kwargs)
 
 
