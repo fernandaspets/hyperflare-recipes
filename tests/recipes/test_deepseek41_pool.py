@@ -216,6 +216,51 @@ def test_interleaved_contract_registers_single_plane_and_preserves_selene_codec_
         (105_216, 8_704, int(c.CodecEncoding.BYTES)),
     ]
 
+    # Protobuf ModelContract round-trip and Selene offset/length/alignment invariants.
+    from google.protobuf.json_format import ParseDict
+    from ignition.preparation import runtime_core_pb2 as wire
+
+    parsed = ParseDict(inter_contract, wire.ModelContract())
+    assert parsed.cache.HasField("codec_layout")
+    prev_end = 0
+    for field in (f for f in parsed.cache.codec_layout.fields if f.buffer == "cache." + INTERLEAVED_KV_SLAB_NAME):
+        enc = c.CodecEncoding(field.encoding)
+        assert field.length > 0
+        assert field.offset >= prev_end
+        assert field.offset + field.length <= slab_region["storage"]["nbytes"]
+        assert field.length % enc.block_bytes == 0
+        assert field.offset % enc.offset_alignment == 0
+        prev_end = field.offset + field.length
+
+
+def test_supports_strided_kv_pages_requires_explicit_public_mla_and_dsa_probes(monkeypatch):
+    from b12x.attention import dsa_indexer as dsa
+    from hyperflare_recipes.components import compressed_mla as comp_mla
+
+    for mla_val, dsa_val, expected in (
+        (True, True, True),
+        (True, False, False),
+        (False, True, False),
+        (False, None, False),
+        (None, False, False),
+        (True, None, False),
+        (None, True, False),
+        (None, None, False),
+    ):
+        if mla_val is None:
+            monkeypatch.delattr(comp_mla.mla, "supports_interleaved_kv_pages", raising=False)
+        else:
+            monkeypatch.setattr(
+                comp_mla.mla, "supports_interleaved_kv_pages", (lambda v=mla_val: v), raising=False
+            )
+        if dsa_val is None:
+            monkeypatch.delattr(dsa, "supports_interleaved_kv_pages", raising=False)
+        else:
+            monkeypatch.setattr(
+                dsa, "supports_interleaved_kv_pages", (lambda v=dsa_val: v), raising=False
+            )
+        assert comp_mla.supports_strided_kv_pages() is expected
+
 
 def test_interleaved_kv_pages_parameter_manifest_and_validation(monkeypatch):
     from types import SimpleNamespace

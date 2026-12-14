@@ -44,26 +44,16 @@ def _is_strided_page_cache(cache: torch.Tensor | None) -> bool:
 
 
 def supports_strided_kv_pages() -> bool:
-    """Return True when installed b12x MLA and DSA indexer support strided interleaved KV slabs."""
+    """Return True when installed b12x MLA and DSA indexer explicitly advertise strided interleaved KV slab support."""
     try:
         from b12x.attention import dsa_indexer as dsa
     except ImportError:
         return False
     mla_probe = getattr(mla, "supports_interleaved_kv_pages", None)
     dsa_probe = getattr(dsa, "supports_interleaved_kv_pages", None)
-    if callable(mla_probe) and callable(dsa_probe):
-        return bool(mla_probe() and dsa_probe())
-    try:
-        dsa_doc = getattr(dsa.bind, "__doc__", "") or ""
-        if not ("non-overlapping" in dsa_doc and "stride(0)" in dsa_doc):
-            return False
-        from b12x.attention._shared.mla import compressed_reference, kv_cache
-        return (
-            hasattr(kv_cache, "cache_block_stride_bytes")
-            and hasattr(compressed_reference, "deepseek_v41_record_nbytes")
-        )
-    except (ImportError, TypeError, ValueError, AttributeError):
+    if not (callable(mla_probe) and callable(dsa_probe)):
         return False
+    return bool(mla_probe() and dsa_probe())
 
 
 def validate_mla_compute_mode(mode):
