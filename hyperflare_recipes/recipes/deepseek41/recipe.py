@@ -261,7 +261,8 @@ class DeepSeek41Parameters(RecipeParameters):
         if (
             self.vision is not None
             and self.vision.language_model_only
-            and bool(context.gpus and all(gpu.capability == (10, 3) for gpu in context.gpus))
+            and context.world_size == 1
+            and any(gpu.capability == (10, 3) for gpu in context.gpus)
         ):
             raise UsageError("DeepSeek V4.1 reference SM103 preparation does not support --language-model-only")
         if self.vocabulary_parallel_sampling:
