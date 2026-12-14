@@ -666,7 +666,7 @@ class SplitLaggedMHC:
         self.experts = None
         self._native_mxfp8_mma = bool(
             self.emit_mxfp8
-            and self.emit_mxfp8_mma
+            and getattr(self, "emit_mxfp8_mma", False)
             and _compile_supports_emit_mxfp8_mma(compile_cluster_post_y_norm)
         )
         ordinal = int(self.device.index or 0)

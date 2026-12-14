@@ -394,3 +394,55 @@ def test_prepared_layer_call_dispatches_on_native_mxfp8_mma_and_preserves_sinkho
             ("attention",),
         ]
         assert seen_attn_kwargs["qkv_encoded_bases"][2] is smma_fallback
+
+
+def test_split_lagged_mhc_finalize_handles_stub_without_emit_mxfp8_mma_attr(monkeypatch):
+    """object.__new__ test stubs omitting emit_mxfp8_mma finalize cleanly with _native_mxfp8_mma=False."""
+    import b12x.norm.mhc as b12x_mhc
+    import b12x.preparation as b12x_prep
+    import hyperflare_recipes.components.mhc_overlap as mhc_overlap
+
+    stub = object.__new__(mhc_overlap.SplitLaggedMHC)
+    stub.experts = None
+    stub.emit_mxfp8 = True
+    stub.device = torch.device("cpu")
+    stub.compile_post_y = False
+    stub.tokens = 1
+    stub.hidden = 5120
+    stub.rms_eps = 1e-6
+    stub.hc_eps = 1e-6
+    stub.sinkhorn_iters = 20
+    monkeypatch.setattr(b12x_prep, "load_programs", lambda _prog: None)
+    monkeypatch.setattr(b12x_mhc, "compile_cluster_post_y_norm", lambda *a, **kw: None)
+    monkeypatch.setattr(mhc_overlap, "_compile_fn_sinkhorn", lambda *a, **kw: (object(), 1))
+    stub._finalize()
+    assert stub._native_mxfp8_mma is False
+    assert stub.native_mxfp8_mma is False
+
+
+def test_mhc_overlap_cuda_inline_mma_test_imports_resolve_without_import_error():
+    """Verify test_mhc_overlap_cuda inline MMA test imports resolve cleanly before CUDA/SM120 skips."""
+    import ast
+    from pathlib import Path
+    import b12x.norm.mhc as b12x_mhc
+    import hyperflare_recipes.components.mhc_overlap as mhc_overlap
+
+    src = (Path(__file__).with_name("test_mhc_overlap_cuda.py")).read_text()
+    tree = ast.parse(src)
+    fn = next(
+        node for node in tree.body
+        if isinstance(node, ast.FunctionDef)
+        and node.name == "test_split_lagged_mhc_inline_mxfp8_mma_parity_and_tail_pad_cuda"
+    )
+    modules = {
+        "b12x.norm.mhc": b12x_mhc,
+        "hyperflare_recipes.components.mhc_overlap": mhc_overlap,
+    }
+    checked = 0
+    for node in ast.walk(fn):
+        if isinstance(node, ast.ImportFrom) and node.module in modules:
+            mod = modules[node.module]
+            for alias in node.names:
+                assert hasattr(mod, alias.name), f"{node.module} missing {alias.name}"
+                checked += 1
+    assert checked >= 5

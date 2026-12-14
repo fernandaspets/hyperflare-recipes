@@ -366,13 +366,12 @@ def test_split_lagged_mhc_eager_and_compiled_match_reference(monkeypatch, tokens
 @torch.no_grad()
 def test_split_lagged_mhc_inline_mxfp8_mma_parity_and_tail_pad_cuda(tokens):
     """Verify inline a_scale_mma parity (incl. neutral 127 tail padding from 0xFF poison), sibling runner separation, compile, and CUDAGraph replay."""
-    from b12x.norm.mhc import _split_lagged, compile_cluster_post_y_norm
+    from b12x.norm.mhc import _split_lagged, compile_cluster_post_y_norm, supports_split_lagged
     from b12x.preparation import PreparationSession
     from hyperflare_recipes.components.mhc_overlap import (
         SplitLaggedMHC,
         _compile_supports_emit_mxfp8_mma,
         pack_mxfp8_scale_mma,
-        supports_split_lagged,
     )
 
     _require_sm120()
@@ -381,7 +380,7 @@ def test_split_lagged_mhc_inline_mxfp8_mma_parity_and_tail_pad_cuda(tokens):
 
     device = torch.device("cuda", torch.cuda.current_device())
     hidden = 5120
-    max_tokens = int(getattr(_split_lagged, "SPLIT_LAGGED_MAX_TOKENS", 128))
+    max_tokens = int(getattr(_split_lagged, "SPLIT_LAGGED_MAX_TOKENS", 8))
     if tokens > max_tokens or not supports_split_lagged(device, tokens, hidden, torch.bfloat16):
         pytest.skip(
             f"installed b12x split-lagged mHC does not support tokens={tokens} (max_tokens={max_tokens})"
@@ -475,9 +474,9 @@ def test_split_lagged_mhc_inline_mxfp8_mma_parity_and_tail_pad_cuda(tokens):
     try:
         with torch.cuda.graph(graph, stream=cap_stream):
             g_out = compiled_fn(gx, gr, gpp, gpc, gpm)
-        for t in g_out:
-            t.zero_()
         with torch.cuda.stream(cap_stream):
+            for t in g_out:
+                t.zero_()
             graph.replay()
         torch.cuda.synchronize()
         for a, b in zip(g_out, eager, strict=True):
