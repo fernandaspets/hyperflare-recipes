@@ -36,10 +36,7 @@ class ReferenceSpeculation:
                  prefix_limits=None, confidence_output=None, target_token_capacity=None,
                  transaction=None, workspace=None):
         from hyperflare_recipes.components.markov_sampling import PreparedMarkovProposals
-        from hyperflare_recipes.components.vocabulary import (
-            PreparedVocabularyProjection,
-            draft_head_activation_mode,
-        )
+        from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
 
         width, rows = batch.verification_width, batch.rows
         if (batch.shard.world_size != 1 or batch.mode != "decode" or width < 1
@@ -107,7 +104,6 @@ class ReferenceSpeculation:
             self.draft_head_proj = PreparedVocabularyProjection(
                 draft_source, draft_head, draft_out, draft_out, runtime=None, session=session,
                 coordinator=None, name=f"reference.draft_head.{rows}x{depth}.t{self.target_tokens}",
-                activation_mode=draft_head_activation_mode(draft_head),
                 workspace=workspace, gather=False).functional(session=session)
         else:
             self.draft_head_proj = None

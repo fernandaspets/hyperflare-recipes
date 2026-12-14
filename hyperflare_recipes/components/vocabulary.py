@@ -311,13 +311,13 @@ def mxfp8_draft_head(weight: torch.Tensor, *, rows_per_chunk: int = 1024):
 
 
 def draft_head_activation_mode(weight) -> str:
-    """Select the projection activation mode for a proposal or quantized target head.
+    """Select the projection activation mode for a speculative proposal head.
 
-    MXFP8 heads use ``"auto"`` so b12x chooses BF16xFP8 ``a16`` GEMV for tiny
-    batches and dynamic MXFP8xMXFP8 ``quantized`` tensor cores at wider batches
-    (or all row counts under ``--native-dense-activations``). Uncalibrated NVFP4
-    heads lack an activation global scale and stay on ``"a16"`` even when
-    ``--native-dense-activations`` is enabled.
+    MXFP8 proposal heads use ``"auto"`` so b12x chooses BF16xFP8 ``a16`` GEMV
+    for tiny batches and dynamic MXFP8xMXFP8 ``quantized`` tensor cores at wider
+    batches (or all row counts under ``--native-dense-activations``).
+    Uncalibrated NVFP4 heads lack an activation global scale and stay on
+    ``"a16"`` even when ``--native-dense-activations`` is enabled.
     """
     from b12x.gemm.blockscaled import MXFP8LinearWeight
 

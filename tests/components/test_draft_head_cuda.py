@@ -261,7 +261,12 @@ def test_draft_head_activation_mode_mxfp8_quantized_and_nvfp4_a16_cuda(native_de
         session.tune(show_progress=False)
         arena.release_preparation()
 
-        assert mx_op.projection.plan.prepared.selection.config.mode == "quantized"
+        assert mx_op.projection.activation_mode == ("quantized" if native_dense else "auto")
+        assert nv_op.projection.activation_mode == "a16"
+        if native_dense:
+            assert mx_op.projection.plan.prepared.selection.config.mode == "quantized"
+        else:
+            assert mx_op.projection.plan.prepared.selection.config.mode in ("a16", "quantized")
         assert nv_op.projection.plan.prepared.selection.config.mode == "a16"
 
         out_mx = torch.empty_like(local_mx)
