@@ -649,18 +649,16 @@ def test_dual_catalog_dp_ep_world8_full_vocab_narrow_and_shared_buffer_guards(mo
     with pytest.raises(ValueError, match="pre-allocated shared_buffers"):
         _prepare_speculation_catalog(
             cfg, owner,
-            add=lambda *a, **kw: None, buffers={},
+            add=lambda *a, **kw: None,
             forward_inputs=("row_slot_ids", "query_lengths", "request_state_rows"),
-            host_allocate=lambda n, s, d: SimpleNamespace(device_view=torch.zeros(s, dtype=d)),
             device="cpu",
             shared_buffers=None,
         )
     with pytest.raises(ValueError, match="pre-allocated packed_grammar_drafts"):
         _prepare_speculation_catalog(
             cfg, owner,
-            add=lambda *a, **kw: None, buffers={},
+            add=lambda *a, **kw: None,
             forward_inputs=("row_slot_ids", "query_lengths", "request_state_rows"),
-            host_allocate=lambda n, s, d: SimpleNamespace(device_view=torch.zeros(s, dtype=d)),
             device="cpu",
             shared_buffers=_SharedSplitBuffers(
                 confidence=dummy_conf,

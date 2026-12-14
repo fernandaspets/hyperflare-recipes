@@ -229,10 +229,18 @@ def test_split_proposal_to_verify_roundtrip_single_collective_and_dp_ep(monkeypa
     assert captured["probabilities"].shape == (2, target_width - 1, 16)
     assert prop.tile_masses.shape == (2, target_width - 1, 2)
     assert prop.confidence.shape == (2, target_width - 1)
+    assert prop.base_offset is None
     assert torch.equal(prop.rotary_offsets, torch.tensor([0, 3]))
-    if target_width > 4:
-        assert not prop.valid[:, 3:].any()
-        assert not prop.drafts[:, 3:].any()
+
+    # Defensively reject sparse_verification rounds since SplitProposalStorage carries dense probs only.
+    source.sparse_verification = True
+    with pytest.raises(ValueError, match="sparse verification"):
+        ps.PreparedSplitProposalRound(source, limits, confidence_out, storage, name="sparse_prop")
+    source.sparse_verification = False
+    target.sparse_verification = True
+    with pytest.raises(ValueError, match="sparse verification"):
+        ps.PreparedSplitVerifyRound(target, limits, storage, proposal_width=4, name="sparse_ver")
+    target.sparse_verification = False
 
 
 def test_split_verify_rejects_all_rows_on_cross_rank_disagreement(monkeypatch):

@@ -166,7 +166,11 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
     them at load; dominant term `max_split_batch * D * vocab_shard * 4` bytes
     for FP32 proposal probabilities). With `--speculative-schedule both` and
     `--packed-grammar-mask` disabled, split verification graphs reuse each fused
-    twin's prepared target forward. Enabling `--packed-grammar-mask` (default
+    twin's prepared target forward (tight-`P` batched verifiers with `batch > 1`
+    and effective width below logical width still take a small-batch
+    `.contiguous()` bridge slice copy, whereas `--speculative-schedule split`
+    and masked `both` are zero-copy across all shapes). Enabling
+    `--packed-grammar-mask` (default
     off, requires `--speculative-schedule` in `{split, both}`) allocates one
     shared host-mapped `packed_grammar_drafts` output buffer
     (`int32[max_split_batch, D]`, omitted from graph `inputs`) populated by split

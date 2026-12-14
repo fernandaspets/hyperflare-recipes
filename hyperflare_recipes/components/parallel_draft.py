@@ -191,8 +191,8 @@ class DraftProposalState:
     candidates: torch.Tensor
     drafts: torch.Tensor
     valid: torch.Tensor
-    base_offset: torch.Tensor
-    metadata: Metadata | None
+    base_offset: torch.Tensor | None = None
+    metadata: Metadata | None = None
     features: dict[str, torch.Tensor] | None = None
     # Each row's rotary offset from its token index, for a pool that declares the region.
     rotary_offsets: torch.Tensor | None = None

@@ -287,6 +287,8 @@ class PreparedSplitProposalRound:
         o, b = s.owner, s.batch
         if s.width <= 1:
             raise ValueError("split proposal rounds require positive draft depth")
+        if getattr(s, "sparse_verification", False):
+            raise ValueError("split proposal rounds do not support sparse verification storage")
         _validate_prefix_limits(o, b, prefix_limits)
         _validate_confidence_output(o, s.width, confidence_output)
         device = o.pool.backing.device
@@ -397,6 +399,8 @@ class PreparedSplitVerifyRound:
         o, b = t.owner, t.batch
         if proposal_width <= 1 or t.width <= 1:
             raise ValueError("split verify rounds require positive draft depth")
+        if getattr(t, "sparse_verification", False):
+            raise ValueError("split verify rounds do not support sparse verification storage")
         query_lengths = _validate_prefix_limits(o, b, prefix_limits)
         device = o.pool.backing.device
         if t.width > proposal_width:
@@ -483,7 +487,7 @@ class PreparedSplitVerifyRound:
             candidates=candidates,
             drafts=drafts,
             valid=valid,
-            base_offset=st.before[:batch],
+            base_offset=None,
             metadata=None,
             features=None,
             rotary_offsets=rotary_offsets,
