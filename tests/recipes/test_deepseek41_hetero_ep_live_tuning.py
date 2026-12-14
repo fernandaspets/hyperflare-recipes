@@ -231,7 +231,7 @@ def test_dp_ep_benchmark_live_tokens_target_c1024_crossover(max_local_tokens, ex
         # proposal32x8 (D=7, T=224, ep_nom=896, rr=2688) crosses into 1024 floor.
         (112, 256),
         (224, 1024),
-        # proposal{64,128,256}x6 stay identical to Export 2 warm cache.
+        # proposal{64,128,256}x6 stay above the M128 crossover (unclamped ep_nom).
         (320, 1280),
         (640, 2560),
         (1280, None),
@@ -295,10 +295,10 @@ def test_dp_ep_benchmark_live_tokens_boundaries_and_validation():
                 _dp_ep_benchmark_live_tokens(**{**valid, field: bad})
 
 
-def test_dp_ep_benchmark_live_tokens_export3_c1024_adds_only_two_cold_obligations():
+def test_dp_ep_benchmark_live_tokens_c1024_obligation_delta_vs_fixed_1024_floor():
     from hyperflare_recipes.recipes.deepseek41.decoder import _dp_ep_benchmark_live_tokens
 
-    # Full Export 3 Wide C1024 (D=5/W=6 + --wide-packed-prefill) MoE shapes:
+    # Wide C1024 (D=5/W=6 + wide packed prefill) hetero-EP MoE shapes:
     # (max_local_tokens, max_ep_tokens, num_experts, top_k, reserve_sms)
     target_decode_verify = [
         (t, 12288, 96, 6, 2)
@@ -308,7 +308,7 @@ def test_dp_ep_benchmark_live_tokens_export3_c1024_adds_only_two_cold_obligation
         )
     ]
     # Encoder prefill256..4096, solo terminal_prefill suffix (128), and
-    # --wide-packed-prefill suffixes (256, 512, 1024) + encoders (2048).
+    # wide packed prefill suffixes (256, 512, 1024) + encoders (2048).
     target_prefill = [
         (128, 12288, 96, 6, 0),
         (256, 12288, 96, 6, 0),
@@ -324,16 +324,16 @@ def test_dp_ep_benchmark_live_tokens_export3_c1024_adds_only_two_cold_obligation
     ]
     all_shapes = target_decode_verify + target_prefill + draft_proposals
 
-    def _export2_live(max_local, max_ep):
+    def _fixed_1024_floor_live(max_local, max_ep):
         ep_nom = 4 * max_local
         target = min(max_ep, max(ep_nom, 1024)) if max_ep >= 2048 else ep_nom
         return target if max_ep > target else None
 
-    e2_keys = {
-        (max_ep, num_exp, top_k, rsms, _export2_live(t, max_ep))
+    floor_keys = {
+        (max_ep, num_exp, top_k, rsms, _fixed_1024_floor_live(t, max_ep))
         for t, max_ep, num_exp, top_k, rsms in all_shapes
     }
-    e3_keys = {
+    crossover_keys = {
         (
             max_ep,
             num_exp,
@@ -350,15 +350,18 @@ def test_dp_ep_benchmark_live_tokens_export3_c1024_adds_only_two_cold_obligation
         for t, max_ep, num_exp, top_k, rsms in all_shapes
     }
 
-    # Every Export 2 M128/prefill obligation stays a warm hit except the old
-    # proposal32x6 (5120, 32, 3, 2, 1024) which is replaced by (5120, 32, 3, 2, 256).
-    new_keys = e3_keys - e2_keys
+    # Relative to an unconditional 1024-token floor, splitting at the M128 crossover
+    # adds only the two 256-token small-M representatives and retires (5120, 32, 3, 2, 1024).
+    new_keys = crossover_keys - floor_keys
     assert new_keys == {
         (12288, 96, 6, 2, 256),
         (5120, 32, 3, 2, 256),
     }
-    retired_keys = e2_keys - e3_keys
+    retired_keys = floor_keys - crossover_keys
     assert retired_keys == {(5120, 32, 3, 2, 1024)}
+    # Relative to un-split full-capacity tuning (4 obligations), crossover live-token
+    # representatives produce 19 distinct tuning obligations across this C1024 catalog.
+    assert len(crossover_keys) == 19
 
 
 @pytest.mark.parametrize(
