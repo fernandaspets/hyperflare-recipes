@@ -106,7 +106,13 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
     multi-host or RoCE placements (`--ranks > 1`, `--roce-ring`, `--roce-chain`).
     Requires `b12x.comm.pcie.EpAllToAll` in FlashInfer, Ignition view
     realization at `flare::storage_call` boundaries, and companion Helios DP-EP
-    native serving support. The Layer 2 multi-GPU replay and parity driver lives
+    native serving support. When `b12x.comm.pcie.EpAllToAll` supports
+    `alias_from` + `alias_scratch` and the serialized DSpark draft EP channel
+    fits within `ep_max_local_tokens`, the draft EP runtime aliases the target
+    IPC slab and local scratch buffers (`memory_report["ep_draft_aliased"] =
+    True`, omitting duplicate draft bytes from `ep_slab_bytes`); otherwise it
+    falls back to a standalone draft slab (`ep_draft_aliased = False`) with a
+    preparation progress note. The Layer 2 multi-GPU replay and parity driver lives
     at `qualify/deepseek41_dp_ep.py` (`python -m qualify.deepseek41_dp_ep --gpus
     0,1,2,3 --dp-ep --max-concurrency-per-rank 64 --max-hidden-rel-l2 <bound>
     --min-hidden-cosine <bound> --output /tmp/deepseek41-dp-ep.json`, supporting

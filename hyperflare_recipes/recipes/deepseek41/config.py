@@ -150,6 +150,7 @@ def dp_ep_replicated_weights_bytes(
 
 
 EP_NUM_BANKS = 2
+EP_MAX_LOCAL_TOKENS = 4096
 
 
 def _ep_channel_bytes(
@@ -194,6 +195,13 @@ def _ep_channel_bytes(
     return slab_bytes + unpacked_bytes
 
 
+def draft_ep_max_local_tokens(request_capacity: int, draft_tokens: int) -> int:
+    """Return local token capacity for the DSpark draft EP channel, or 0 when draft depth is 0."""
+    if draft_tokens <= 0:
+        return 0
+    return min(max(1, request_capacity * draft_tokens), EP_MAX_LOCAL_TOKENS)
+
+
 def can_alias_draft_ep_collective(
     *,
     max_local_tokens: int,
@@ -206,7 +214,9 @@ def can_alias_draft_ep_collective(
 
     Shared gate for both VRAM planning (`dp_ep_collective_bytes`) and runtime
     instantiation (`prepare_rank`) so alias eligibility cannot drift if draft
-    geometry changes.
+    geometry changes. Current DSpark checkpoints pin `draft.top_k == 3` against
+    target `num_experts_per_tok == 6`; the `draft_topk <= target_topk` guard is
+    forward-looking defense against future draft geometries.
     """
     return (
         bool(alias_supported)
@@ -226,15 +236,18 @@ def dp_ep_collective_bytes(
     num_banks: int = EP_NUM_BANKS,
     text=TEXT_GEOMETRY,
     draft_topk: int = DRAFT_DEFAULT_TOP_K,
-    alias_draft: bool = True,
+    alias_draft: bool = False,
 ) -> int:
     """Persistent per-rank device bytes for target (and optional DSpark draft) EP All-to-All runtimes.
 
-    When ``alias_draft=True`` and ``can_alias_draft_ep_collective(...)`` holds
+    Defaults conservatively to ``alias_draft=False`` (standalone draft channel
+    budget). Callers pass ``alias_draft=ep_all_to_all_supports_alias()`` to
+    account for aliasing when ``can_alias_draft_ep_collective(...)`` holds
     (``draft_max_local_tokens <= max_local_tokens`` and ``draft_topk <=
-    text['num_experts_per_tok']``), the draft runtime aliases the target
-    runtime's IPC slab and local scratch buffers via
-    ``PCIeEpAllToAll(..., alias_from=ep_collective)`` at zero additional VRAM.
+    text['num_experts_per_tok']``), in which case the draft runtime aliases the
+    target runtime's IPC slab and local scratch buffers via
+    ``EpAllToAll(..., alias_from=ep_collective, alias_scratch=True)`` at zero
+    additional VRAM.
     """
     if world_size < 2:
         return 0

@@ -40,8 +40,10 @@ from .config import (
     DFLY2_DRAFT_DIRECTORY,
     DFLY2_REPOSITORY,
     DFLY2_REVISION,
+    EP_MAX_LOCAL_TOKENS,
     dp_ep_collective_bytes,
     dp_ep_replicated_weights_bytes,
+    draft_ep_max_local_tokens,
     replicated_attention_bytes,
 )
 
@@ -76,7 +78,6 @@ def _trellismx_sidecar_bytes(checkpoint: Checkpoint | None) -> int | None:
     return getattr(checkpoint, "trellismx_sidecar_bytes", None)
 
 
-EP_MAX_LOCAL_TOKENS = 4096
 _DP_EP_STATUS_LABEL = "DP-Attn + EP-MoE"
 
 
@@ -616,9 +617,8 @@ class DeepSeek41Parameters(RecipeParameters):
             if spec_enabled:
                 from ignition.components.capacity import request_capacity
 
-                draft_max_local = min(
-                    max(1, request_capacity(self.max_concurrency) * self.speculation.draft_tokens),
-                    EP_MAX_LOCAL_TOKENS,
+                draft_max_local = draft_ep_max_local_tokens(
+                    request_capacity(self.max_concurrency), self.speculation.draft_tokens
                 )
             from hyperflare_recipes.components.collectives import ep_all_to_all_supports_alias
 

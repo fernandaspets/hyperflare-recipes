@@ -1143,6 +1143,14 @@ def test_dp_ep_planning_world_sizes_and_vram_accounting(monkeypatch):
                     draft_max_local_tokens=224,
                     dispatch_codec=d_codec,
                     combine_codec=c_codec,
+                    alias_draft=True,
+                )
+                planned_ep_default = dp_ep_collective_bytes(
+                    world,
+                    max_local_tokens=4096,
+                    draft_max_local_tokens=224,
+                    dispatch_codec=d_codec,
+                    combine_codec=c_codec,
                 )
                 planned_ep_unaliased = dp_ep_collective_bytes(
                     world,
@@ -1152,6 +1160,7 @@ def test_dp_ep_planning_world_sizes_and_vram_accounting(monkeypatch):
                     combine_codec=c_codec,
                     alias_draft=False,
                 )
+                assert planned_ep_default == planned_ep_unaliased
                 assert planned_ep > target_layout.total_slab_bytes
                 assert planned_ep_unaliased > target_layout.total_slab_bytes + draft_layout.total_slab_bytes
                 assert planned_ep < planned_ep_unaliased
@@ -1254,9 +1263,9 @@ def test_bootstrap_draft_ep_alias_lifecycle_no_mtp_and_fail_closed(monkeypatch):
     )
     owner.reset_state = lambda: setattr(owner, "resets", owner.resets + 1)
 
-    # 1. --no-mtp (weights.config.draft is None) must not fail with AttributeError.
+    # 1a. --no-mtp (dspark=False, weights.config.draft=None) returns None.
     no_mtp_cfg = SimpleNamespace(
-        dp_ep=True, dspark=False, is_dfly2=False, request_capacity=32, draft_block_size=1,
+        dp_ep=True, dspark=False, draft_tokens=0, is_dfly2=False, request_capacity=32, draft_block_size=0,
         ep_dispatch_codec="mxfp8", ep_combine_codec="bf16", ep_expert_layout="interleaved",
     )
     no_mtp_weights = SimpleNamespace(config=SimpleNamespace(text={"hidden_size": 5120, "num_experts_per_tok": 6}, draft=None))
@@ -1265,17 +1274,48 @@ def test_bootstrap_draft_ep_alias_lifecycle_no_mtp_and_fail_closed(monkeypatch):
         ep_collective=owner, ep_max_local=2048, peer_storage=None,
     ) is None
 
-    # 2. Aliasing-capable build that fails to set is_aliased=True must fail closed.
-    mtp_cfg = SimpleNamespace(
-        dp_ep=True, dspark=True, is_dfly2=False, request_capacity=32, draft_block_size=7,
-        ep_dispatch_codec="mxfp8", ep_combine_codec="bf16", ep_expert_layout="interleaved",
-    )
+    # 1b. --dp-ep --mtp-draft-tokens 0 (dspark=True, draft_tokens=0, non-None draft config) returns None.
     mtp_weights = SimpleNamespace(
         config=SimpleNamespace(
             text={"hidden_size": 5120, "num_experts_per_tok": 6},
             draft=SimpleNamespace(experts=128, top_k=3),
         )
     )
+    zero_draft_cfg = SimpleNamespace(
+        dp_ep=True, dspark=True, draft_tokens=0, is_dfly2=False, request_capacity=32, draft_block_size=0,
+        ep_dispatch_codec="mxfp8", ep_combine_codec="bf16", ep_expert_layout="interleaved",
+    )
+    assert ds_boot._create_draft_ep_collective(
+        None, "cuda:0", config=zero_draft_cfg, weights=mtp_weights, shard=shard,
+        ep_collective=owner, ep_max_local=2048, peer_storage=None,
+    ) is None
+
+    # 1c. dspark=True, draft_tokens=7, weights.config.draft=None hits the draft is None guard cleanly.
+    mtp_cfg = SimpleNamespace(
+        dp_ep=True, dspark=True, draft_tokens=7, is_dfly2=False, request_capacity=32, draft_block_size=7,
+        ep_dispatch_codec="mxfp8", ep_combine_codec="bf16", ep_expert_layout="interleaved",
+    )
+    assert ds_boot._create_draft_ep_collective(
+        None, "cuda:0", config=mtp_cfg, weights=no_mtp_weights, shard=shard,
+        ep_collective=owner, ep_max_local=2048, peer_storage=None,
+    ) is None
+
+    # 1d. Fallback to standalone emits a progress note and reports ep_draft_aliased=False.
+    progress_notes = []
+    standalone_draft = SimpleNamespace(is_aliased=False, slab_bytes=512)
+    monkeypatch.setattr(ds_boot, "ep_all_to_all_supports_alias", lambda: False)
+    monkeypatch.setattr(ds_boot, "create_ep_all_to_all_runtime", lambda *a, **kw: standalone_draft)
+    got_standalone = ds_boot._create_draft_ep_collective(
+        None, "cuda:0", config=mtp_cfg, weights=mtp_weights, shard=shard,
+        ep_collective=owner, ep_max_local=2048, peer_storage=None,
+        progress=progress_notes.append,
+    )
+    assert got_standalone is standalone_draft
+    assert ds_boot._ep_draft_aliased(got_standalone) is False
+    assert ds_boot._ep_draft_aliased(None) is None
+    assert len(progress_notes) == 1 and "standalone slab" in progress_notes[0]
+
+    # 2. Aliasing-capable build that fails to set is_aliased=True must fail closed.
     monkeypatch.setattr(ds_boot, "ep_all_to_all_supports_alias", lambda: True)
     monkeypatch.setattr(
         ds_boot,
@@ -1289,7 +1329,7 @@ def test_bootstrap_draft_ep_alias_lifecycle_no_mtp_and_fail_closed(monkeypatch):
         )
 
     # 3. Successful alias engages is_aliased=True and skips duplicate reset/slab/zero_ranges,
-    #    while ordering draft_ep_collective before owner in close_ep_runtimes.
+    #    while ordering draft_ep_collective before owner in close_ep_runtimes and running barrier when group != None.
     aliased_draft = SimpleNamespace(
         is_aliased=True,
         slab_bytes=512,
@@ -1303,17 +1343,22 @@ def test_bootstrap_draft_ep_alias_lifecycle_no_mtp_and_fail_closed(monkeypatch):
         ep_collective=owner, ep_max_local=2048, peer_storage=None,
     )
     assert got is aliased_draft
+    assert ds_boot._ep_draft_aliased(got) is True
 
     synced = []
+    barriers = []
+    sentinel_group = object()
     monkeypatch.setattr(torch.cuda, "synchronize", lambda dev: synced.append(dev))
+    monkeypatch.setattr(torch.distributed, "barrier", lambda group=None: barriers.append(group))
     ep_runtimes, close_ep_runtimes, ep_slab_bytes, ep_zero_ranges = ds_boot._finalize_ep_runtimes(
-        owner, aliased_draft, device="cuda:0", group=None,
+        owner, aliased_draft, device="cuda:0", group=sentinel_group,
     )
     assert ep_runtimes == (owner, aliased_draft)
     assert close_ep_runtimes == (aliased_draft, owner)
     assert owner.resets == 1
     assert aliased_draft.resets == 0
     assert synced == ["cuda:0"]
+    assert barriers == [sentinel_group]
     assert ep_slab_bytes == 1024
     assert ep_zero_ranges == (("owner", 0, 1024),)
 

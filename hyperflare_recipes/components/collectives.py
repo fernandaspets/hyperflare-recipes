@@ -2714,8 +2714,6 @@ class AsyncOrderedCollective:
 
 def ep_all_to_all_supports_alias() -> bool:
     """Return True when the installed `b12x.comm.pcie.EpAllToAll` accepts `alias_from` and `alias_scratch`."""
-    import inspect
-
     try:
         from b12x.comm import pcie
     except ImportError:
@@ -2745,11 +2743,8 @@ def create_ep_all_to_all_runtime(
     num_banks: int = 2,
     ipc=None,
     alias_from=None,
-    alias_scratch: bool = True,
 ):
     """Create a zero-sync SM120 PCIe EP All-to-All runtime for DP-Attn + EP-MoE."""
-    import inspect
-
     from b12x.comm import pcie
 
     ep_cls = getattr(pcie, "EpAllToAll", None)
@@ -2775,7 +2770,7 @@ def create_ep_all_to_all_runtime(
             params = {}
         if "alias_from" in params and "alias_scratch" in params:
             kwargs["alias_from"] = alias_from
-            kwargs["alias_scratch"] = bool(alias_scratch)
+            kwargs["alias_scratch"] = True
     return ep_cls(group, device, **kwargs)
 
 

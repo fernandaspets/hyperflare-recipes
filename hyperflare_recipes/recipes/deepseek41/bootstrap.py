@@ -78,7 +78,7 @@ from hyperflare_recipes.components.packed_prefill import (
 from hyperflare_recipes.components.paged_batch import BatchInputs, Metadata, PreparedBatch
 from .recipe import DeepSeek41Parameters, EP_MAX_LOCAL_TOKENS, RECIPE
 from .attention import HIERARCHICAL_INDEXER_QUERY_ROWS, INDEXER_QUERY_ROWS
-from .config import DFly2Config, EP_NUM_BANKS, can_alias_draft_ep_collective
+from .config import DFly2Config, EP_NUM_BANKS, can_alias_draft_ep_collective, draft_ep_max_local_tokens
 from .decoder import PreparedDecoder, Scratch, DraftScratch
 from .dfly2 import PreparedDFly2Context, PreparedDFly2Draft
 from .dfly2_weights import DFly2Weights
@@ -1639,25 +1639,32 @@ def _create_draft_ep_collective(
     ep_collective,
     ep_max_local: int,
     peer_storage,
+    progress=None,
 ):
     """Create the DSpark draft EP All-to-All runtime, aliasing onto `ep_collective` when supported."""
-    if not (config.dp_ep and config.dspark and not config.is_dfly2 and shard.world_size > 1):
+    if not (
+        config.dp_ep
+        and config.dspark
+        and config.draft_tokens > 0
+        and not config.is_dfly2
+        and shard.world_size > 1
+    ):
         return None
     if weights.config.draft is None:
         return None
-    draft_ep_max_local = min(
-        max(1, config.request_capacity * config.draft_block_size),
-        EP_MAX_LOCAL_TOKENS,
-    )
+    draft_ep_max_local = draft_ep_max_local_tokens(config.request_capacity, config.draft_block_size)
+    if draft_ep_max_local <= 0:
+        return None
     # Aliasing shares ep_collective's IPC slab, epoch bank ring, and scratch views
     # (alias_scratch=True). Target and draft EP rounds must remain strictly serialized
     # (no concurrent dispatch/combine overlap on separate streams) and EpDispatchResult
     # views must be consumed before the next owner/sibling round starts. Captured-graph
     # replay on the single execution stream guarantees this ordering (reinforced by
     # b12x's concurrent-round guard on aliased EpAllToAll instances).
+    alias_supported = ep_all_to_all_supports_alias()
     alias_draft_ep = (
         ep_collective is not None
-        and ep_all_to_all_supports_alias()
+        and alias_supported
         and can_alias_draft_ep_collective(
             max_local_tokens=ep_max_local,
             draft_max_local_tokens=draft_ep_max_local,
@@ -1665,6 +1672,13 @@ def _create_draft_ep_collective(
             draft_topk=weights.config.draft.top_k,
         )
     )
+    if not alias_draft_ep and progress is not None:
+        reason = (
+            "installed b12x EpAllToAll lacks alias_from/alias_scratch support"
+            if not alias_supported
+            else f"draft_ep_max_local={draft_ep_max_local} exceeds target ep_max_local={ep_max_local} or topk"
+        )
+        progress(f"Draft EP All-to-All falling back to standalone slab ({reason})")
     draft_ep_collective = create_ep_all_to_all_runtime(
         group,
         device,
@@ -1685,6 +1699,13 @@ def _create_draft_ep_collective(
             "but returned is_aliased=False"
         )
     return draft_ep_collective
+
+
+def _ep_draft_aliased(draft_ep_collective) -> bool | None:
+    """Report draft EP slab aliasing state for `memory_report` (`None` when absent)."""
+    if draft_ep_collective is None:
+        return None
+    return bool(getattr(draft_ep_collective, "is_aliased", False))
 
 
 def _finalize_ep_runtimes(ep_collective, draft_ep_collective, *, device, group):
@@ -1939,6 +1960,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             ep_collective=ep_collective,
             ep_max_local=ep_max_local,
             peer_storage=core_storage.peer_storage,
+            progress=progress,
         )
         tables = replace(tables, readiness_runtime=collective)
         tuning_payload = {"config": json.loads((metadata_path / "config.json").read_text()),
@@ -2327,6 +2349,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         "ep_max_local_tokens": ep_max_local if config.dp_ep else 0,
         "ep_hetero_recv_tokens": config.ep_hetero_recv_tokens if config.dp_ep else 0,
         "ep_slab_bytes": ep_slab_bytes,
+        "ep_draft_aliased": _ep_draft_aliased(draft_ep_collective),
         "speculative_method": config.speculative_method,
         "draft_body_quantization": config.draft_body_quantization,
         "draft_head_quantization": config.draft_head_quantization,
