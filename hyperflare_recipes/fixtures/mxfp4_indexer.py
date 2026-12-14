@@ -58,7 +58,9 @@ class Inputs:
             if a.get("request_ids") is not None:
                 a["request_ids"].copy_(row_reqs)
             if a.get("query_start_loc") is not None:
-                starts = (torch.arange(num_requests + 1, dtype=torch.int32, device=device) * rows) // num_requests
+                starts = (
+                    torch.arange(num_requests + 1, dtype=torch.int32, device=device) * rows + num_requests - 1
+                ) // num_requests
                 a["query_start_loc"].copy_(starts)
             if num_requests != rows:
                 self.expanded_page_table = a["page_table"][row_reqs.long()].contiguous()

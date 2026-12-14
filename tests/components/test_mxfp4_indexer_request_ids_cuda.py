@@ -328,13 +328,20 @@ def test_mxfp4_indexer_query_start_loc_cudagraph_zero_hidden_allocs(hierarchical
         selector.write_keys(keys, torch.arange(total_pages * page_size, device=device))
 
         out_cand = torch.empty((rows, 512), dtype=torch.int32, device=device)
+        cand_out = torch.empty_like(cand_kwargs["candidates_out"]) if hierarchical else None
+        cnt_out = torch.empty_like(cand_kwargs["counts_out"]) if hierarchical else None
 
         def forward_cand():
             res = selector(
                 query, weights, request_pages, lengths, active_width,
                 query_start_loc=qstart,
             )
-            out_cand.copy_(res[0] if hierarchical else res)
+            if hierarchical:
+                out_cand.copy_(res[0])
+                cand_out.copy_(res[1])
+                cnt_out.copy_(res[2])
+            else:
+                out_cand.copy_(res)
 
         compiled_cand = compile_forward(forward_cand)
         compiled_cand()
@@ -357,19 +364,35 @@ def test_mxfp4_indexer_query_start_loc_cudagraph_zero_hidden_allocs(hierarchical
                 for r in range(num_requests):
                     lengths[starts[r] : starts[r + 1]] = width
                 out_cand.fill_(-7)
+                if hierarchical:
+                    cand_out.fill_(-7)
+                    cnt_out.fill_(-7)
                 torch.cuda.synchronize()
                 before = torch.cuda.memory_stats()
                 g_cand.replay()
                 torch.cuda.synchronize()
                 after = torch.cuda.memory_stats()
-                for field in ("allocation.all.allocated", "allocation.all.freed"):
+                for field in (
+                    "allocation.all.allocated",
+                    "allocation.all.freed",
+                    "segment.all.allocated",
+                    "segment.all.freed",
+                ):
                     assert after[field] == before[field]
                 got = out_cand.cpu().tolist()
+                got_cand = cand_out.cpu().tolist() if hierarchical else None
+                got_cnt = cnt_out.cpu().tolist() if hierarchical else None
                 for r in range(num_requests):
                     expected = set(range(r * 512, (r + 1) * 512))
                     for row_i in range(starts[r], starts[r + 1]):
                         assert set(got[row_i]) == expected
+                        if hierarchical:
+                            assert got_cnt[row_i] >= 512
+                            assert expected <= set(got_cand[row_i][: got_cnt[row_i]])
                 for pad_i in range(starts[-1], rows):
                     assert all(x == -1 for x in got[pad_i])
+                    if hierarchical:
+                        assert got_cnt[pad_i] == 0
+                        assert all(x == -1 for x in got_cand[pad_i])
         finally:
             g_cand.reset()

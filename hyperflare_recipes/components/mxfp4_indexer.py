@@ -24,10 +24,6 @@ def _bind_accepts_param(fn, name: str) -> bool:
         return False
 
 
-def _bind_accepts_request_ids(fn) -> bool:
-    return _bind_accepts_param(fn, "request_ids")
-
-
 def supports_wide_mxfp4_indexer() -> bool:
     """Return True when the installed b12x MXFP4 indexer supports 2048-row batches.
 
@@ -35,17 +31,39 @@ def supports_wide_mxfp4_indexer() -> bool:
     after the partitioned MXFP4 merge barrier fix and eight-query tiling, so its
     presence guarantees 2048-row selector batches are safe on SM120.
     """
-    return _bind_accepts_request_ids(dsa.bind)
+    return _bind_accepts_param(dsa.bind, "request_ids")
 
 
 def supports_mxfp4_request_ids() -> bool:
     """Return True when public ``b12x.attention.dsa_indexer.bind`` accepts ``request_ids``."""
-    return _bind_accepts_request_ids(dsa.bind)
+    return _bind_accepts_param(dsa.bind, "request_ids")
 
 
 def supports_mxfp4_query_start_loc() -> bool:
-    """Return True when public ``b12x.attention.dsa_indexer.bind`` accepts ``query_start_loc``."""
-    return _bind_accepts_param(dsa.bind, "query_start_loc")
+    """Return True when public ``b12x.attention.dsa_indexer`` accepts ``query_start_loc``."""
+    return (
+        _bind_accepts_param(dsa.bind, "query_start_loc")
+        and _bind_accepts_param(dsa.invocation_from_tensors, "query_start_loc")
+    )
+
+
+def _validate_multiquery_metadata(query_rows, query_device, pages, *, request_ids=None, query_start_loc=None):
+    if request_ids is not None and query_start_loc is not None:
+        raise ValueError("request_ids and query_start_loc are mutually exclusive")
+    if request_ids is not None:
+        if pages.ndim != 2 or pages.shape[0] < 1:
+            raise ValueError("request_ids requires a non-empty 2D page_table")
+        if (request_ids.ndim != 1 or request_ids.shape[0] != query_rows
+                or request_ids.dtype != torch.int32 or request_ids.device != query_device
+                or not request_ids.is_contiguous()):
+            raise ValueError("request_ids must be contiguous int32 [rows] on the query device")
+    if query_start_loc is not None:
+        if pages.ndim != 2 or pages.shape[0] < 1:
+            raise ValueError("query_start_loc requires a non-empty 2D page_table")
+        if (query_start_loc.ndim != 1 or query_start_loc.shape[0] != pages.shape[0] + 1
+                or query_start_loc.dtype != torch.int32 or query_start_loc.device != query_device
+                or not query_start_loc.is_contiguous()):
+            raise ValueError("query_start_loc must be contiguous int32 [num_requests + 1] on the query device")
 
 
 def _state_uses_multiquery(state) -> bool:
@@ -147,24 +165,14 @@ class PreparedMXFP4Indexer:
         self.has_query_start_loc = query_start_loc is not None
         self.uses_multiquery = False
         self._device = query.device
-        if request_ids is not None:
-            if not supports_mxfp4_request_ids():
-                raise ValueError("request_ids requires public b12x dsa.bind request_ids support")
-            if pages.ndim != 2 or pages.shape[0] < 1:
-                raise ValueError("request_ids requires a non-empty 2D page_table")
-            if (request_ids.ndim != 1 or request_ids.shape[0] != query.shape[0]
-                    or request_ids.dtype != torch.int32 or request_ids.device != query.device
-                    or not request_ids.is_contiguous()):
-                raise ValueError("request_ids must be contiguous int32 [rows] on the query device")
-        if query_start_loc is not None:
-            if not supports_mxfp4_query_start_loc():
-                raise ValueError("query_start_loc requires public b12x dsa.bind query_start_loc support")
-            if pages.ndim != 2 or pages.shape[0] < 1:
-                raise ValueError("query_start_loc requires a non-empty 2D page_table")
-            if (query_start_loc.ndim != 1 or query_start_loc.shape[0] != pages.shape[0] + 1
-                    or query_start_loc.dtype != torch.int32 or query_start_loc.device != query.device
-                    or not query_start_loc.is_contiguous()):
-                raise ValueError("query_start_loc must be contiguous int32 [num_requests + 1] on the query device")
+        if request_ids is not None and not supports_mxfp4_request_ids():
+            raise ValueError("request_ids requires public b12x dsa.bind request_ids support")
+        if query_start_loc is not None and not supports_mxfp4_query_start_loc():
+            raise ValueError("query_start_loc requires public b12x dsa.bind query_start_loc support")
+        _validate_multiquery_metadata(
+            query.shape[0], query.device, pages,
+            request_ids=request_ids, query_start_loc=query_start_loc,
+        )
         if token_pages is not None and (
             token_pages.ndim != 2
             or token_pages.shape != (query.shape[0], pages.shape[1])
@@ -253,13 +261,17 @@ class PreparedMXFP4Indexer:
             active_request_ids = None
             active_query_start_loc = None
             if self.uses_multiquery:
+                query_rows = query.shape[0] if query is not None else self.layouts["q_mxfp4"][0][0]
+                query_device = query.device if query is not None else quantized[0].device
                 if self.has_request_ids:
                     if request_ids is None:
                         raise ValueError("indexer request_ids must match the prepared contract")
+                    _validate_multiquery_metadata(query_rows, query_device, pages, request_ids=request_ids)
                     active_pages, active_request_ids = pages, request_ids
                 else:
                     if query_start_loc is None:
                         raise ValueError("indexer query_start_loc must match the prepared contract")
+                    _validate_multiquery_metadata(query_rows, query_device, pages, query_start_loc=query_start_loc)
                     active_pages, active_query_start_loc = pages, query_start_loc
             elif request_ids is not None or query_start_loc is not None:
                 if token_pages is not None:
@@ -269,7 +281,7 @@ class PreparedMXFP4Indexer:
                 else:
                     raise ValueError(
                         "non-multiquery MXFP4 indexer requires caller-owned per-token pages "
-                        "(pass token_pages or pages=token_page_table with request_ids=None)"
+                        "(pass token_pages or pages=token_page_table with request_ids=None and query_start_loc=None)"
                     )
             else:
                 active_pages = pages
