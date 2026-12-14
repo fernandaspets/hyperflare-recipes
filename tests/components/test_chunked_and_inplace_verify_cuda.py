@@ -23,7 +23,11 @@ from hyperflare_recipes.components.vocabulary_logprobs import (
     PreparedStagedLogprobs,
     PreparedVocabularyParallelLogprobs,
 )
-from ignition.components.completion import CompletionOutputs, VECTOR_TOKENS_FIELD
+from ignition.components.completion import (
+    CompletionOutputs,
+    EMITTED_COUNT_FIELD,
+    VECTOR_TOKENS_FIELD,
+)
 from ignition.components.sampling import DeviceRequestState, RUNNING
 
 pytestmark = pytest.mark.skipif(
@@ -495,14 +499,15 @@ def test_compact_inplace_verify_matches_out_of_place_0ulp_and_reclaims_vram(lp_m
     torch.cuda.empty_cache()
 
 
-def test_chunked_vocabulary_projection_matches_full_batch_0ulp():
-    """PreparedVocabularyProjection in 512-row chunks is 0-ULP identical to full-batch 2048."""
+@pytest.mark.parametrize(("total_rows", "chunk_rows"), [(2048, 512), (384, 192), (1536, 384)])
+def test_chunked_vocabulary_projection_matches_full_batch_0ulp(total_rows: int, chunk_rows: int):
+    """PreparedVocabularyProjection chunks >= 128 rows (including non-128 multiples) match full-batch 0-ULP."""
     from b12x.preparation import PreparationSession
     from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
 
     device = torch.device("cuda")
-    total_rows, chunk_rows, hidden_dim, vocab = 2048, 512, 5120, 129280
-    gen = torch.Generator(device="cpu").manual_seed(4100)
+    hidden_dim, vocab = 5120, 129280
+    gen = torch.Generator(device="cpu").manual_seed(4100 + total_rows + chunk_rows)
     hidden = (torch.randn((total_rows, hidden_dim), generator=gen) * 0.25).to(device=device, dtype=torch.bfloat16)
     weight = (torch.randn((vocab, hidden_dim), generator=gen) * 0.05).to(device=device, dtype=torch.bfloat16)
 
@@ -696,3 +701,107 @@ def test_staged_logprobs_cand_tiles_trailing_vocab_cuda(vocab: int):
     slp.stage_chunk(logits, chosen, 0, staged, scratch)
     assert int(staged[0, 0, 2].item()) == vocab - 1
     assert int(staged[0, 0, 4].item()) == 5
+
+
+@torch.no_grad()
+def test_chunked_run_chunk_and_staged_logprobs_compile_forward_and_cudagraph_cuda():
+    """Exercise compile_forward + CUDAGraph capture over run_chunk() and PreparedStagedLogprobs."""
+    from ignition.preparation.compilation import compile_forward
+
+    device = torch.device("cuda")
+    batch, chunk_batch, width, vocab = 4, 2, 4, 1024
+    slots_cap = 8
+    gen = torch.Generator(device="cpu").manual_seed(8100)
+    req = DeviceRequestState.allocate(device, capacity=slots_cap, vocab_size=vocab)
+    _configure_requests(req, batch=batch, vocab=vocab, with_penalties=True, with_grammar=False)
+    rng = SpeculativeRngState.allocate(device, capacity=slots_cap)
+    rng.generation[:batch].copy_(req.generation[:batch])
+    rng.target_offset[:batch].fill_(16)
+    slots = torch.arange(batch, dtype=torch.int32, device=device)
+    gens = req.generation[slots.long()].clone()
+    live = torch.tensor([batch], dtype=torch.int32, device=device)
+    drafts = torch.randint(4, 200, (batch, width - 1), generator=gen, dtype=torch.int64).to(device)
+    comp = CompletionOutputs.allocate((2, slots_cap, VECTOR_TOKENS_FIELD + width), device=device)
+    comp.requested[:batch] = 1
+    frame = torch.zeros((1,), dtype=torch.int32, device=device)
+    logits = (torch.randn((batch, width, vocab), generator=gen) * 1.5).to(device=device, dtype=torch.float32)
+    draft_probs = torch.softmax(
+        (torch.randn((batch, width - 1, vocab), generator=gen) * 1.5).to(device=device, dtype=torch.float32),
+        dim=-1,
+    ).contiguous()
+    draft_valid = torch.ones((batch, width - 1), dtype=torch.bool, device=device)
+
+    dist = PreparedSpeculativeDistributions(
+        logits[:chunk_batch].clone(), req, slots, gens, live, drafts,
+        chunk_batch=chunk_batch, full_batch=batch,
+    )
+    dist.prepare()
+    dist.functional()
+    dist_scratch = {
+        name: torch.empty(shape, dtype=dtype, device=device)
+        for name, (shape, dtype) in dist.layout.items()
+    }
+    verify = PreparedStochasticVerification(
+        draft_probs, drafts, torch.empty((chunk_batch, width, vocab), dtype=torch.float32, device=device),
+        req, slots, gens, live, rng=rng, draft_valid=draft_valid,
+        target_valid=torch.ones((chunk_batch, width), dtype=torch.bool, device=device),
+        chunk_batch=chunk_batch, full_batch=batch, consume_inputs=True,
+    )
+    verify.prepare()
+    verify.functional()
+    verify_scratch = {
+        name: torch.empty(shape, dtype=dtype, device=device)
+        for name, (shape, dtype) in verify.layout.items()
+    }
+    slp = PreparedStagedLogprobs(
+        comp, slots, gens, live, frame,
+        batch=batch, width=width, vocabulary=vocab, chunk_batch=chunk_batch,
+    )
+    slp.functional()
+    staged = slp.allocate_staging(device)
+    slp_scratch = slp.allocate_chunk_scratch(device)
+    out = SpeculativeAcceptance.allocate(batch, width, device)
+    chosen = torch.zeros((batch, width), dtype=torch.int64, device=device)
+    for b0 in range(batch):
+        comp.records[0, b0, 0] = gens[b0]
+        comp.records[0, b0, EMITTED_COUNT_FIELD] = width
+        comp.records[0, b0, VECTOR_TOKENS_FIELD : VECTOR_TOKENS_FIELD + width] = chosen[b0]
+
+    def step():
+        for b0 in range(0, batch, chunk_batch):
+            b1 = b0 + chunk_batch
+            probs = dist.run_chunk(dist_scratch, logits[b0:b1], row_offset=b0)
+            verify.run_chunk(verify_scratch, draft_probs, probs, dist_scratch["valid"], row_offset=b0, out=out)
+            slp.stage_chunk(logits[b0:b1], chosen[b0:b1], b0, staged, slp_scratch)
+        slp.finalize(staged, gate=slp_scratch[3])
+
+    rng_snapshot = rng.target_offset.clone()
+    step()
+    torch.cuda.synchronize(device)
+    eager_tokens = out.token_ids.clone()
+    eager_lp = comp.logprobs[0, :batch].clone()
+
+    torch._dynamo.reset()
+    compiled = compile_forward(step)
+    rng.target_offset.copy_(rng_snapshot)
+    comp.logprobs.zero_()
+    compiled()
+    torch.cuda.synchronize(device)
+    assert torch.equal(out.token_ids, eager_tokens)
+    assert torch.equal(comp.logprobs[0, :batch], eager_lp)
+
+    rng.target_offset.copy_(rng_snapshot)
+    comp.logprobs.zero_()
+    graph = torch.cuda.CUDAGraph()
+    try:
+        with torch.cuda.graph(graph):
+            compiled()
+        rng.target_offset.copy_(rng_snapshot)
+        comp.logprobs.zero_()
+        out.token_ids.fill_(-1)
+        graph.replay()
+        torch.cuda.synchronize(device)
+        assert torch.equal(out.token_ids, eager_tokens)
+        assert torch.equal(comp.logprobs[0, :batch], eager_lp)
+    finally:
+        graph.reset()

@@ -824,7 +824,12 @@ def _finalize_staged_logprobs(
 
 
 class PreparedStagedLogprobs:
-    """Single-rank pre-commit staged logprobs supporting chunked dense and in-place compact verify."""
+    """Single-rank pre-commit staged logprobs supporting chunked dense and in-place compact verify.
+
+    Standalone CUDA-graph callers should warm up ``stage_chunk`` / ``stage_compact`` and
+    ``finalize`` before capture so all Triton kernels compile ahead of graph capture (matching
+    ``capture_forwards``, which warms forwards even when ``gate == 0``).
+    """
 
     def __init__(
         self,
@@ -844,6 +849,13 @@ class PreparedStagedLogprobs:
         validate_completion_buffers(completion.buffers(), completion.records.shape[1])
         if not 1 <= width <= completion.token_capacity:
             raise ValueError("staged logprob width exceeds completion token capacity")
+        if compact_rows is not None and chunk_batch is not None:
+            raise ValueError("staged logprobs cannot combine compact_rows with chunk_batch")
+        if compact_rows is not None:
+            if int(compact_rows) < 1:
+                raise ValueError("compact staged logprobs require positive compact_rows")
+            if int(hidden_dim) < 1:
+                raise ValueError("compact staged logprobs require positive hidden_dim")
         cb = batch if chunk_batch is None else int(chunk_batch)
         if cb < 1 or cb > batch or batch % cb != 0:
             raise ValueError("staged logprobs chunk_batch must divide batch")
@@ -894,10 +906,12 @@ class PreparedStagedLogprobs:
             torch.empty((1,), dtype=torch.int32, device=device),
         )
 
-    def _resolve_rows(self, slots, generations, live_rows):
+    def _resolve_rows(self, slots, generations, live_rows, *, require_generations: bool = False):
         s = self.row_inputs["slots"] if slots is None else slots
         g = self.row_inputs["generations"] if generations is None else generations
         lv = self.row_inputs["live_rows"] if live_rows is None else live_rows
+        if s is None or lv is None or (require_generations and g is None):
+            raise ValueError("staged logprobs require slots, live_rows, and (for finalize) generations")
         return s, g, lv
 
     def stage_chunk(
@@ -958,6 +972,8 @@ class PreparedStagedLogprobs:
         slots=None,
         live_rows=None,
     ):
+        if not self.has_indices or self.batch != self.chunk_batch:
+            raise ValueError("stage_compact requires compact_rows and unchunked batch == chunk_batch")
         slots, _, live_rows = self._resolve_rows(slots, None, live_rows)
         stats, lse, keys, gate = scratch
         comp = self.completion
@@ -1007,7 +1023,20 @@ class PreparedStagedLogprobs:
         generations=None,
         live_rows=None,
     ):
-        slots, generations, live_rows = self._resolve_rows(slots, generations, live_rows)
+        slots, generations, live_rows = self._resolve_rows(
+            slots, generations, live_rows, require_generations=True
+        )
+        if self.has_indices:
+            for name, tensor in (
+                ("lse_out", lse_out),
+                ("drafts", drafts),
+                ("draft_logits_out", draft_logits_out),
+                ("hidden", hidden),
+                ("head_weight", head_weight),
+                ("sample_indices", sample_indices),
+            ):
+                if tensor is None or not tensor.is_contiguous():
+                    raise ValueError(f"compact staged logprobs finalize() requires contiguous {name}")
         comp = self.completion
         if gate is None:
             gate = torch.empty((1,), dtype=torch.int32, device=staged.device)
