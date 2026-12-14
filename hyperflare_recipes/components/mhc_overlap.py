@@ -643,6 +643,11 @@ class SplitLaggedMHC:
         self.compile_post_y = bool(compile_post_y)
         register_finalizer(session, self._finalize)
 
+    @property
+    def native_mxfp8_mma(self) -> bool:
+        """Return True once finalized against a b12x build supporting inline emit_mxfp8_mma."""
+        return self._native_mxfp8_mma
+
     def functional(self):
         return self
 

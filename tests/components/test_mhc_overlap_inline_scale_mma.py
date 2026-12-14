@@ -210,6 +210,7 @@ def test_prepared_layer_fused_mhc_ar_omits_emit_mxfp8_mma(monkeypatch):
         },
     ))
     monkeypatch.setattr(decoder, "register_finalizer", lambda *a, **kw: None)
+    monkeypatch.setattr(decoder.collectives, "_roce", lambda _r: False)
 
     text = dict(
         rms_norm_eps=1e-6,
@@ -263,3 +264,133 @@ def test_prepared_layer_fused_mhc_ar_omits_emit_mxfp8_mma(monkeypatch):
     assert split_calls[0]["emit_mxfp8_mma"] is True
     assert fused_calls[0]["emit_mxfp8"] is True
     assert "emit_mxfp8_mma" not in fused_calls[0]
+
+
+def test_mhc_cluster_post_y_norm_mxfp8_mma_custom_op_fake_registration():
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    rows, hidden = 16, 5120
+    m_tiles = (rows + 127) // 128
+    with FakeTensorMode():
+        residual = torch.empty((rows, 4, hidden), dtype=torch.bfloat16, device="cuda")
+        pre_mix = torch.empty((rows, 4), dtype=torch.float32, device="cuda")
+        norm_weight = torch.empty((hidden,), dtype=torch.bfloat16, device="cuda")
+        out = torch.empty((rows, 4, hidden), dtype=torch.bfloat16, device="cuda")
+        y = torch.empty((rows, hidden), dtype=torch.bfloat16, device="cuda")
+        a_values = torch.empty((rows, hidden), dtype=torch.uint8, device="cuda")
+        a_scales = torch.empty((rows, hidden // 32), dtype=torch.uint8, device="cuda")
+        a_scale_mma = torch.empty((1, m_tiles, hidden // 128, 32, 4, 4), dtype=torch.uint8, device="cuda")
+        result = torch.ops.flare.mhc_cluster_post_y_norm_mxfp8_mma(
+            None, residual, None, None, pre_mix, norm_weight,
+            out, y, a_values, a_scales, a_scale_mma, True, 1e-6,
+        )
+        assert result is None
+
+
+@pytest.mark.parametrize("native_mma", [False, True])
+def test_prepared_layer_call_dispatches_on_native_mxfp8_mma_and_preserves_sinkhorn_order(
+    monkeypatch, native_mma
+):
+    from hyperflare_recipes.recipes.deepseek41 import decoder
+
+    rows, hidden = 8, 512
+    m_tiles = (rows + 127) // 128
+    events = []
+
+    res_t = torch.zeros((rows, 4, hidden), dtype=torch.bfloat16)
+    norm_t = torch.zeros((rows, hidden), dtype=torch.bfloat16)
+    v_t = torch.zeros((rows, hidden), dtype=torch.uint8)
+    s_t = torch.zeros((rows, hidden // 32), dtype=torch.uint8)
+    smma_native = torch.full((1, m_tiles, hidden // 128, 32, 4, 4), 7, dtype=torch.uint8)
+    smma_fallback = torch.full((1, m_tiles, hidden // 128, 32, 4, 4), 3, dtype=torch.uint8)
+    seen_attn_kwargs = {}
+
+    class _FakeAttnHC:
+        emit_mxfp8 = True
+        emit_mxfp8_mma = True
+        native_mxfp8_mma = native_mma
+
+        def post_y_norm(self, *incoming, pre_mix, return_mma=False):
+            events.append(("post_y_norm", return_mma))
+            if return_mma:
+                return res_t, norm_t, v_t, s_t, smma_native
+            return res_t, norm_t, v_t, s_t
+
+        def start_sinkhorn(self, residual, normalized, *, anchors=()):
+            events.append(("start_sinkhorn", len(anchors)))
+            return ("pending_hc", anchors)
+
+        def finish_sinkhorn(self, pending, trigger):
+            events.append(("finish_sinkhorn",))
+            return torch.zeros((rows, 4)), torch.zeros((rows, 4, 4))
+
+    def fake_pack(scales, h):
+        events.append(("pack_mxfp8_scale_mma", h))
+        return smma_fallback
+
+    def fake_attention(normalized, metadata, selection, **kwargs):
+        events.append(("attention",))
+        seen_attn_kwargs.update(kwargs)
+        return torch.zeros((rows, hidden), dtype=torch.bfloat16), None, selection
+
+    monkeypatch.setattr(decoder, "pack_mxfp8_scale_mma", fake_pack)
+
+    layer = object.__new__(decoder.PreparedLayer)
+    layer.layer = 1
+    layer.mode = "decode"
+    layer.split_mhc = True
+    layer.attn_fused_mhc = None
+    layer.ffn_fused_mhc = object()
+    layer.attention_hc = _FakeAttnHC()
+    layer.attention = fake_attention
+    layer.engram = None
+    layer.dp_ep = False
+    layer.row_shard_dma = False
+    layer.cr_att_1 = None
+    layer.attention_reduce = lambda x, **kw: x
+    layer.ffn_hc = SimpleNamespace(
+        post_y_norm=lambda *a, **kw: (res_t, norm_t, None, None),
+        start_sinkhorn=lambda *a, **kw: None,
+        finish_sinkhorn=lambda *a, **kw: (torch.zeros((rows, 4)), torch.zeros((rows, 4, 4))),
+    )
+    layer.ffn = lambda *a, **kw: torch.zeros((rows, hidden), dtype=torch.bfloat16)
+    layer.router = None
+    layer.experts = None
+    layer.shared = None
+    layer.ffn_reduce = lambda x, **kw: x
+    layer.defer_post = True
+    layer.carry = True
+    layer.ffn_split_reduce = False
+    layer.skip_ffn = True
+    layer._run_ffn = lambda *a, **kw: (torch.zeros((rows, hidden), dtype=torch.bfloat16), None)
+
+    # Stop right after attention via a sentinel to verify exact pre-attention overlap ordering.
+    class _StopAfterAttention(Exception):
+        pass
+
+    def stop_attention(normalized, metadata, selection, **kwargs):
+        fake_attention(normalized, metadata, selection, **kwargs)
+        raise _StopAfterAttention()
+
+    layer.attention = stop_attention
+    layer.pipelined_mode = None
+    with pytest.raises(_StopAfterAttention):
+        layer(
+            (res_t,),
+            torch.zeros((rows, 4)),
+            SimpleNamespace(),
+            None,
+            None,
+        )
+
+    if native_mma:
+        assert events == [("post_y_norm", True), ("start_sinkhorn", 3), ("attention",)]
+        assert seen_attn_kwargs["qkv_encoded_bases"][2] is smma_native
+    else:
+        assert events == [
+            ("post_y_norm", False),
+            ("start_sinkhorn", 2),
+            ("pack_mxfp8_scale_mma", hidden),
+            ("attention",),
+        ]
+        assert seen_attn_kwargs["qkv_encoded_bases"][2] is smma_fallback

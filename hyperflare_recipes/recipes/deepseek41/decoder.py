@@ -2500,7 +2500,7 @@ class PreparedLayer:
                             prev_routed, prev_res, prev_post, prev_comb,
                             pre_mix=pre_mix, input_addend=prev_shared,
                         )
-                    elif getattr(self.attention_hc, "emit_mxfp8_mma", False):
+                    elif getattr(self.attention_hc, "native_mxfp8_mma", False):
                         (
                             residual,
                             normalized,
@@ -2513,7 +2513,11 @@ class PreparedLayer:
                             *incoming, pre_mix=pre_mix)
                     if getattr(self, "ffn_fused_mhc", None) is not None:
                         sinkhorn_anchors = (
-                            (attn_prequant_v, attn_prequant_s)
+                            (
+                                attn_prequant_v,
+                                attn_prequant_s,
+                                *(() if attn_prequant_smma is None else (attn_prequant_smma,)),
+                            )
                             if attn_prequant_v is not None and attn_prequant_s is not None
                             else ()
                         )
