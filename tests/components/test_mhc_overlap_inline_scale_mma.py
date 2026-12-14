@@ -64,7 +64,7 @@ def test_split_lagged_mhc_hidden_alignment_gates_emit_mxfp8_mma(monkeypatch):
     assert op_aligned.emit_mxfp8_mma is True
 
     op_unaligned, _, _ = _make_split_mhc(monkeypatch, tokens=32, hidden=192, emit_mxfp8=False, emit_mxfp8_mma=True)
-    assert op_unaligned.emit_mxfp8 is False
+    assert op_unaligned.emit_mxfp8 is True
     assert op_unaligned.emit_mxfp8_mma is False
 
     op_unaligned_row, _, _ = _make_split_mhc(monkeypatch, tokens=32, hidden=192, emit_mxfp8=True, emit_mxfp8_mma=True)
@@ -97,7 +97,7 @@ def test_split_lagged_mhc_finalize_and_post_y_norm_mma_dispatch(monkeypatch, bac
     monkeypatch.setattr(mhc_overlap, "_SPLIT_MHC_RUNNERS", {})
 
     finalizers[0]()
-    assert op._native_mxfp8_mma is backend_supports_mma
+    assert op.native_mxfp8_mma is backend_supports_mma
     assert compile_calls == [(True, True if backend_supports_mma else None)]
 
     seen = []
@@ -114,38 +114,38 @@ def test_split_lagged_mhc_finalize_and_post_y_norm_mma_dispatch(monkeypatch, bac
 
     monkeypatch.setattr(mhc_overlap, "_mhc_cluster_post_y_norm_mxfp8_mma", fake_mma_op)
     monkeypatch.setattr(mhc_overlap, "_mhc_cluster_post_y_norm_mxfp8", fake_mxfp8_op)
-    packed_calls = []
-
-    def fake_pack(a_scales, hidden):
-        packed_calls.append((tuple(a_scales.shape), hidden))
-        return torch.full((1, 2, hidden // 128, 32, 4, 4), 125, dtype=torch.uint8)
-
-    monkeypatch.setattr(mhc_overlap, "pack_mxfp8_scale_mma", fake_pack)
 
     pre_mix = torch.zeros((130, 4), dtype=torch.float32)
-    out, y, a_vals, a_scales, a_scale_mma = op.post_y_norm(residual, pre_mix=pre_mix, return_mma=True)
-    assert out.shape == (130, 4, 256)
-    assert y.shape == (130, 256)
-    assert a_vals.shape == (130, 256)
-    assert a_scales.shape == (130, 8)
-    assert a_scale_mma.shape == (1, 2, 2, 32, 4, 4)
-    assert a_scale_mma.dtype == torch.uint8
     if backend_supports_mma:
+        out, y, a_vals, a_scales, a_scale_mma = op.post_y_norm(residual, pre_mix=pre_mix, return_mma=True)
+        assert out.shape == (130, 4, 256)
+        assert y.shape == (130, 256)
+        assert a_vals.shape == (130, 256)
+        assert a_scales.shape == (130, 8)
+        assert a_scale_mma.shape == (1, 2, 2, 32, 4, 4)
+        assert a_scale_mma.dtype == torch.uint8
         assert seen == [("mma", (1, 2, 2, 32, 4, 4), torch.uint8)]
-        assert packed_calls == []
     else:
+        with pytest.raises(ValueError, match="native_mxfp8_mma"):
+            op.post_y_norm(residual, pre_mix=pre_mix, return_mma=True)
+        out, y, a_vals, a_scales = op.post_y_norm(residual, pre_mix=pre_mix, return_mma=False)
+        assert out.shape == (130, 4, 256)
+        assert y.shape == (130, 256)
+        assert a_vals.shape == (130, 256)
+        assert a_scales.shape == (130, 8)
         assert seen == [("mxfp8", (130, 8), torch.uint8)]
-        assert packed_calls == [((130, 8), 256)]
 
 
 def test_split_lagged_mhc_post_y_norm_return_mma_without_mxfp8(monkeypatch):
     op, _, residual = _make_split_mhc(monkeypatch, tokens=16, hidden=256, emit_mxfp8=False, emit_mxfp8_mma=False)
     monkeypatch.setattr(mhc_overlap, "_mhc_cluster_post_y_norm", lambda *args: None)
     pre_mix = torch.zeros((16, 4), dtype=torch.float32)
-    out, y, a_vals, a_scales, a_scale_mma = op.post_y_norm(residual, pre_mix=pre_mix, return_mma=True)
+    with pytest.raises(ValueError, match="native_mxfp8_mma"):
+        op.post_y_norm(residual, pre_mix=pre_mix, return_mma=True)
+    out, y, a_vals, a_scales = op.post_y_norm(residual, pre_mix=pre_mix)
     assert out.shape == (16, 4, 256)
     assert y.shape == (16, 256)
-    assert (a_vals, a_scales, a_scale_mma) == (None, None, None)
+    assert (a_vals, a_scales) == (None, None)
 
 
 def test_prepared_layer_fused_mhc_ar_omits_emit_mxfp8_mma(monkeypatch):

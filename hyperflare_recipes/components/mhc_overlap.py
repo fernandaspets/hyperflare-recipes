@@ -637,8 +637,8 @@ class SplitLaggedMHC:
         self.stream = workspace.auxiliary_stream
         self.stream_handle = self.stream.cuda_stream
         self.experts = experts
+        self.emit_mxfp8 = bool(emit_mxfp8 or emit_mxfp8_mma)
         self.emit_mxfp8_mma = bool(emit_mxfp8_mma) and (self.hidden % 128 == 0)
-        self.emit_mxfp8 = bool(emit_mxfp8 or self.emit_mxfp8_mma)
         self._native_mxfp8_mma = False
         self.compile_post_y = bool(compile_post_y)
         register_finalizer(session, self._finalize)
@@ -719,6 +719,11 @@ class SplitLaggedMHC:
         ] = fn_sink
 
     def post_y_norm(self, *inputs, pre_mix: torch.Tensor, return_mma: bool = False):
+        if return_mma and not self._native_mxfp8_mma:
+            raise ValueError(
+                "post_y_norm(return_mma=True) requires finalized native_mxfp8_mma; "
+                "call post_y_norm() and pack_mxfp8_scale_mma() after start_sinkhorn() on fallback"
+            )
         if self.pre_only:
             (residual,) = inputs
             x = prev_post = prev_comb = None
@@ -733,8 +738,11 @@ class SplitLaggedMHC:
             a_scales = torch.empty(
                 (tokens, hidden // 32), dtype=torch.uint8, device=device
             )
-            if return_mma and self._native_mxfp8_mma:
+            if return_mma:
                 m_tiles = (tokens + 127) // 128
+                # The companion b12x emit_mxfp8_mma kernel writes both active rows
+                # [0, tokens) and neutral UE8M0 127 (0x7F) on padded M-tile tail rows
+                # [tokens, m_tiles * 128) in the same launch.
                 a_scale_mma = torch.empty(
                     (1, m_tiles, hidden // 128, 32, 4, 4),
                     dtype=torch.uint8,
@@ -770,8 +778,6 @@ class SplitLaggedMHC:
                 self.pre_only,
                 self.norm_eps,
             )
-            if return_mma:
-                return out, y, a_values, a_scales, pack_mxfp8_scale_mma(a_scales, hidden)
             return out, y, a_values, a_scales
         _mhc_cluster_post_y_norm(
             x,
@@ -785,8 +791,6 @@ class SplitLaggedMHC:
             self.pre_only,
             self.norm_eps,
         )
-        if return_mma:
-            return out, y, None, None, None
         return out, y, None, None
 
     def start_sinkhorn(
