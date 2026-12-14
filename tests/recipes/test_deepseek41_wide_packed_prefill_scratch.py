@@ -681,11 +681,81 @@ def test_bootstrap_preseed_enables_single_slab_sharing_in_ascending_order(monkey
         assert dec.output_scratch.embedding.untyped_storage()._cdata == top_out.embedding.untyped_storage()._cdata
         assert dec.auxiliary.untyped_storage()._cdata == top_aux.untyped_storage()._cdata
 
-    boundary_in_1024, boundary_out_1024 = decoder._boundary_suffix_gather_tensors(examples, 1024, 4, "cpu")
-    for cap in (128, 256, 512, 1024):
-        b_in, b_out = decoder._boundary_suffix_gather_tensors(examples, cap, 4, "cpu")
-        assert b_in.untyped_storage()._cdata == boundary_in_1024.untyped_storage()._cdata
-        assert b_out.untyped_storage()._cdata == boundary_out_1024.untyped_storage()._cdata
+    pre_in = examples[("row_shard.boundary_suffix_in", torch.bfloat16, torch.device("cpu"))]
+    pre_out = examples[("row_shard.boundary_suffix_out", torch.bfloat16, torch.device("cpu"))]
+    boundary_in_128, boundary_out_128 = decoder._boundary_suffix_gather_tensors(examples, 128, 4, "cpu")
+    assert boundary_in_128.shape[0] == 128
+    assert boundary_out_128.shape[0] == 128 * 4
+    assert boundary_in_128.untyped_storage()._cdata == pre_in.untyped_storage()._cdata
+    assert boundary_out_128.untyped_storage()._cdata == pre_out.untyped_storage()._cdata
 
     del decs, storage, examples, opt_a_examples
     gc.collect()
+
+
+def test_multi_request_wide_packed_prefill_disables_row_shard_dma_and_roce(monkeypatch):
+    """Multi-request suffix packing (batch > 1) must never activate single-request row_shard_dma/roce."""
+    dspark_draft_cfg = SimpleNamespace(target_layers=(24, 28, 32))
+    weights, pool = _make_stub_decoder_env(monkeypatch, draft_config=dspark_draft_cfg, has_draft=False)
+    monkeypatch.setattr(decoder, "_is_dma_runtime", lambda r: r is not None)
+    monkeypatch.setattr(decoder, "_is_roce_overlap_runtime", lambda r: False)
+    monkeypatch.setattr(decoder.collectives, "_roce", lambda _r: False)
+    monkeypatch.setattr(decoder, "row_shard_surfaces", lambda r: True)
+    monkeypatch.setattr(decoder.PreparedReduceScatter, "fits", staticmethod(lambda *a, **kw: True))
+    monkeypatch.setattr(decoder.PreparedGatherShards, "fits", staticmethod(lambda *a, **kw: True))
+    monkeypatch.setattr(decoder.PreparedChunkedGatherShards, "fits", staticmethod(lambda *a, **kw: True))
+
+    class _FakeArena(decoder.ScratchArena):
+        def __init__(self):
+            self.overlap = True
+
+    orig_layer_cls = decoder.PreparedLayer
+
+    class _PipelinedFakeLayer(orig_layer_cls):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.cr_mlp_1 = SimpleNamespace(reduce=SimpleNamespace(plan=None))
+            self.attention_hc = SimpleNamespace(plan=None)
+
+    monkeypatch.setattr(decoder, "PreparedLayer", _PipelinedFakeLayer)
+
+    storage = Scratch.allocate(2048, 8, 4, "cpu", candidate_tokens=128)
+    runtime = SimpleNamespace(world_size=4, rank=0)
+
+    # Multi-request wide packed shapes enable self.packing but keep row_shard_dma and row_shard_roce False.
+    for batch, req_tokens in ((2, 1024), (4, 512), (8, 256)):
+        meta = Metadata.allocate(2048, batch, 10, "cpu", max_query_tokens=req_tokens)
+        dec = decoder.PreparedDecoder(
+            weights, None, storage.rows(2048, batch), meta, pool, mode="prefill",
+            runtime=runtime, vocabulary_runtime=None, coordinator=None, session=None,
+            name=f"wide_b{batch}", workspace=_FakeArena(), examples={}, row_shard_prefill=True,
+        )
+        assert dec.packing is not None
+        assert dec.row_shard_dma is False
+        assert dec.row_shard_roce is False
+
+    # Single-request solo 2048 still activates row_shard_dma.
+    meta_solo = Metadata.allocate(2048, 1, 10, "cpu", max_query_tokens=2048)
+    dec_solo = decoder.PreparedDecoder(
+        weights, None, storage.rows(2048, 1), meta_solo, pool, mode="prefill",
+        runtime=runtime, vocabulary_runtime=None, coordinator=None, session=None,
+        name="solo_2048", workspace=_FakeArena(), examples={}, row_shard_prefill=True,
+    )
+    assert dec_solo.packing is not None
+    assert dec_solo.row_shard_dma is True
+    assert dec_solo.row_shard_roce is False
+
+
+def test_max_boundary_suffix_capacity_only_tracks_single_request_prefill():
+    assert bootstrap._max_boundary_suffix_capacity(
+        (128, 256, 512, 1024, 2048, 4096),
+        ((2, 1024, 2048), (4, 512, 2048), (8, 256, 2048)),
+        decoder_start=20,
+        world_size=4,
+    ) == 128
+    assert bootstrap._max_boundary_suffix_capacity(
+        (128, 256, 512),
+        ((2, 1024, 2048),),
+        decoder_start=20,
+        world_size=4,
+    ) == 0

@@ -145,21 +145,20 @@ def _max_boundary_suffix_capacity(
     world_size: int,
     window: int = 128,
 ) -> int:
-    """Largest suffix capacity whose encoder chunk can take the DMA row-shard boundary path."""
+    """Largest suffix capacity whose encoder chunk can take the DMA row-shard boundary path.
+
+    Row-sharded DMA/RoCE prefill requires single-request metadata (``batch == 1``)
+    because ``PreparedCompressor.compress_half`` is single-request only, so only
+    single-request ``prefill_capacities`` (suffix capacity ``window``) can use the
+    row-shard boundary gather buffers.
+    """
     if decoder_start is None or world_size <= 1:
         return 0
 
     def _row_shard_dma_tokens_eligible(tokens: int) -> bool:
         return tokens >= 1024 and tokens % (2 * world_size) == 0 and (tokens // (2 * world_size)) % 128 == 0
 
-    cap = window if any(c > window and _row_shard_dma_tokens_eligible(c) for c in prefill_capacities) else 0
-    for batch_rows, req_tokens, packed_tokens in packed_prefill_shapes:
-        suffix_cap = _packed_shape_suffix_capacity(
-            batch_rows, req_tokens, packed_tokens, decoder_start=decoder_start, window=window
-        )
-        if suffix_cap > 0 and _row_shard_dma_tokens_eligible(packed_tokens):
-            cap = max(cap, suffix_cap)
-    return cap
+    return window if any(c > window and _row_shard_dma_tokens_eligible(c) for c in prefill_capacities) else 0
 
 
 def _max_decoder_auxiliary_rows(
@@ -1940,7 +1939,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             scoring=bool(config.prompt_logprobs),
             preseed_boundary_suffix=bool(
                 config.row_shard_prefill and shard.world_size > 1
-                and _is_dma_runtime(collective)
+                and (_is_dma_runtime(prefill_collective) or _is_roce_overlap_runtime(prefill_collective))
             ),
         )
         candidate_tokens = config.prefill_chunk_size

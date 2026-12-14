@@ -2988,6 +2988,7 @@ class PreparedDecoder:
         self.row_shard_dma = (
             bool(row_shard_prefill)
             and mode == "prefill"
+            and metadata.starts.numel() == 1
             and (self.encoder_only or self.packing is not None)
             and scoring is None
             and can_overlap
@@ -3029,6 +3030,7 @@ class PreparedDecoder:
         self.row_shard_roce = (
             bool(row_shard_prefill)
             and mode == "prefill"
+            and metadata.starts.numel() == 1
             and (self.encoder_only or self.packing is not None)
             and scoring is None
             and not self.row_shard_dma
