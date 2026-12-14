@@ -112,8 +112,15 @@ def test_l2_row_strip_sizing(monkeypatch):
     assert _l2_row_strip(128, _VOCAB, 4, 0) == 128
     assert _l2_row_strip(0, _VOCAB, 4, _L2_96_MIB) == 0
     assert _l2_row_strip(1, _VOCAB, 4, _L2_96_MIB) == 1
-    assert _l2_row_strip(128, _VOCAB, 4, _L2_96_MIB) == 64
+    # 128 rows in-place (63.1 MiB <= 64 MiB = 2/3 of 96 MiB L2) stays unstriped; out-of-place (126.25 MiB) strips.
+    assert _l2_row_strip(128, _VOCAB, 4, _L2_96_MIB, in_place=True) == 128
+    assert _l2_row_strip(128, _VOCAB, 4, _L2_96_MIB, in_place=False) == 64
     assert _l2_row_strip(48, _VOCAB, 4, _L2_96_MIB) == 48
+    # qwen38 (64 rows, 60.6 MiB) and glm53 (96 rows, 56.7 MiB) fit in 2/3 of 96 MiB L2 in-place -> unstriped.
+    assert _l2_row_strip(64, 248320, 4, _L2_96_MIB, in_place=True) == 64
+    assert _l2_row_strip(96, 154880, 4, _L2_96_MIB, in_place=True) == 96
+    assert _l2_row_strip(256, _VOCAB, 4, _L2_96_MIB, in_place=True) == 64
+    assert _l2_row_strip(256, _VOCAB, 4, _L2_96_MIB, in_place=False) == 64
     assert _l2_row_strip(512, _VOCAB, 4, _L2_96_MIB) == 64
     assert _l2_row_strip(512, _VOCAB, 4, _L2_96_MIB, in_place=False) == 64
     # 1024 rows in-place stays within 2/3 L2 (63.1 MiB <= 64 MiB), while out-of-place spills and falls back.
@@ -131,6 +138,26 @@ def test_l2_row_strip_sizing(monkeypatch):
     assert _l2_row_strip(32, 64 * 1024 * 1024, 4, _L2_96_MIB) == 32
 
 
+def test_prepared_scratch_covers_out_of_place_fallback_without_reallocation(monkeypatch):
+    import hyperflare_recipes.components.probability_normalization as pn
+
+    for rows, vocab, l2_bytes, expected_inplace_strip in (
+        (64, 154880, 24 * 1024 * 1024, 16),
+        (1024, _VOCAB, _L2_96_MIB, 128),
+    ):
+        monkeypatch.setattr(pn, "_device_l2_bytes", lambda _dev, b=l2_bytes: b)
+        output = torch.empty((rows, 1, vocab), dtype=torch.float32, device="meta")
+        valid = torch.ones((rows, 1), dtype=torch.bool, device="meta")
+        op = pn.PreparedProbabilityNormalization(output, valid)
+        assert op.strip_rows == expected_inplace_strip
+        oop_strip = pn._l2_row_strip(rows, vocab, output.element_size(), l2_bytes, in_place=False)
+        assert oop_strip == rows
+        assert op.maxima.shape == (rows, op.blocks)
+        assert op.masses.shape == (rows, op.blocks)
+        assert op.totals.shape == (rows,)
+        assert op.maxima.shape[0] >= oop_strip
+
+
 def test_kernels_do_not_specialize_row_offset():
     for kernel in (_maxima, _filter, _totals, _apply):
         assert "row_offset" in kernel.do_not_specialize
@@ -139,31 +166,47 @@ def test_kernels_do_not_specialize_row_offset():
 def _run_interpreter_oracle_check():
     import hyperflare_recipes.components.probability_normalization as pn
 
-    # Force multi-strip execution on CPU across both vocab sizes.
-    l2_bytes = 3 * 16 * 5000 * 4
-    pn._device_l2_bytes = lambda _device: l2_bytes
-    for batch, width, vocab in ((37, 1, 5000), (11, 3, 4100)):
+    # Exercise both multi-strip execution (in-place and out-of-place) and out-of-place fallback reuse.
+    cases = (
+        (37, 1, 3200, 3 * 16 * 3200 * 4, 16, 16),
+        (37, 1, 5000, 3 * 16 * 4000 * 4, 16, 37),
+        (11, 3, 4100, 3 * 16 * 4000 * 4, 16, 33),
+    )
+    for batch, width, vocab, l2_bytes, exp_ip, exp_oop in cases:
+        pn._device_l2_bytes = lambda _device, b=l2_bytes: b
         probs, params, valid = _make_inputs(
-            batch, width, vocab, seed=700 + batch * 13 + width, device=torch.device("cpu")
+            batch, width, vocab, seed=700 + batch * 13 + width + vocab, device=torch.device("cpu")
         )
         ref_out, ref_valid = _pytorch_reference(probs, params, valid)
-        expected_strip = pn._l2_row_strip(batch * width, vocab, 4, l2_bytes)
-        assert expected_strip < batch * width
+        assert pn._l2_row_strip(batch * width, vocab, 4, l2_bytes, in_place=True) == exp_ip
+        assert pn._l2_row_strip(batch * width, vocab, 4, l2_bytes, in_place=False) == exp_oop
         for in_place in (True, False):
             cand_in = probs.clone()
             cand_out = cand_in if in_place else torch.full_like(probs, float("nan"))
             cand_valid = valid.clone()
             op = pn.PreparedProbabilityNormalization(cand_out, cand_valid)
-            assert op.strip_rows == expected_strip
-            assert op.maxima.shape == (expected_strip, op.blocks)
+            assert op.strip_rows == exp_ip
+            assert op.maxima.shape == (batch * width, op.blocks)
             op.maxima.fill_(float("nan"))
             op.masses.fill_(float("nan"))
             op.totals.fill_(float("nan"))
-            returned = op(cand_in, params)
+            orig_empty = torch.empty
+            empty_calls = []
+
+            def _counting_empty(*args, **kwargs):
+                empty_calls.append((args, kwargs))
+                return orig_empty(*args, **kwargs)
+
+            torch.empty = _counting_empty
+            try:
+                returned = op(cand_in, params)
+            finally:
+                torch.empty = orig_empty
+            assert empty_calls == [], f"unexpected scratch reallocation for {(batch, width, vocab, in_place)}"
             assert returned is cand_out
-            assert torch.equal(cand_valid, ref_valid), f"valid mismatch for {(batch, width, in_place)}"
+            assert torch.equal(cand_valid, ref_valid), f"valid mismatch for {(batch, width, vocab, in_place)}"
             assert torch.allclose(cand_out, ref_out, atol=1e-6, rtol=1e-5), (
-                f"out mismatch for {(batch, width, in_place)}"
+                f"out mismatch for {(batch, width, vocab, in_place)}"
             )
             if not in_place:
                 assert torch.equal(cand_in.view(torch.int32), probs.view(torch.int32))
@@ -189,18 +232,20 @@ def test_striped_matches_independent_pytorch_oracle_in_interpreter():
 
 
 @_CUDA_SKIP
-def test_scratch_sized_to_strip_rows():
+def test_scratch_sized_to_rows_for_zero_realloc_fallback():
     device = torch.device("cuda", 0)
     l2_bytes = _device_l2_bytes(device)
     expected_strip = _l2_row_strip(193, _VOCAB, 4, l2_bytes)
+    oop_strip = _l2_row_strip(193, _VOCAB, 4, l2_bytes, in_place=False)
     output = torch.empty((193, 1, _VOCAB), dtype=torch.float32, device=device)
     valid = torch.ones((193, 1), dtype=torch.bool, device=device)
     op = PreparedProbabilityNormalization(output, valid)
     assert op.rows == 193
     assert op.strip_rows == expected_strip
-    assert op.maxima.shape == (expected_strip, op.blocks)
-    assert op.masses.shape == (expected_strip, op.blocks)
-    assert op.totals.shape == (expected_strip,)
+    assert op.maxima.shape == (193, op.blocks)
+    assert op.masses.shape == (193, op.blocks)
+    assert op.totals.shape == (193,)
+    assert op.maxima.shape[0] >= oop_strip
     assert expected_strip < 193 or l2_bytes == 0
 
 

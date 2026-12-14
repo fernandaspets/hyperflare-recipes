@@ -28,21 +28,26 @@ def _l2_row_strip(
 ) -> int:
     """Choose rows per strip so active rows stay L2-resident across all four passes.
 
-    Targets one third of device L2 per tensor (leaving room for separate output
-    buffers out-of-place within two thirds of L2), enforces a minimum strip
-    occupancy floor, and caps total strip launches to ``_MAX_STRIPS``. If the
-    floored or launch-capped strip would exceed two thirds of device L2, falls
-    back to ``rows`` (a single unstriped 4-launch sweep) rather than multiplying
-    launches without L2 residency.
+    Returns ``rows`` unstriped when the entire live working set already fits
+    within two thirds of device L2. Otherwise targets one third of device L2
+    per tensor (leaving room for separate output buffers out-of-place within
+    two thirds of L2), enforces a minimum strip occupancy floor, and caps total
+    strip launches to ``_MAX_STRIPS``. If the floored or launch-capped strip
+    would still exceed two thirds of device L2, falls back to ``rows`` (a
+    single unstriped 4-launch sweep) rather than multiplying launches without
+    L2 residency.
     """
     if rows <= 1 or vocabulary <= 0 or element_size <= 0 or l2_bytes <= 0:
         return rows
     row_bytes = vocabulary * element_size
+    live_factor = 1 if in_place else 2
+    l2_budget = (2 * l2_bytes) // 3
+    if rows * row_bytes * live_factor <= l2_budget:
+        return rows
     target_rows = (l2_bytes // 3) // row_bytes
     min_for_launch_cap = (rows + _MAX_STRIPS - 1) // _MAX_STRIPS
     strip_rows = min(rows, max(_MIN_STRIP_ROWS, min_for_launch_cap, target_rows))
-    live_factor = 1 if in_place else 2
-    if strip_rows >= rows or strip_rows * row_bytes * live_factor > (2 * l2_bytes) // 3:
+    if strip_rows >= rows or strip_rows * row_bytes * live_factor > l2_budget:
         return rows
     return strip_rows
 
@@ -123,9 +128,11 @@ class PreparedProbabilityNormalization:
         self._l2_bytes = _device_l2_bytes(output.device)
         self.strip_rows = _l2_row_strip(self.rows, self.vocabulary, output.element_size(), self._l2_bytes)
         self.output, self.valid = output, valid
-        self.maxima = torch.empty((self.strip_rows, self.blocks), device=output.device, dtype=torch.float32)
+        # Size reusable scratch to full prepared rows (<0.05% of probability tensor) so out-of-place
+        # fallback shapes (where strip_rows widens up to self.rows) never reallocate in run().
+        self.maxima = torch.empty((self.rows, self.blocks), device=output.device, dtype=torch.float32)
         self.masses = torch.empty_like(self.maxima)
-        self.totals = torch.empty((self.strip_rows,), device=output.device, dtype=torch.float32)
+        self.totals = torch.empty((self.rows,), device=output.device, dtype=torch.float32)
 
     def functional(self):
         self.output = self.valid = None
