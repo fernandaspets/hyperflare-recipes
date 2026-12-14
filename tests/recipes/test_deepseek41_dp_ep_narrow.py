@@ -1283,7 +1283,10 @@ def test_narrow_catalog_sizing_shared_between_config_and_bootstrap(monkeypatch):
 
 
 def test_narrow_catalog_sizing_defaults_accept_none_graph_budget():
-    from hyperflare_recipes.recipes.deepseek41.config import narrow_catalog_sizing
+    from hyperflare_recipes.recipes.deepseek41.config import (
+        dp_ep_narrow_collective_bytes,
+        narrow_catalog_sizing,
+    )
 
     default_sizing = narrow_catalog_sizing(max_fleet_concurrency=32, prefill_chunk=4096)
     explicit_sizing = narrow_catalog_sizing(max_fleet_concurrency=32, prefill_chunk=4096, graph_budget=24)
@@ -1291,3 +1294,18 @@ def test_narrow_catalog_sizing_defaults_accept_none_graph_budget():
     assert narrow_packed_speculative_shapes(32, 8, graph_budget=None) == narrow_packed_speculative_shapes(
         32, 8, graph_budget=24
     )
+    none_budget_bytes = dp_ep_narrow_collective_bytes(
+        4, max_fleet_concurrency=32, prefill_chunk=4096, widths=(1, 2, 3, 4, 5, 6, 7, 8),
+        draft_tokens=7, token_capacity=128, graph_budget=None,
+    )
+    explicit_budget_bytes = dp_ep_narrow_collective_bytes(
+        4, max_fleet_concurrency=32, prefill_chunk=4096, widths=(1, 2, 3, 4, 5, 6, 7, 8),
+        draft_tokens=7, token_capacity=128, graph_budget=24,
+    )
+    assert none_budget_bytes == explicit_budget_bytes
+    short_prefill_bytes = dp_ep_narrow_collective_bytes(
+        4, max_fleet_concurrency=32, prefill_chunk=4096,
+        prefill_capacities=(64, 128, 256),
+        widths=(1, 2, 3, 4, 5, 6, 7, 8), draft_tokens=7, token_capacity=128,
+    )
+    assert short_prefill_bytes < explicit_budget_bytes

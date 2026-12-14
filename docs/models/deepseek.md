@@ -121,8 +121,8 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
     bytes and omits `narrow_markov_head` because narrow vocabulary-parallel
     sampling is disabled at world size `8`). With `K = 32`, `prefill_chunk =
     4096`, and speculative token capacity `128` (`256`), the budgeted narrow
-    PCIe collective IPC slabs add `224.9 MiB` (`274.3 MiB`) per rank at world
-    size `4` without `--packed-prefill`, or `263.5 MiB` (`310.4 MiB`) with
+    PCIe collective IPC slabs add `225.1 MiB` (`274.6 MiB`) per rank at world
+    size `4` without `--packed-prefill`, or `263.8 MiB` (`310.7 MiB`) with
     `--packed-prefill`; `prepare_rank()` records the realized peer-storage
     delta in `memory_report["narrow_collective_slab_bytes"]` and graph count in
     `memory_report["narrow_graphs"]`. Wide and `narrow-*` graphs share

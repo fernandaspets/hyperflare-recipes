@@ -585,12 +585,13 @@ def dp_ep_narrow_collective_bytes(
     *,
     max_fleet_concurrency: int,
     prefill_chunk: int,
+    prefill_capacities: tuple[int, ...] | None = None,
     packed_prefill: bool = False,
     speculation: bool = True,
     widths: tuple[int, ...] = (1,),
     draft_tokens: int = 0,
     token_capacity: int | None = None,
-    graph_budget: int = 24,
+    graph_budget: int | None = 24,
     vocabulary_parallel_sampling: bool = True,
     text=TEXT_GEOMETRY,
 ) -> int:
@@ -607,6 +608,7 @@ def dp_ep_narrow_collective_bytes(
     sizing = narrow_catalog_sizing(
         max_fleet_concurrency=max_fleet_concurrency,
         prefill_chunk=prefill_chunk,
+        prefill_capacities=prefill_capacities,
         packed_prefill=packed_prefill,
         speculation=speculation,
         widths=widths,
