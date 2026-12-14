@@ -9,7 +9,7 @@ cohort, physical target capacity, page tables, and request epochs cannot change
 inside the round.
 """
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 
 import torch
 import triton
@@ -189,7 +189,22 @@ class SplitProposalStorage:
     proposal_batch: torch.Tensor
     tile_masses: torch.Tensor | None = None
     rotary_offsets: torch.Tensor | None = None
+    # FP32 per-block scales [max_batch, depth, scale_blocks] for block-scaled BF16 probabilities.
+    # Inactive steps and invalid rows zero scales without zeroing BF16 mantissas in `probabilities`;
+    # consumers only treat mantissas as meaningful where `probability_block_scales` is nonzero.
     probability_block_scales: torch.Tensor | None = None
+    # Sibling proposal_batch stamps sharing aliased probability/scale backing storage; excluded
+    # from `tensors`/`nbytes` because each sibling owns its own stamp tensor.
+    aliased_proposal_batches: list[torch.Tensor] = field(default_factory=list, repr=False, compare=False)
+
+    def register_alias(self, other: "SplitProposalStorage") -> None:
+        """Link two storages sharing aliased buffers so either proposal invalidates the sibling."""
+        if self is other:
+            return
+        if not any(t is other.proposal_batch for t in self.aliased_proposal_batches):
+            self.aliased_proposal_batches.append(other.proposal_batch)
+        if not any(t is self.proposal_batch for t in other.aliased_proposal_batches):
+            other.aliased_proposal_batches.append(self.proposal_batch)
 
     @property
     def tensors(self) -> tuple[torch.Tensor, ...]:
@@ -234,6 +249,8 @@ class SplitProposalStorage:
         has_rotary_offsets: bool = False,
         probability_dtype: torch.dtype = torch.float32,
         scale_blocks: int | None = None,
+        probabilities: torch.Tensor | None = None,
+        probability_block_scales: torch.Tensor | None = None,
     ) -> "SplitProposalStorage":
         if type(max_batch) is not int or max_batch < 1:
             raise ValueError("split proposal storage requires a positive maximum batch capacity")
@@ -252,35 +269,58 @@ class SplitProposalStorage:
         if scale_blocks is not None and mass_blocks is not None:
             raise ValueError("block-scaled split proposal storage cannot be combined with tile masses")
         depth = max_width - 1
+        target_device = torch.device(device)
+        if probabilities is not None:
+            if (
+                tuple(probabilities.shape) != (max_batch, depth, vocab_shard)
+                or probabilities.dtype != probability_dtype
+                or probabilities.device != target_device
+                or not probabilities.is_contiguous()
+            ):
+                raise ValueError("aliased split proposal probabilities must match shape, dtype, device, and contiguity")
+            probs_tensor = probabilities
+        else:
+            probs_tensor = torch.zeros((max_batch, depth, vocab_shard), dtype=probability_dtype, device=target_device)
+        if scale_blocks is None:
+            if probability_block_scales is not None:
+                raise ValueError("aliased probability_block_scales requires scale_blocks")
+            scales_tensor = None
+        elif probability_block_scales is not None:
+            if (
+                tuple(probability_block_scales.shape) != (max_batch, depth, scale_blocks)
+                or probability_block_scales.dtype != torch.float32
+                or probability_block_scales.device != target_device
+                or not probability_block_scales.is_contiguous()
+            ):
+                raise ValueError("aliased split proposal block scales must match shape, dtype, device, and contiguity")
+            scales_tensor = probability_block_scales
+        else:
+            scales_tensor = torch.zeros((max_batch, depth, scale_blocks), dtype=torch.float32, device=target_device)
         return cls(
-            probabilities=torch.zeros((max_batch, depth, vocab_shard), dtype=probability_dtype, device=device),
-            candidates=torch.zeros((max_batch, max_width), dtype=torch.int64, device=device),
-            drafts=torch.zeros((max_batch, depth), dtype=torch.int64, device=device),
-            valid=torch.zeros((max_batch, depth), dtype=torch.bool, device=device),
-            before=torch.zeros((max_batch,), dtype=torch.int64, device=device),
-            active=torch.zeros((max_batch,), dtype=torch.bool, device=device),
-            confidence=torch.zeros((max_batch, depth), dtype=torch.float32, device=device),
-            slots=torch.zeros((max_batch,), dtype=torch.int64, device=device),
-            generations=torch.zeros((max_batch,), dtype=torch.int64, device=device),
-            submitted=torch.zeros((max_batch,), dtype=torch.bool, device=device),
-            source_valid=torch.zeros((max_batch,), dtype=torch.bool, device=device),
-            live_rows=torch.zeros((1,), dtype=torch.int32, device=device),
-            proposal_batch=torch.zeros((1,), dtype=torch.int32, device=device),
+            probabilities=probs_tensor,
+            candidates=torch.zeros((max_batch, max_width), dtype=torch.int64, device=target_device),
+            drafts=torch.zeros((max_batch, depth), dtype=torch.int64, device=target_device),
+            valid=torch.zeros((max_batch, depth), dtype=torch.bool, device=target_device),
+            before=torch.zeros((max_batch,), dtype=torch.int64, device=target_device),
+            active=torch.zeros((max_batch,), dtype=torch.bool, device=target_device),
+            confidence=torch.zeros((max_batch, depth), dtype=torch.float32, device=target_device),
+            slots=torch.zeros((max_batch,), dtype=torch.int64, device=target_device),
+            generations=torch.zeros((max_batch,), dtype=torch.int64, device=target_device),
+            submitted=torch.zeros((max_batch,), dtype=torch.bool, device=target_device),
+            source_valid=torch.zeros((max_batch,), dtype=torch.bool, device=target_device),
+            live_rows=torch.zeros((1,), dtype=torch.int32, device=target_device),
+            proposal_batch=torch.zeros((1,), dtype=torch.int32, device=target_device),
             tile_masses=(
                 None
                 if mass_blocks is None
-                else torch.zeros((max_batch, depth, mass_blocks), dtype=torch.float32, device=device)
+                else torch.zeros((max_batch, depth, mass_blocks), dtype=torch.float32, device=target_device)
             ),
             rotary_offsets=(
-                torch.zeros((max_batch,), dtype=torch.int64, device=device)
+                torch.zeros((max_batch,), dtype=torch.int64, device=target_device)
                 if has_rotary_offsets
                 else None
             ),
-            probability_block_scales=(
-                None
-                if scale_blocks is None
-                else torch.zeros((max_batch, depth, scale_blocks), dtype=torch.float32, device=device)
-            ),
+            probability_block_scales=scales_tensor,
         )
 
 
@@ -320,6 +360,8 @@ class PreparedSplitProposalRound:
         o, b = s.owner, s.batch
         if s.width <= 1:
             raise ValueError("split proposal rounds require positive draft depth")
+        if getattr(s, "sparse_verification", False):
+            raise ValueError("split proposal rounds do not support sparse verification storage")
         _validate_prefix_limits(o, b, prefix_limits)
         _validate_confidence_output(o, s.width, confidence_output)
         device = o.pool.backing.device
@@ -455,6 +497,10 @@ class PreparedSplitProposalRound:
         st.submitted[:batch].copy_(submitted)
         st.source_valid[:batch].copy_(source_valid)
         st.live_rows.copy_(live_rows)
+        # Invalidate any sibling catalog storage that aliases probabilities/scales so
+        # cross-catalog interleaving cannot consume overwritten bytes.
+        for sibling_batch in st.aliased_proposal_batches:
+            sibling_batch.zero_()
         st.proposal_batch.fill_(batch)
         if st.tile_masses is not None and proposal.tile_masses is not None:
             st.tile_masses[:batch, :depth].copy_(proposal.tile_masses)
@@ -470,8 +516,12 @@ class PreparedSplitVerifyRound:
         o, b = t.owner, t.batch
         if proposal_width <= 1 or t.width <= 1:
             raise ValueError("split verify rounds require positive draft depth")
+        if getattr(t, "sparse_verification", False):
+            raise ValueError("split verify rounds do not support sparse verification storage")
         query_lengths = _validate_prefix_limits(o, b, prefix_limits)
         device = o.pool.backing.device
+        if t.width > proposal_width:
+            raise ValueError("split verify target width must not exceed proposal width")
         prop_d = proposal_width - 1
         if (storage.candidates.shape[0] < b or storage.candidates.shape[1] < proposal_width
                 or storage.probabilities.shape[0] < b or storage.probabilities.shape[1] < prop_d
@@ -553,33 +603,17 @@ class PreparedSplitVerifyRound:
         admitted = admitted & (~submitted | (agreement[0, :batch] == self.world)).all()
         o.inputs.query_lengths[:batch].copy_(torch.where(admitted, o.inputs.query_lengths[:batch], 0))
         eff_w, eff_d = t.width, t.width - 1
-        if eff_d <= prop_d:
-            candidates = st.candidates[:batch, :eff_w].contiguous()
-            drafts = st.drafts[:batch, :eff_d].contiguous()
-            valid = st.valid[:batch, :eff_d].contiguous()
-            probabilities = st.probabilities[:batch, :eff_d].contiguous()
-            tile_masses = None if st.tile_masses is None else st.tile_masses[:batch, :eff_d].contiguous()
-            prob_block_scales = (
-                None
-                if st.probability_block_scales is None
-                else st.probability_block_scales[:batch, :eff_d].contiguous()
-            )
-            proposal_confidence = confidence[:, :eff_d].contiguous()
-        else:
-            # Generic component fallback when target width exceeds proposal width; DeepSeek V4.1 has eff_d <= prop_d.
-            pad = eff_d - prop_d
-            candidates = torch.nn.functional.pad(st.candidates[:batch, :self.proposal_width], (0, pad))
-            drafts = torch.nn.functional.pad(st.drafts[:batch, :prop_d], (0, pad))
-            valid = torch.nn.functional.pad(st.valid[:batch, :prop_d], (0, pad))
-            probabilities = torch.nn.functional.pad(st.probabilities[:batch, :prop_d], (0, 0, 0, pad))
-            tile_masses = (None if st.tile_masses is None else
-                           torch.nn.functional.pad(st.tile_masses[:batch, :prop_d], (0, 0, 0, pad)))
-            prob_block_scales = (
-                None
-                if st.probability_block_scales is None
-                else torch.nn.functional.pad(st.probability_block_scales[:batch, :prop_d], (0, 0, 0, pad))
-            )
-            proposal_confidence = torch.nn.functional.pad(confidence, (0, pad))
+        candidates = st.candidates[:batch, :eff_w].contiguous()
+        drafts = st.drafts[:batch, :eff_d].contiguous()
+        valid = st.valid[:batch, :eff_d].contiguous()
+        probabilities = st.probabilities[:batch, :eff_d].contiguous()
+        tile_masses = None if st.tile_masses is None else st.tile_masses[:batch, :eff_d].contiguous()
+        prob_block_scales = (
+            None
+            if st.probability_block_scales is None
+            else st.probability_block_scales[:batch, :eff_d].contiguous()
+        )
+        proposal_confidence = confidence[:, :eff_d].contiguous()
         rotary_offsets = None if st.rotary_offsets is None else st.rotary_offsets[:batch]
         proposal = DraftProposalState(
             before=st.before[:batch],
@@ -587,7 +621,7 @@ class PreparedSplitVerifyRound:
             candidates=candidates,
             drafts=drafts,
             valid=valid,
-            base_offset=st.before[:batch],
+            base_offset=None,
             metadata=None,
             features=None,
             rotary_offsets=rotary_offsets,

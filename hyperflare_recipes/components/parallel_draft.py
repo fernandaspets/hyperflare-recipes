@@ -62,6 +62,12 @@ def _dense_head_chunk_batch(batch: int, width: int) -> int | None:
     return best
 
 
+def _speculative_filter_batch(rows: int, width: int, *, compact: bool) -> int | None:
+    """Bound speculative probability-filter workspace rows to <= 256 without slicing below 1."""
+    if compact:
+        return 256 if rows > 256 else None
+    return max(1, 256 // width) if rows * width > 256 else None
+
 
 def _draft_accepts_param(draft_factory, param_name: str) -> bool:
     try:
@@ -246,8 +252,8 @@ class DraftProposalState:
     candidates: torch.Tensor
     drafts: torch.Tensor
     valid: torch.Tensor
-    base_offset: torch.Tensor
-    metadata: Metadata | None
+    base_offset: torch.Tensor | None = None
+    metadata: Metadata | None = None
     features: dict[str, torch.Tensor] | None = None
     # Each row's rotary offset from its token index, for a pool that declares the region.
     rotary_offsets: torch.Tensor | None = None
@@ -554,11 +560,10 @@ class PreparedParallelDraftRound:
             if (
                 compact_target
                 or chunk_batch is None
-                or device.type != "cuda"
                 or getattr(self.decoder, "head_chunk_rows", None) != chunk_batch * w
-                or not callable(getattr(self.decoder, "project_head", None))
                 or local_logits is None
                 or tuple(local_logits.shape) != (chunk_batch * w, o.requests.vocab_size)
+                or local_logits.dtype != torch.float32
             ):
                 chunk_batch = None
             self.target_chunk_batch = chunk_batch
@@ -581,7 +586,7 @@ class PreparedParallelDraftRound:
                     )
                 )
                 self.use_inplace_compact_target = use_inplace_compact
-                filter_batch = 64 if self.target_token_capacity > 64 else None
+                filter_batch = _speculative_filter_batch(self.target_token_capacity, w, compact=True)
                 target = PreparedSpeculativeDistributions(
                     compact_target_logits, *args, self.drafts,
                     packed_grammar_mask=self.packed_grammar_mask,
@@ -597,7 +602,7 @@ class PreparedParallelDraftRound:
                     inplace_probabilities=use_inplace_compact,
                 )
             elif compact_target:
-                filter_batch = max(1, 64 // w) if b * w > 64 else None
+                filter_batch = _speculative_filter_batch(b, w, compact=False)
                 target = PreparedSpeculativeDistributions(
                     self.decoder.scratch.logits, *args, self.drafts,
                     packed_grammar_mask=self.packed_grammar_mask,
@@ -608,16 +613,17 @@ class PreparedParallelDraftRound:
                     filter_batch=filter_batch,
                 )
             elif chunk_batch is not None:
-                filter_batch = max(1, 64 // w) if chunk_batch * w > 64 else None
+                filter_batch = _speculative_filter_batch(chunk_batch, w, compact=False)
                 target = PreparedSpeculativeDistributions(
                     local_logits.view(chunk_batch, w, -1), *args, self.drafts,
+                    packed_grammar_mask=self.packed_grammar_mask,
                     token_limits=o.inputs.query_lengths[:b],
                     workspace=None,
                     filter_batch=filter_batch,
                     chunk_batch=chunk_batch,
                 )
             else:
-                filter_batch = max(1, 64 // w) if b * w > 64 else None
+                filter_batch = _speculative_filter_batch(b, w, compact=False)
                 target = PreparedSpeculativeDistributions(
                     self.decoder.scratch.logits.view(b, w, -1), *args, self.drafts,
                     packed_grammar_mask=self.packed_grammar_mask,
@@ -1749,7 +1755,10 @@ class PreparedParallelDraftRound:
             elif use_compact:
                 target.run(target_scratch, logits, candidates=proposal.drafts,
                     sample_indices=metadata.sample_indices, **limit_kwargs)
-                verify_kwargs = {"consume_inputs": True} if consume_inputs else {}
+                verify_kwargs = {
+                    **({"consume_inputs": True} if consume_inputs else {}),
+                    **draft_scale_kwargs,
+                }
             else:
                 target.run(target_scratch, logits.view(b, w, -1), candidates=proposal.drafts, **limit_kwargs)
                 verify_kwargs = {

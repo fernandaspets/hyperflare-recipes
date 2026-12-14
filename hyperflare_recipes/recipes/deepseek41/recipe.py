@@ -40,6 +40,7 @@ from .config import (
     DFLY2_DRAFT_DIRECTORY,
     DFLY2_REPOSITORY,
     DFLY2_REVISION,
+    block_scaled_proposal_probabilities_enabled,
     dp_ep_collective_bytes,
     dp_ep_narrow_collective_bytes,
     dp_ep_narrow_weights_bytes,
@@ -829,9 +830,10 @@ class DeepSeek41Parameters(RecipeParameters):
                 dp_ep=self.dp_ep,
                 dp_ep_narrow_max_fleet_concurrency=self.dp_ep_narrow_max_fleet_concurrency,
                 narrow_vocabulary_parallel_sampling=narrow_vp,
-                block_scaled_probabilities=(
-                    self.speculation.method != "dfly2"
-                    and self.draft_quantization.markov_head_quantization != "nvfp4"
+                block_scaled_probabilities=block_scaled_proposal_probabilities_enabled(
+                    is_dfly2=(self.speculation.method == "dfly2"),
+                    vocabulary_parallel_sampling=False,
+                    markov_head_quantization=self.draft_quantization.markov_head_quantization,
                 ),
             )
         return weights_bytes

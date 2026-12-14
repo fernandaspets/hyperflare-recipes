@@ -666,20 +666,37 @@ def dp_ep_narrow_collective_bytes(
     return total
 
 
+def block_scaled_proposal_probabilities_enabled(
+    *,
+    is_dfly2: bool,
+    vocabulary_parallel_sampling: bool,
+    markov_head_quantization: str | None,
+) -> bool:
+    """Single source of truth for full-vocab DSpark block-scaled BF16 proposal probabilities."""
+    return (
+        not is_dfly2
+        and not vocabulary_parallel_sampling
+        and markov_head_quantization != "nvfp4"
+    )
+
+
 def _split_proposal_storage_bytes(
     max_batch: int,
     max_width: int,
     vocab_shard: int,
     *,
     vocabulary_parallel_sampling: bool = False,
-    has_rotary_offsets: bool = False,  # Generic SplitProposalStorage support; False for DeepSeek V4.1.
     block_scaled_probabilities: bool = False,
 ) -> int:
     """Exact per-catalog device bytes allocated by ``SplitProposalStorage.allocate``."""
     if max_batch <= 0 or max_width < 2 or vocab_shard <= 0:
         return 0
     depth = max_width - 1
-    use_block_scaled = block_scaled_probabilities and not vocabulary_parallel_sampling
+    use_block_scaled = block_scaled_proposal_probabilities_enabled(
+        is_dfly2=not block_scaled_probabilities,
+        vocabulary_parallel_sampling=vocabulary_parallel_sampling,
+        markov_head_quantization=None,
+    )
     prob_elem_bytes = 2 if use_block_scaled else 4
     total = (
         max_batch * depth * vocab_shard * prob_elem_bytes  # probabilities (bfloat16 or float32)
@@ -702,8 +719,6 @@ def _split_proposal_storage_bytes(
     elif use_block_scaled:
         scale_blocks = (vocab_shard + 127) // 128
         total += max_batch * depth * scale_blocks * 4
-    if has_rotary_offsets:
-        total += max_batch * 8
     return total
 
 

@@ -1514,6 +1514,11 @@ class PreparedMarkovProposals:
             step_ops.append(sop)
             kernels.append(sop)
         if self.pre_resolve:
+            dummy_scales = (
+                self.block_scales
+                if self.block_scaled
+                else torch.empty((1,), dtype=torch.float32, device=self.base.device)
+            )
             self.reduce_lse_op = prepare_triton(
                 _reduce_lse_kernel,
                 (
@@ -1526,7 +1531,7 @@ class PreparedMarkovProposals:
                     self.valid,
                     s["out_max"],
                     s["out_total"],
-                    self.block_scales if self.block_scaled else s["out_total"],
+                    dummy_scales,
                     self.slots,
                     self.generations,
                     self.live_rows,
@@ -1547,6 +1552,7 @@ class PreparedMarkovProposals:
             )
             if self.block_scaled:
                 self.norm_op = None
+                assert self.norm_op is None
                 kernels.append(self.reduce_lse_op)
             else:
                 norm_blocks = triton.cdiv(v, 256)
@@ -1637,12 +1643,11 @@ class PreparedMarkovProposals:
             raise ValueError("proposal tile masses must match the prepared contract")
         if (block_scales is not None) != self.block_scaled:
             raise ValueError("proposal block scales must match the prepared contract")
+        prob_dtype = torch.bfloat16 if self.block_scaled else torch.float32
+        _tensor(probabilities, (self.batch, self.depth, self.vocab), prob_dtype, base.device, "proposal probabilities")
         if self.block_scaled:
-            if probabilities.dtype != torch.bfloat16:
-                raise ValueError("block-scaled Markov proposals require BF16 probabilities")
             expected_scales = (self.batch, self.depth, triton.cdiv(self.vocab, self.block))
-            if block_scales.dtype != torch.float32 or tuple(block_scales.shape) != expected_scales:
-                raise ValueError("proposal block scales must match the prepared FP32 [batch, depth, blocks] shape")
+            _tensor(block_scales, expected_scales, torch.float32, base.device, "proposal block scales")
         scratch = {name: torch.empty(shape, dtype=dtype, device=base.device)
                    for name, (shape, dtype) in self.local_layout.items()}
         for step, (rop, operation) in enumerate(zip(self.resolve_ops, self.step_ops, strict=True)):
@@ -1662,10 +1667,14 @@ class PreparedMarkovProposals:
         if self.reduce_lse_op is not None:
             rl = self.reduce_lse_op
             rl_args = list(rl.args)
+            dummy_scales = (
+                block_scales
+                if self.block_scaled
+                else torch.empty((1,), dtype=torch.float32, device=base.device)
+            )
             rl_args[:10] = (scratch["lse_max"], scratch["lse_sum"], scratch["bad"],
                 scratch["maxima"][last], scratch["arguments"][last], tokens, valid,
-                scratch["out_max"], scratch["out_total"],
-                block_scales if self.block_scaled else scratch["out_total"])
+                scratch["out_max"], scratch["out_total"], dummy_scales)
             launch_triton(rl.kernel, rl.compiled, tuple(rl_args), rl.grid, **rl.options)
             if self.norm_op is not None:
                 no = self.norm_op

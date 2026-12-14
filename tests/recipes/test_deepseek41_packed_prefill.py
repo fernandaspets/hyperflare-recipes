@@ -256,6 +256,30 @@ def test_split_proposal_storage_aliases_narrow_probabilities_onto_wide():
     assert bf16_shared.split_proposal_storage_bytes == expected_bf16
     assert bf16_shared.split_proposal_storage_bytes < wide_bf16.nbytes + narrow_bf16.nbytes
 
+    # Cross-catalog aliasing links both storages' proposal_batch stamps bidirectionally.
+    assert any(t is narrow.proposal_batch for t in wide.aliased_proposal_batches)
+    assert any(t is wide.proposal_batch for t in narrow.aliased_proposal_batches)
+    assert any(t is narrow_vp.proposal_batch for t in wide_bf16.aliased_proposal_batches)
+    assert any(t is wide_bf16.proposal_batch for t in narrow_vp.aliased_proposal_batches)
+    assert any(t is narrow_bf16.proposal_batch for t in wide_bf16.aliased_proposal_batches)
+    assert any(t is wide_bf16.proposal_batch for t in narrow_bf16.aliased_proposal_batches)
+
+    # Single-source block-scaled eligibility helper agrees across config/recipe/bootstrap.
+    from hyperflare_recipes.recipes.deepseek41.config import block_scaled_proposal_probabilities_enabled
+
+    assert block_scaled_proposal_probabilities_enabled(
+        is_dfly2=False, vocabulary_parallel_sampling=False, markov_head_quantization="fp8"
+    ) is True
+    assert block_scaled_proposal_probabilities_enabled(
+        is_dfly2=False, vocabulary_parallel_sampling=True, markov_head_quantization="fp8"
+    ) is False
+    assert block_scaled_proposal_probabilities_enabled(
+        is_dfly2=True, vocabulary_parallel_sampling=False, markov_head_quantization="fp8"
+    ) is False
+    assert block_scaled_proposal_probabilities_enabled(
+        is_dfly2=False, vocabulary_parallel_sampling=False, markov_head_quantization="nvfp4"
+    ) is False
+
 
 def test_packed_prefill_swa_window_matches_solo_at_128_and_diverges_above_128():
     """At length <= 128, packed SWA window indices match solo suffix replay; > 128 resets replay_start."""

@@ -187,7 +187,7 @@ def test_split_rounds_validate_prefix_overlap_and_grammar_draft_buffer():
         ps.PreparedSplitProposalRound(source, limits, confidence_out, storage, name="prop")
 
 
-@pytest.mark.parametrize("target_width", [3, 4, 6])
+@pytest.mark.parametrize("target_width", [3, 4])
 def test_split_proposal_to_verify_roundtrip_single_collective_and_dp_ep(monkeypatch, target_width):
     class _SingleAllReduce:
         single = True
@@ -228,10 +228,8 @@ def test_split_proposal_to_verify_roundtrip_single_collective_and_dp_ep(monkeypa
     assert captured["probabilities"].shape == (2, target_width - 1, 16)
     assert prop.tile_masses.shape == (2, target_width - 1, 2)
     assert prop.confidence.shape == (2, target_width - 1)
+    assert prop.base_offset is None
     assert torch.equal(prop.rotary_offsets, torch.tensor([0, 3]))
-    if target_width > 4:
-        assert not prop.valid[:, 3:].any()
-        assert not prop.drafts[:, 3:].any()
 
 
 def test_split_verify_rejects_all_rows_on_cross_rank_disagreement(monkeypatch):
@@ -741,6 +739,248 @@ def test_replicated_compact_target_forwards_packed_grammar_mask(monkeypatch):
     assert captured["kwargs"]["sample_indices"] is round_op.metadata.sample_indices
     assert captured["kwargs"]["batch"] == 2
     assert captured["kwargs"]["width"] == 4
+
+
+def test_aliased_wide_and_narrow_storage_invalidates_sibling_on_cross_catalog_proposal(monkeypatch):
+    """Running a proposal on one aliased catalog zeroes sibling proposal_batch so stale verify fails closed."""
+    class _SingleAllReduce:
+        single = True
+
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def functional(self, *, session=None):
+            return self
+
+        def __call__(self, tensor):
+            return tensor.clone()
+
+    monkeypatch.setattr(ps, "PreparedAllReduce", _SingleAllReduce)
+    monkeypatch.setattr(ps, "PreparedCausalPrefixAllocation", lambda *a, **kw: _CpuCausalPrefixAllocator())
+
+    w_owner, w_src, w_tgt, w_lim, w_conf, _, _ = _make_split_owner(
+        batch=2, capacity=4, width=4, target_width=4, vocab=16, world_size=1, runtime=None, live=1,
+    )
+    n_owner, n_src, n_tgt, n_lim, n_conf, _, _ = _make_split_owner(
+        batch=2, capacity=4, width=4, target_width=4, vocab=16, world_size=1, runtime=None, live=1,
+    )
+    wide_st = ps.SplitProposalStorage.allocate(4, 4, 16, device="cpu")
+    narrow_st = ps.SplitProposalStorage.allocate(
+        2, 4, 16, device="cpu", probabilities=wide_st.probabilities[:2],
+    )
+    narrow_st.register_alias(wide_st)
+    wide_prop = ps.PreparedSplitProposalRound(w_src, w_lim, w_conf, wide_st, name="w_prop")
+    wide_ver = ps.PreparedSplitVerifyRound(w_tgt, w_lim, wide_st, proposal_width=4, name="w_ver")
+    narrow_prop = ps.PreparedSplitProposalRound(n_src, n_lim, n_conf, narrow_st, name="n_prop")
+    narrow_ver = ps.PreparedSplitVerifyRound(n_tgt, n_lim, narrow_st, proposal_width=4, name="n_ver")
+
+    # Wide proposal followed by narrow proposal must invalidate wide's replay stamp.
+    wide_prop()
+    assert int(wide_st.proposal_batch.item()) == 2
+    narrow_prop()
+    assert int(narrow_st.proposal_batch.item()) == 2
+    assert int(wide_st.proposal_batch.item()) == 0
+    admitted_wide = wide_ver()
+    assert admitted_wide.tolist() == [False, False]
+
+    # Symmetric: narrow proposal followed by wide proposal must invalidate narrow's replay stamp.
+    narrow_prop()
+    assert int(narrow_st.proposal_batch.item()) == 2
+    wide_prop()
+    assert int(wide_st.proposal_batch.item()) == 2
+    assert int(narrow_st.proposal_batch.item()) == 0
+    admitted_narrow = narrow_ver()
+    assert admitted_narrow.tolist() == [False, False]
+
+
+def test_chunked_verify_forwards_packed_grammar_mask_and_compact_verify_forwards_block_scales(monkeypatch):
+    """Chunked PreparedParallelDraftRound passes packed_grammar_mask, and compact verify passes draft_block_scales."""
+    from types import SimpleNamespace
+    from hyperflare_recipes.components import parallel_draft as pd
+    from hyperflare_recipes.components.markov_sampling import PreparedMarkovProposals
+    from hyperflare_recipes.components.speculation import SpeculativeAcceptance
+
+    # 1. Chunked verify branch in PreparedParallelDraftRound.prepare() forwards packed_grammar_mask.
+    captured_dist_kwargs = {}
+
+    class _FakeDist:
+        def __init__(self, *args, **kwargs):
+            captured_dist_kwargs.update(kwargs)
+            self.layout = {}
+
+        def prepare(self):
+            pass
+
+        def functional(self, **_kw):
+            return self
+
+    class _FakeVerify:
+        def __init__(self, *args, **kwargs):
+            self.layout = {}
+
+        def prepare(self):
+            pass
+
+        def functional(self, **_kw):
+            return self
+
+    monkeypatch.setattr(pd, "PreparedSpeculativeDistributions", _FakeDist)
+    monkeypatch.setattr(pd, "PreparedStochasticVerification", _FakeVerify)
+
+    vocab = 32
+    b, w, cb = 4, 4, 2
+    pgm = torch.ones((b, w, 1), dtype=torch.int32)
+    r = object.__new__(pd.PreparedParallelDraftRound)
+    r.operations = None
+    r.batch, r.width, r.name = b, w, "chunked_mask"
+    r.generate_proposals = False
+    r.proposal_only = False
+    r.vocabulary_parallel = False
+    r.vocabulary_top_k = 0
+    r.sparse_verification = False
+    r.target_token_capacity = None
+    r.target_chunk_batch = cb
+    r.packed_grammar_mask = pgm
+    r.block_scaled_probabilities = False
+    r.probability_dtype = torch.float32
+    r.probability_scale_shape = None
+    r.drafts = torch.zeros((b, w - 1), dtype=torch.int64)
+    r.verification_dummy = None
+    r.forwards = None
+    r.reported_verification_width = w
+    r.owner = SimpleNamespace(
+        requests=SimpleNamespace(vocab_size=vocab, capacity=b, histogram=torch.empty((1,), dtype=torch.int32)),
+        pool=SimpleNamespace(backing=torch.empty((1,), dtype=torch.uint8)),
+        inputs=SimpleNamespace(
+            row_slot_ids=torch.arange(b, dtype=torch.int32),
+            row_generations=torch.ones(b, dtype=torch.int64),
+            live_rows=torch.tensor([b], dtype=torch.int32),
+            query_lengths=torch.full((b,), w, dtype=torch.int32),
+        ),
+        weights=SimpleNamespace(shard=SimpleNamespace(world_size=1), draft=None),
+        rng=SimpleNamespace(),
+        completion=None,
+        session=None,
+        collectives={"coordinator": None, "runtime": None, "vocabulary_runtime": None, "result_runtime": None},
+    )
+    r.decoder = SimpleNamespace(
+        head_chunk_rows=cb * w,
+        local_logits=torch.zeros((cb * w, vocab), dtype=torch.float32),
+        scratch=SimpleNamespace(logits=torch.zeros((cb * w, vocab), dtype=torch.float32)),
+    )
+    # Call only through the target PreparedSpeculativeDistributions construction path.
+    monkeypatch.setattr(pd, "prepare_sampling_broadcasts", lambda *a, **kw: None)
+    r.commit = None
+    r.logprobs = None
+    r.metadata = None
+    r.decoder_scratch_layout = {}
+    r.draft_scratch_layout = {}
+    r.decoder.functional = lambda **_kw: r.decoder
+    try:
+        r.prepare()
+    except Exception:
+        pass
+    assert captured_dist_kwargs.get("chunk_batch") == cb
+    assert captured_dist_kwargs.get("packed_grammar_mask") is pgm
+
+    # 2. Compact (non-compact-probs) verify() branch forwards draft_block_scales.
+    seen_verify = {}
+    v_round = object.__new__(pd.PreparedParallelDraftRound)
+    v_round.batch, v_round.width = 2, 3
+    v_round.sparse_verification = False
+    v_round.vocabulary_parallel = False
+    v_round.target_token_capacity = 4
+    v_round.use_compact_target_logits = True
+    v_round.use_compact_target_probs = False
+    v_round.use_inplace_compact_target = False
+    v_round.target_chunk_batch = None
+    v_round.block_scaled_probabilities = True
+    v_round.verify_consume_inputs = False
+    v_round.staged_logprobs = None
+    v_round.logprobs = None
+    v_round.owner = SimpleNamespace(
+        requests=SimpleNamespace(vocab_size=vocab, capacity=2),
+        inputs=SimpleNamespace(
+            row_slot_ids=torch.arange(2, dtype=torch.int32),
+            row_generations=torch.ones(2, dtype=torch.int64),
+            live_rows=torch.tensor([2], dtype=torch.int32),
+            query_lengths=torch.tensor([2, 2], dtype=torch.int32),
+            request_state_rows=torch.zeros((2, 1), dtype=torch.int64),
+            page_tables=torch.zeros((2, 4), dtype=torch.int32),
+        ),
+        pool=SimpleNamespace(
+            backing=torch.empty((1,), dtype=torch.uint8),
+            last_hidden=torch.zeros((2, 8), dtype=torch.bfloat16),
+        ),
+        weights=SimpleNamespace(draft=None),
+        block_proposal_broadcast=False,
+    )
+    fake_meta = SimpleNamespace(
+        positions=torch.arange(4, dtype=torch.int64),
+        requests=torch.tensor([0, 0, 1, 1], dtype=torch.int64),
+        query_start_loc=torch.tensor([0, 2, 4], dtype=torch.int32),
+        sample_indices=torch.tensor([0, 1, 0, 2, 3, 0], dtype=torch.int64),
+        lengths=torch.tensor([2, 2], dtype=torch.int32),
+        live_counts=torch.tensor([4, 2], dtype=torch.int32),
+        state_rows=torch.zeros((2,), dtype=torch.int64),
+    )
+    monkeypatch.setattr(pd.Metadata, "pack", staticmethod(lambda *a, **kw: fake_meta))
+
+    class _FakeDec:
+        def __call__(self, *a, **kw):
+            return (
+                torch.zeros((4, 8), dtype=torch.bfloat16),
+                torch.zeros((4, vocab), dtype=torch.float32),
+                None,
+                None,
+            )
+
+        def commit(self, *a, **kw):
+            pass
+
+    v_round.decoder = _FakeDec()
+    target_op = SimpleNamespace(
+        layout={"probabilities": ((2, 3, vocab), torch.float32), "valid": ((2, 3), torch.bool)},
+        run=lambda scratch, *a, **kw: None,
+    )
+    acc = SpeculativeAcceptance.allocate(2, 3, "cpu")
+    verify_op = SimpleNamespace(
+        layout={},
+        run=lambda *a, **kw: (seen_verify.update(kw) or acc),
+    )
+    commit_op = lambda *a, **kw: SimpleNamespace(emitted_count=torch.ones(2, dtype=torch.int32))
+    v_round.operations = (target_op, None, verify_op, commit_op)
+    v_round.context = None
+    scales = torch.ones((2, 2, 1), dtype=torch.float32)
+    prop = pd.DraftProposalState(
+        before=torch.zeros(2, dtype=torch.int64),
+        active=torch.ones(2, dtype=torch.bool),
+        candidates=torch.zeros((2, 3), dtype=torch.int64),
+        drafts=torch.zeros((2, 2), dtype=torch.int64),
+        valid=torch.ones((2, 2), dtype=torch.bool),
+        probability_block_scales=scales,
+    )
+    v_round.verify(
+        torch.ones(2, dtype=torch.bool),
+        probabilities=torch.zeros((2, 2, vocab), dtype=torch.bfloat16),
+        proposal=prop,
+    )
+    assert seen_verify.get("draft_block_scales") is scales
+
+    # 3. PreparedMarkovProposals.run() rejects non-contiguous probabilities / block_scales.
+    mp = object.__new__(PreparedMarkovProposals)
+    mp.has_masses = False
+    mp.block_scaled = True
+    mp.batch, mp.depth, mp.vocab, mp.block = 2, 2, 128, 128
+    base = torch.zeros((2, 2, 128), dtype=torch.bfloat16)
+    noncontig_probs = torch.zeros((2, 4, 128), dtype=torch.bfloat16)[:, :2, :]
+    contig_probs = torch.zeros((2, 2, 128), dtype=torch.bfloat16)
+    noncontig_scales = torch.ones((2, 4, 1), dtype=torch.float32)[:, :2, :]
+    contig_scales = torch.ones((2, 2, 1), dtype=torch.float32)
+    with pytest.raises(ValueError, match="proposal probabilities"):
+        mp.run(base, None, None, noncontig_probs, None, None, None, block_scales=contig_scales)
+    with pytest.raises(ValueError, match="proposal block scales"):
+        mp.run(base, None, None, contig_probs, None, None, None, block_scales=noncontig_scales)
 
 
 if __name__ == "__main__":

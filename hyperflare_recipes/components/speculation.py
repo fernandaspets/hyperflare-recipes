@@ -19,13 +19,12 @@ from torch.fx.experimental.proxy_tensor import get_proxy_mode
 import triton
 import triton.language as tl
 
+from ignition.components import flashinfer_sampling as _flashinfer_sampling
 from ignition.components.flashinfer_sampling import (
-    device_support_pdl,
     filter_probabilities_out,
     probability_filter_workspace_size,
     verify_chain,
 )
-_DEFAULT_FILTER_PROBABILITIES_OUT = filter_probabilities_out
 
 from ignition.components.capacity import BATCH_CAPACITIES
 from ignition.components.completion import VECTOR_TOKENS_FIELD, validate_completion_buffers
@@ -80,29 +79,45 @@ _LOGPROB_GATHER_BLOCK = 1024
 MARKOV_SCALE_BLOCK = 128
 
 
-def _supports_flashinfer_softmax_out(device) -> bool:
-    """Return True only when the loaded FlashInfer sampling module exposes softmax_out."""
+_FLASHINFER_REUSE_OPS = (
+    "top_k_mask_logits_out",
+    "softmax_out",
+    "top_p_renorm_probs_out",
+)
+_FLASHINFER_REUSE_WARNED = False
+
+
+def _supports_flashinfer_reuse_out(device) -> bool:
+    """Return True only when the loaded FlashInfer module exposes all three *_out ops."""
+    global _FLASHINFER_REUSE_WARNED
     if torch.device(device).type != "cuda":
         return False
     try:
         from flashinfer import sampling as flashinfer_sampling
 
         flashinfer_sampling.get_sampling_module()
-    except Exception:
+    except Exception as exc:
+        if not _FLASHINFER_REUSE_WARNED:
+            import warnings
+
+            _FLASHINFER_REUSE_WARNED = True
+            warnings.warn(
+                f"FlashInfer *_out probability reuse unavailable ({exc}); falling back to filter_probabilities_out",
+                RuntimeWarning,
+                stacklevel=2,
+            )
         return False
-    return hasattr(torch.ops.flashinfer, "softmax_out")
+    ops = getattr(torch.ops, "flashinfer", None)
+    return ops is not None and all(hasattr(ops, name) for name in _FLASHINFER_REUSE_OPS)
 
 
 @torch.compiler.allow_in_graph
 def _filter_probabilities_reuse_out(logits, top_k, top_p, row_states, softmax_workspace,
                                     output, top_p_workspace):
     """Consume prepared scores and reuse them for top-p output without allocating a softmax plane."""
-    from flashinfer import sampling as flashinfer_sampling
-
-    flashinfer_sampling.get_sampling_module()
     torch.ops.flashinfer.top_k_mask_logits_out(logits, logits, top_k, 0, row_states)
     torch.ops.flashinfer.softmax_out(
-        softmax_workspace, logits, output, None, 1., device_support_pdl(logits.device))
+        softmax_workspace, logits, output, None, 1., _flashinfer_sampling.device_support_pdl(logits.device))
     torch.ops.flashinfer.top_p_renorm_probs_out(
         output, logits, top_p, 0., True, top_p_workspace)
 
@@ -1465,20 +1480,22 @@ class PreparedSpeculativeDistributions:
                 self.valid[:self.filter_batch, :self.chunk_width],
             )
         self._prepared = False
+        self._use_reuse_filter = False
 
     def prepare_scores(self):
         """Prepare scores directly into bound scratch; scores are defined only where valid is True."""
-        scratch = {name: getattr(self, name) for name in self.layout}
-        if self.compact_rows is not None:
-            if self.inplace_probabilities:
-                scores_out = self.logits if self.filter_batch < self.compact_rows else None
-            else:
-                scores_out = scratch["probabilities"] if self.filter_batch < self.compact_rows else None
-            return self._prepare_scores_compact(scratch, self.logits, scores_out=scores_out)
+        if self.chunk_batch is not None:
+            raise ValueError("prepare_scores() is not supported when chunk_batch is set; use run_chunk()")
         if self.chunk_width < self.width:
             raise ValueError("prepare_scores() is not supported when chunk_width < width; use run()")
-        scores_out = scratch["probabilities"] if self.filter_batch < self.batch else None
-        return self._prepare_scores(scratch, self.logits, scores_out=scores_out)
+        row_bound = self.compact_rows if self.compact_rows is not None else self.batch
+        if self.filter_batch < row_bound:
+            raise ValueError("prepare_scores() is not supported when filter_batch < row_bound; use run()")
+        scratch = {name: getattr(self, name) for name in self.layout}
+        if self.compact_rows is not None:
+            scores_out = self.logits if self.inplace_probabilities else None
+            return self._prepare_scores_compact(scratch, self.logits, scores_out=scores_out)
+        return self._prepare_scores(scratch, self.logits)
     def _validate_runtime_inputs(self, logits, *, candidates, slots, generations, live_rows, token_limits,
                                  sample_indices, cur_width=None, col_offset=0, full_batch=None):
         state = self.state
@@ -1762,6 +1779,8 @@ class PreparedSpeculativeDistributions:
             )
             safe = slots_kernel.long().clamp(0, state.capacity - 1)
             return safe, state.parameters[safe]
+        if row_offset != 0:
+            raise ValueError("chunked row_offset != 0 requires CUDA")
         rows = self.rows if self.rows is not None else torch.arange(batch, device=logits.device)
         columns = torch.arange(col_offset, col_offset + width, device=logits.device)
         eff_total_width = width if total_width is None else total_width
@@ -1824,6 +1843,7 @@ class PreparedSpeculativeDistributions:
             torch.zeros(1024 * 1024, dtype=torch.uint8, device=self.logits.device),
             torch.empty(1024 * 1024, dtype=torch.uint8, device=self.logits.device),
         )
+        self._use_reuse_filter = _supports_flashinfer_reuse_out(self.logits.device)
         self._prepared = True
         self()
 
@@ -1859,10 +1879,7 @@ class PreparedSpeculativeDistributions:
     def run(self, scratch, logits, *, candidates=None, slots=None, generations=None, live_rows=None, token_limits=None,
             token_requests=None, query_start_loc=None, sample_indices=None, sample_limits=None,
             probabilities_out=None):
-        use_reuse = (
-            filter_probabilities_out is _DEFAULT_FILTER_PROBABILITIES_OUT
-            and _supports_flashinfer_softmax_out(logits.device)
-        )
+        use_reuse = self._use_reuse_filter
         filter_fn = _filter_probabilities_reuse_out if use_reuse else filter_probabilities_out
         return self._run(scratch, logits, filter_fn, reuses_scores=use_reuse,
             candidates=candidates, slots=slots, generations=generations, live_rows=live_rows,
@@ -1871,10 +1888,7 @@ class PreparedSpeculativeDistributions:
 
     def run_chunk(self, scratch, chunk_logits, row_offset: int, *, candidates=None, slots=None,
                   generations=None, live_rows=None, token_limits=None):
-        use_reuse = (
-            filter_probabilities_out is _DEFAULT_FILTER_PROBABILITIES_OUT
-            and _supports_flashinfer_softmax_out(chunk_logits.device)
-        )
+        use_reuse = self._use_reuse_filter
         filter_fn = _filter_probabilities_reuse_out if use_reuse else filter_probabilities_out
         return self._run(scratch, chunk_logits, filter_fn, reuses_scores=use_reuse,
             candidates=candidates, slots=slots, generations=generations, live_rows=live_rows,
@@ -2104,11 +2118,20 @@ class PreparedStochasticVerification:
     """
 
     @staticmethod
-    def scratch_layout(batch, width, vocab, *, consume_inputs=False, inplace_mask=False, compact_target=False, direct_cuda=False):
+    def scratch_layout(batch, width, vocab, *, consume_inputs=False, inplace_mask=False, compact_target=False, direct_cuda=False, compact_rows=None):
         layout = dict(safe_ids=((batch, width - 1), torch.int32), seed_bits=((batch,), torch.int64),
             offset=((batch,), torch.int64), independent_accepted=((batch,), torch.int32),
             emitted_drafts=((batch,), torch.int32))
         if direct_cuda:
+            chunks = triton.cdiv(vocab, _VERIFY_CHAIN_BLOCK)
+            layout.update(
+                pos_buf=((batch,), torch.int32),
+                u_buf=((batch,), torch.float32),
+                tile_sums=((batch, chunks), torch.float32),
+                tile_last=((batch, chunks), torch.int32),
+            )
+            if compact_target and compact_rows is not None:
+                layout["compact_used"] = ((int(compact_rows),), torch.int32)
             return layout
         if not (consume_inputs or inplace_mask):
             layout = dict(safe_draft_probs=((batch, width - 1, vocab), torch.float32),
@@ -2222,6 +2245,7 @@ class PreparedStochasticVerification:
         self.layout = self.scratch_layout(
             target_batch, width, vocab, inplace_mask=self.inplace_mask,
             compact_target=self.compact_target, direct_cuda=self._direct_cuda,
+            compact_rows=self.compact_rows,
         )
         for name, tensor in bind_scratch(self.layout,
                                         device=device, workspace=workspace).items():
@@ -2273,7 +2297,7 @@ class PreparedStochasticVerification:
 
     def _run_direct_cuda_verify(
         self, scratch, draft_source, target_source, ids, valid, safe, generations,
-        token_limits, sample_indices, sample_limits, dummy, out, *, draft_block_scales=None,
+        token_limits, sample_indices, sample_limits, dummy, out, *, slots, draft_block_scales=None,
     ):
         batch, width, vocab = self.batch_size, self.verify_width, self.vocab_size
         device = target_source.device
@@ -2283,21 +2307,29 @@ class PreparedStochasticVerification:
         scratch["offset"].copy_(torch.where(self.rng.generation[safe] == generations, self.rng.target_offset[safe], 0))
         chunks = triton.cdiv(vocab, _VERIFY_CHAIN_BLOCK)
         chunks_pad = max(16, triton.next_power_of_2(chunks))
-        pos_buf = torch.empty((batch,), dtype=torch.int32, device=device)
-        u_buf = torch.empty((batch,), dtype=torch.float32, device=device)
-        tile_sums = torch.empty((batch, chunks), dtype=torch.float32, device=device)
-        tile_last = torch.empty((batch, chunks), dtype=torch.int32, device=device)
+        pos_buf = scratch.get("pos_buf")
+        if pos_buf is None:
+            pos_buf = torch.empty((batch,), dtype=torch.int32, device=device)
+        u_buf = scratch.get("u_buf")
+        if u_buf is None:
+            u_buf = torch.empty((batch,), dtype=torch.float32, device=device)
+        tile_sums = scratch.get("tile_sums")
+        if tile_sums is None:
+            tile_sums = torch.empty((batch, chunks), dtype=torch.float32, device=device)
+        tile_last = scratch.get("tile_last")
+        if tile_last is None:
+            tile_last = torch.empty((batch, chunks), dtype=torch.int32, device=device)
         draft_arg = target_source if width == 1 else draft_source
         has_draft_scales = self.has_draft_block_scales and width > 1
         draft_scales_arg = draft_block_scales if has_draft_scales else target_source
-        ids_arg = scratch["emitted_drafts"] if width == 1 else scratch["safe_ids"]
+        ids_arg = slots if width == 1 else scratch["safe_ids"]
         surv_arg = target_source if width == 1 else out.survival
         compact = self.compact_target
         compact_rows = self.compact_rows if compact else 1
         si_arg = sample_indices if compact else scratch["seed_bits"]
-        sl_arg = sample_limits if compact else scratch["emitted_drafts"]
+        sl_arg = sample_limits if compact else slots
         limited = token_limits is not None
-        tl_arg = token_limits if limited else scratch["emitted_drafts"]
+        tl_arg = token_limits if limited else slots
         has_dummy = dummy is not None
         dummy_arg = dummy if has_dummy else target_source
         torch.library.wrap_triton(_verify_chain_prefix_kernel)[(batch,)](
@@ -2363,6 +2395,7 @@ class PreparedStochasticVerification:
         generations=None,
         live_rows=None,
         token_limits=None,
+        dummy=None,
         draft_block_scales=None,
     ):
         if not self._prepared:
@@ -2455,9 +2488,10 @@ class PreparedStochasticVerification:
             survival=out.survival[b0:b1],
         )
         out_slice.valid.copy_(valid)
+        dummy_arg = (None if getattr(self, "_functional", False) else self.dummy) if dummy is None else dummy
         self._run_direct_cuda_verify(
             scratch, dp_c, target_probs, ids, valid, safe, gen_c,
-            lim_c, None, None, None, out_slice, draft_block_scales=dbs_c,
+            lim_c, None, None, dummy_arg, out_slice, slots=slots[b0:b1], draft_block_scales=dbs_c,
         )
         return out_slice
 
@@ -2585,7 +2619,11 @@ class PreparedStochasticVerification:
                         enable_fp_fusion=False,
                     )
             if self.compact_target:
-                compact_used = torch.zeros((self.compact_rows,), dtype=torch.int32, device=device)
+                compact_used = scratch.get("compact_used")
+                if compact_used is None:
+                    compact_used = torch.zeros((self.compact_rows,), dtype=torch.int32, device=device)
+                else:
+                    compact_used.zero_()
                 mark_block = 128
                 torch.library.wrap_triton(_mark_compact_target_used)[(triton.cdiv(batch * width, mark_block),)](
                     sample_indices, sample_limits, limits_arg, compact_used,
@@ -2678,7 +2716,7 @@ class PreparedStochasticVerification:
             self._run_direct_cuda_verify(
                 scratch, draft_source, target_source, ids, valid, safe, generations,
                 token_limits, sample_indices, sample_limits, dummy, out,
-                draft_block_scales=draft_block_scales,
+                slots=slots, draft_block_scales=draft_block_scales,
             )
             if self.broadcast is not None:
                 if functional:
