@@ -515,10 +515,14 @@ def test_memory_report_audit_and_model_trace_comparison():
         "dp_ep_narrow_max_fleet_concurrency": 0,
         "ep_slab_bytes": 573_308_928,
         "narrow_collective_slab_bytes": 0,
+        "proposal_probabilities_dtype": "bfloat16",
+        "split_proposal_storage_bytes": 0,
     }
     audit = qual.validate_dp_ep_memory_reports([dict(good_rank) for _ in range(4)], params)
     assert audit["world_size"] == 4 and len(audit["ep_slab_bytes_per_rank"]) == 4
     assert audit["dp_ep_narrow_max_fleet_concurrency"] == 0
+    assert audit["proposal_probabilities_dtype"] == "bfloat16"
+    assert audit["split_proposal_storage_bytes_per_rank"] == [0] * 4
     with pytest.raises(AssertionError, match="ep_slab_bytes"):
         qual.validate_dp_ep_memory_reports([dict(good_rank), dict(good_rank), dict(good_rank), {**good_rank, "ep_slab_bytes": 0}], params)
     with pytest.raises(AssertionError, match="dp_ep"):
@@ -527,25 +531,45 @@ def test_memory_report_audit_and_model_trace_comparison():
         qual.validate_dp_ep_memory_reports([{**good_rank, "narrow_collective_slab_bytes": 4096}, *(dict(good_rank) for _ in range(3))], params)
     with pytest.raises(AssertionError, match="narrow_graphs"):
         qual.validate_dp_ep_memory_reports([{**good_rank, "narrow_graphs": 1}, *(dict(good_rank) for _ in range(3))], params)
+    with pytest.raises(AssertionError, match="proposal_probabilities_dtype"):
+        qual.validate_dp_ep_memory_reports([{**good_rank, "proposal_probabilities_dtype": "float32"}, *(dict(good_rank) for _ in range(3))], params)
+    with pytest.raises(AssertionError, match="split_proposal_storage_bytes"):
+        qual.validate_dp_ep_memory_reports([{**good_rank, "split_proposal_storage_bytes": 4096}, *(dict(good_rank) for _ in range(3))], params)
 
-    _, narrow_params = _parse_and_resolve(["--dp-ep", "--max-concurrency-per-rank", "64", "--dp-ep-narrow-max-fleet-concurrency", "32"])
+    _, narrow_params = _parse_and_resolve([
+        "--dp-ep", "--max-concurrency-per-rank", "64",
+        "--dp-ep-narrow-max-fleet-concurrency", "32",
+        "--speculative-schedule", "split",
+    ])
     narrow_rank = {
         **good_rank,
         "dp_ep_narrow_max_fleet_concurrency": 32,
         "narrow_collective_slab_bytes": 4_194_304,
         "narrow_graphs": 42,
+        "narrow_proposal_probabilities_dtype": "float32",
+        "split_proposal_storage_bytes": 120_000_000,
     }
     narrow_audit = qual.validate_dp_ep_memory_reports([dict(narrow_rank) for _ in range(4)], narrow_params)
     assert narrow_audit["dp_ep_narrow_max_fleet_concurrency"] == 32
     assert narrow_audit["narrow_collective_slab_bytes_per_rank"] == [4_194_304] * 4
     assert narrow_audit["narrow_graphs_per_rank"] == [42] * 4
+    assert narrow_audit["narrow_proposal_probabilities_dtype"] == "float32"
+    assert narrow_audit["split_proposal_storage_bytes_per_rank"] == [120_000_000] * 4
     for bad_override, match in (
         ({"dp_ep_narrow_max_fleet_concurrency": 16}, "dp_ep_narrow_max_fleet_concurrency"),
         ({"narrow_collective_slab_bytes": 0}, "narrow_collective_slab_bytes"),
         ({"narrow_graphs": 0}, "narrow_graphs"),
+        ({"narrow_proposal_probabilities_dtype": "bfloat16"}, "narrow_proposal_probabilities_dtype"),
+        ({"split_proposal_storage_bytes": 0}, "split_proposal_storage_bytes"),
     ):
         with pytest.raises(AssertionError, match=match):
             qual.validate_dp_ep_memory_reports([{**narrow_rank, **bad_override}, *(dict(narrow_rank) for _ in range(3))], narrow_params)
+
+    # Explicit --proposal-probabilities-dtype float32 opt-out propagates cleanly through qualifier & manifest.
+    _, fp32_params = _parse_and_resolve(["--dp-ep", "--max-concurrency-per-rank", "64", "--proposal-probabilities-dtype", "float32"])
+    fp32_rank = {**good_rank, "proposal_probabilities_dtype": "float32"}
+    fp32_audit = qual.validate_dp_ep_memory_reports([dict(fp32_rank) for _ in range(4)], fp32_params)
+    assert fp32_audit["proposal_probabilities_dtype"] == "float32"
 
     h0 = torch.tensor([1.0, 2.0, 3.0, 4.0], dtype=torch.bfloat16)
     h1 = torch.tensor([1.0, 2.0, 3.0, 4.0625], dtype=torch.bfloat16)

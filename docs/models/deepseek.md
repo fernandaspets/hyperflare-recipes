@@ -167,7 +167,12 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
     probabilities as block-scaled BF16 mantissas (`MARKOV_SCALE_BLOCK = 128`,
     dominant term `max_split_batch * D * (vocab * 2 + ceil(vocab / 128) * 4)`
     bytes; vocabulary-parallel sampling, DFly2, and NVFP4 Markov heads fall
-    back to FP32 `max_split_batch * D * vocab_shard * 4` bytes). Under
+    back to FP32 `max_split_batch * D * vocab_shard * 4` bytes; pass
+    `--proposal-probabilities-dtype float32` to force dense FP32 for A/B
+    acceptance-rate isolation or rollback, or `bfloat16` to require block-scaled
+    BF16). `memory_report["proposal_probabilities_dtype"]` records the wide
+    catalog dtype and `memory_report["narrow_proposal_probabilities_dtype"]`
+    records the narrow catalog dtype when dual-catalog `--dp-ep` is enabled. Under
     dual-catalog `--dp-ep`, narrow split proposal probability (and block-scale)
     buffers alias wide storage across strictly serialized rounds, so
     `memory_report["split_proposal_storage_bytes"]` counts deduplicated unique

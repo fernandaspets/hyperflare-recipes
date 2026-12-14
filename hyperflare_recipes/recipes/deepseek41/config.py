@@ -671,8 +671,13 @@ def block_scaled_proposal_probabilities_enabled(
     is_dfly2: bool,
     vocabulary_parallel_sampling: bool,
     markov_head_quantization: str | None,
+    proposal_probabilities_dtype: str = "auto",
 ) -> bool:
     """Single source of truth for full-vocab DSpark block-scaled BF16 proposal probabilities."""
+    if proposal_probabilities_dtype == "float32":
+        return False
+    if proposal_probabilities_dtype not in ("auto", "bfloat16"):
+        raise ValueError("proposal_probabilities_dtype must be 'auto', 'float32', or 'bfloat16'")
     return (
         not is_dfly2
         and not vocabulary_parallel_sampling
@@ -688,15 +693,15 @@ def _split_proposal_storage_bytes(
     vocabulary_parallel_sampling: bool = False,
     block_scaled_probabilities: bool = False,
 ) -> int:
-    """Exact per-catalog device bytes allocated by ``SplitProposalStorage.allocate``."""
+    """Exact per-catalog device bytes allocated by ``SplitProposalStorage.allocate``.
+
+    DeepSeek V4.1 declares no ``rotary_region`` in ``deepseek41/pool.py`` (``has_rotary`` is
+    always ``False``), so no rotary-offset buffer is included here.
+    """
     if max_batch <= 0 or max_width < 2 or vocab_shard <= 0:
         return 0
     depth = max_width - 1
-    use_block_scaled = block_scaled_proposal_probabilities_enabled(
-        is_dfly2=not block_scaled_probabilities,
-        vocabulary_parallel_sampling=vocabulary_parallel_sampling,
-        markov_head_quantization=None,
-    )
+    use_block_scaled = bool(block_scaled_probabilities) and not vocabulary_parallel_sampling
     prob_elem_bytes = 2 if use_block_scaled else 4
     total = (
         max_batch * depth * vocab_shard * prob_elem_bytes  # probabilities (bfloat16 or float32)

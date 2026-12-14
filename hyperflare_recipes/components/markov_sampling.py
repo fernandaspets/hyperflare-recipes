@@ -1552,7 +1552,6 @@ class PreparedMarkovProposals:
             )
             if self.block_scaled:
                 self.norm_op = None
-                assert self.norm_op is None
                 kernels.append(self.reduce_lse_op)
             else:
                 norm_blocks = triton.cdiv(v, 256)

@@ -277,7 +277,7 @@ class PreparedParallelDraftRound:
 
     def __init__(self, owner, batch, width, name, *, generate_proposals=True, proposal_only=False,
                  target_token_capacity=None, forwards=None, verification_dummy=None, draft_backbone=None,
-                 reported_verification_width=None, packed_grammar_mask=None):
+                 reported_verification_width=None, packed_grammar_mask=None, has_selector=None):
         self.owner, self.batch, self.width = owner, batch, width
         self.vocabulary_parallel = getattr(owner, "vocabulary_parallel_sampling", False)
         vocabulary_top_k = getattr(owner, "vocabulary_top_k", None)
@@ -416,6 +416,18 @@ class PreparedParallelDraftRound:
                 **draft_extra,
             )
         self.selector = getattr(self.draft, "selector", None)
+        if generate_proposals:
+            self._has_selector = self.selector is not None
+            if has_selector is not None and bool(has_selector) != self._has_selector:
+                raise ValueError(
+                    f"explicit has_selector={bool(has_selector)} disagrees with draft.selector presence ({self._has_selector})"
+                )
+        else:
+            self._has_selector = (
+                bool(has_selector)
+                if has_selector is not None
+                else bool(getattr(getattr(o, "forwards", None), "draft_has_selector", False))
+            )
         self.draft_inputs = torch.full(
             (b, block), o.weights.config.draft.noise_token, dtype=torch.int64, device=device
         )
@@ -496,13 +508,18 @@ class PreparedParallelDraftRound:
 
     def _can_fuse_markov(self) -> bool:
         """Return whether this round (or its paired proposal round) fuses Markov proposals."""
+        has_selector = (
+            self.selector is not None
+            if self.generate_proposals
+            else bool(getattr(self, "_has_selector", False))
+        )
         return _can_fuse_markov_proposals(
             self.owner,
             self.batch,
             self.width,
             sparse_verification=self.sparse_verification,
             vocabulary_parallel=self.vocabulary_parallel,
-            selector=self.selector if self.generate_proposals else None,
+            selector=object() if has_selector else None,
             has_markov=(
                 self.markov is not None
                 if self.generate_proposals

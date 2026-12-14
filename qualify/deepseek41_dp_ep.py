@@ -1175,14 +1175,51 @@ def find_ep_runtimes(resources: tuple[Any, ...] | list[Any]) -> tuple[Any, ...]:
 
 def validate_dp_ep_memory_reports(ranks: list[dict[str, Any]], params: Any) -> dict[str, Any]:
     """Assert every rank's preparation ``memory_report`` matches the resolved DP-EP contract."""
+    from hyperflare_recipes.recipes.deepseek41.config import block_scaled_proposal_probabilities_enabled
+
     world_size = len(ranks)
     if world_size not in params.dp_ep_world_sizes:
         raise AssertionError(f"unexpected DP-EP rank report count: {world_size}")
     expected_max_local = params.effective_ep_max_local_tokens(world_size)
     expected_narrow = int(params.dp_ep_narrow_max_fleet_concurrency)
+    draft_tokens = 0 if params.speculation is None else int(params.speculation.draft_tokens)
+    is_dfly2 = params.speculation is not None and params.speculation.method == "dfly2"
+    proposal_dtype_opt = getattr(params, "proposal_probabilities_dtype", "auto")
+    expected_wide_prop_dtype = (
+        None
+        if draft_tokens < 1
+        else (
+            "bfloat16"
+            if block_scaled_proposal_probabilities_enabled(
+                is_dfly2=is_dfly2,
+                vocabulary_parallel_sampling=bool(params.vocabulary_parallel_sampling),
+                markov_head_quantization=params.draft_quantization.markov_head_quantization,
+                proposal_probabilities_dtype=proposal_dtype_opt,
+            )
+            else "float32"
+        )
+    )
+    expected_narrow_prop_dtype = (
+        None
+        if expected_narrow <= 0 or draft_tokens < 1
+        else (
+            "bfloat16"
+            if block_scaled_proposal_probabilities_enabled(
+                is_dfly2=is_dfly2,
+                vocabulary_parallel_sampling=(world_size > 1),
+                markov_head_quantization=params.draft_quantization.markov_head_quantization,
+                proposal_probabilities_dtype=proposal_dtype_opt,
+            )
+            else "float32"
+        )
+    )
+    expects_split_storage = (
+        draft_tokens > 0 and getattr(params, "speculative_schedule", "fused") in ("split", "both")
+    )
     slab_bytes: list[int] = []
     narrow_slab_bytes: list[int] = []
     narrow_graphs: list[int] = []
+    split_storage_bytes: list[int] = []
     for index, report in enumerate(ranks):
         if report.get("world_size") != world_size:
             raise AssertionError(f"rank {index}: world_size {report.get('world_size')} != {world_size}")
@@ -1195,9 +1232,21 @@ def validate_dp_ep_memory_reports(ranks: list[dict[str, Any]], params: Any) -> d
             ("ep_max_local_tokens", expected_max_local),
             ("ep_hetero_recv_tokens", params.ep_hetero_recv_tokens),
             ("dp_ep_narrow_max_fleet_concurrency", expected_narrow),
+            ("proposal_probabilities_dtype", expected_wide_prop_dtype),
         ):
             if report.get(key) != expected:
                 raise AssertionError(f"rank {index}: {key}={report.get(key)!r} != expected {expected!r}")
+        rank_split_bytes = int(report.get("split_proposal_storage_bytes", 0))
+        if expects_split_storage:
+            if rank_split_bytes <= 0:
+                raise AssertionError(
+                    f"rank {index}: expected positive split_proposal_storage_bytes, got {rank_split_bytes}"
+                )
+        elif rank_split_bytes != 0:
+            raise AssertionError(
+                f"rank {index}: expected split_proposal_storage_bytes=0 when split schedule disabled, got {rank_split_bytes}"
+            )
+        split_storage_bytes.append(rank_split_bytes)
         rank_slab = int(report.get("ep_slab_bytes", 0))
         if rank_slab <= 0:
             raise AssertionError(f"rank {index}: expected positive ep_slab_bytes, got {rank_slab}")
@@ -1211,6 +1260,11 @@ def validate_dp_ep_memory_reports(ranks: list[dict[str, Any]], params: Any) -> d
             rank_narrow_graphs = int(report.get("narrow_graphs", 0))
             if rank_narrow_graphs <= 0:
                 raise AssertionError(f"rank {index}: expected positive narrow_graphs, got {rank_narrow_graphs}")
+            if report.get("narrow_proposal_probabilities_dtype") != expected_narrow_prop_dtype:
+                raise AssertionError(
+                    f"rank {index}: narrow_proposal_probabilities_dtype="
+                    f"{report.get('narrow_proposal_probabilities_dtype')!r} != expected {expected_narrow_prop_dtype!r}"
+                )
             narrow_slab_bytes.append(rank_narrow_slab)
             narrow_graphs.append(rank_narrow_graphs)
         else:
@@ -1227,10 +1281,13 @@ def validate_dp_ep_memory_reports(ranks: list[dict[str, Any]], params: Any) -> d
         "ep_max_local_tokens": expected_max_local,
         "ep_slab_bytes_per_rank": slab_bytes,
         "dp_ep_narrow_max_fleet_concurrency": expected_narrow,
+        "proposal_probabilities_dtype": expected_wide_prop_dtype,
+        "split_proposal_storage_bytes_per_rank": split_storage_bytes,
     }
     if expected_narrow > 0:
         audit["narrow_collective_slab_bytes_per_rank"] = narrow_slab_bytes
         audit["narrow_graphs_per_rank"] = narrow_graphs
+        audit["narrow_proposal_probabilities_dtype"] = expected_narrow_prop_dtype
     return audit
 
 

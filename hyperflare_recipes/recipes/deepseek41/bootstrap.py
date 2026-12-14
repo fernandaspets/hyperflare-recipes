@@ -296,6 +296,10 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.packed_grammar_mask
 
     @property
+    def proposal_probabilities_dtype(self) -> str:
+        return self.parameters.proposal_probabilities_dtype
+
+    @property
     def draft_prefix_selection(self) -> str:
         if self.parameters.speculation is None:
             return "cpu"
@@ -401,6 +405,19 @@ class PreparationConfig(BasePreparationConfig):
             raise ValueError("--speculative-schedule requires positive learned draft depth")
         if self.packed_grammar_mask and self.speculative_schedule == "fused":
             raise ValueError("--packed-grammar-mask requires --speculative-schedule split or both")
+        if self.proposal_probabilities_dtype not in ("auto", "float32", "bfloat16"):
+            raise ValueError("proposal_probabilities_dtype must be 'auto', 'float32', or 'bfloat16'")
+        if self.proposal_probabilities_dtype != "auto" and not drafting:
+            raise ValueError("--proposal-probabilities-dtype requires positive learned draft depth")
+        if self.proposal_probabilities_dtype == "bfloat16" and not block_scaled_proposal_probabilities_enabled(
+            is_dfly2=self.is_dfly2,
+            vocabulary_parallel_sampling=self.vocabulary_parallel_sampling,
+            markov_head_quantization=self.markov_head_quantization,
+            proposal_probabilities_dtype="bfloat16",
+        ):
+            raise ValueError(
+                "--proposal-probabilities-dtype bfloat16 requires full-vocabulary DSpark without NVFP4 Markov head"
+            )
         if self.dp_ep:
             if self.tiered_moe_offload.enabled:
                 raise ValueError("tiered_moe_offload cannot accompany dp_ep")
@@ -907,12 +924,6 @@ def _allocate_split_proposal_storage(
     """Allocate split proposal storage, aliasing probabilities across serialized wide/narrow catalogs."""
     if probability_dtype not in (torch.float32, torch.bfloat16):
         raise ValueError("split proposal storage probabilities must be float32 or bfloat16")
-    if scale_blocks is not None and (type(scale_blocks) is not int or scale_blocks < 1):
-        raise ValueError("split proposal storage scale block count must be positive")
-    if (probability_dtype == torch.bfloat16) != (scale_blocks is not None):
-        raise ValueError("bfloat16 split proposal storage requires scale_blocks and vice versa")
-    if scale_blocks is not None and mass_blocks is not None:
-        raise ValueError("block-scaled split proposal storage cannot be combined with tile masses")
     depth = max_width - 1
     needed = max_batch * depth * vocab_shard
     needed_bytes = needed * probability_dtype.itemsize
@@ -971,8 +982,10 @@ def _allocate_split_proposal_storage(
         has_rotary_offsets=has_rotary_offsets,
         **alloc_extra,
     )
-    register_alias = getattr(storage, "register_alias", None)
-    if callable(register_alias):
+    if aliased_owners:
+        register_alias = getattr(storage, "register_alias", None)
+        if not callable(register_alias):
+            raise TypeError("aliased split proposal storage must implement register_alias()")
         for owner in aliased_owners:
             register_alias(owner)
     return storage
@@ -1087,7 +1100,8 @@ def _prepare_speculation_catalog(
             target_name = f"{name_prefix}verification{batch}x{eff_width}-tokens{packed_tokens}"
             target = PreparedParallelDraftRound(speculation, batch, eff_width, target_name,
                 generate_proposals=False, target_token_capacity=packed_tokens,
-                reported_verification_width=logical_width)
+                reported_verification_width=logical_width,
+                has_selector=getattr(proposals[(batch, eff_drafts)], "selector", None) is not None)
             target.prepare()
             fused_targets[(batch, packed_tokens)] = target
             name = f"{name_prefix}packed-speculative{batch}x{logical_width}-drafts{eff_drafts}-tokens{packed_tokens}"
@@ -1169,7 +1183,8 @@ def _prepare_speculation_catalog(
                 target = PreparedParallelDraftRound(speculation, batch, eff_width, target_name,
                     generate_proposals=False, target_token_capacity=packed_tokens,
                     reported_verification_width=logical_width,
-                    packed_grammar_mask=None if grammar_mask is None else grammar_mask[:batch])
+                    packed_grammar_mask=None if grammar_mask is None else grammar_mask[:batch],
+                    has_selector=getattr(sample_source, "selector", None) is not None)
                 target.prepare()
             verify_name = f"{name_prefix}packed-verify{batch}x{logical_width}-drafts{config.draft_tokens}-tokens{packed_tokens}"
             verify_forward = PreparedSplitVerifyRound(
@@ -2817,6 +2832,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                     is_dfly2=config.is_dfly2,
                     vocabulary_parallel_sampling=use_vp_sampling,
                     markov_head_quantization=config.markov_head_quantization,
+                    proposal_probabilities_dtype=config.proposal_probabilities_dtype,
                 ),
                 sampling_runtime=sampling_collective, logprob_runtime=logprob_collective,
                 forwards=DSparkForwards(
@@ -2841,6 +2857,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                         is_dfly2=config.is_dfly2,
                         vocabulary_parallel_sampling=config.narrow_vocabulary_parallel_sampling,
                         markov_head_quantization=config.markov_head_quantization,
+                        proposal_probabilities_dtype=config.proposal_probabilities_dtype,
                     ),
                     sampling_runtime=narrow_collectives.sampling, logprob_runtime=narrow_collectives.logprob,
                     forwards=DSparkForwards(
@@ -3314,6 +3331,9 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                 narrow_packed_prefill_shapes=config.narrow_packed_prefill_shapes,
                 narrow_speculative_shapes=config.narrow_speculative_shapes,
                 narrow_packed_speculative_shapes=config.narrow_packed_speculative_shapes,
+                narrow_proposal_probabilities_dtype=(
+                    "bfloat16" if getattr(narrow_speculation, "block_scaled_probabilities", False) else "float32"
+                ),
             )
     split_device_resources = split_buffers.device_resources
     disposable = [tables.buffers(), *split_device_resources]

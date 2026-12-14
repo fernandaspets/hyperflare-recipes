@@ -181,6 +181,20 @@ class DeepSeek41Parameters(RecipeParameters):
         status_label=lambda v: "per-position split grammar mask" if v else None,
         in_dict=False,
     )
+    proposal_probabilities_dtype: str = param(
+        "auto",
+        flag="--proposal-probabilities-dtype",
+        group="advanced options",
+        choices=("auto", "float32", "bfloat16"),
+        scope=ParameterScope.COMBINE,
+        requires_speculation=True,
+        default_label="auto",
+        help="proposal probability buffer dtype for full-vocabulary DSpark speculation: 'auto'"
+             " selects block-scaled BF16 when eligible, 'float32' keeps dense FP32 for A/B"
+             " isolation or rollback, and 'bfloat16' requires block-scaled BF16 eligibility",
+        status_label=lambda v: None if v == "auto" else f"proposal probabilities ({v})",
+        in_dict=False,
+    )
     row_shard_prefill: bool = param(
         False,
         flag="--row-shard-prefill",
@@ -379,6 +393,21 @@ class DeepSeek41Parameters(RecipeParameters):
             raise ValueError("--speculative-schedule requires positive learned draft depth")
         if self.packed_grammar_mask and self.speculative_schedule == "fused":
             raise ValueError("--packed-grammar-mask requires --speculative-schedule split or both")
+        if self.proposal_probabilities_dtype not in ("auto", "float32", "bfloat16"):
+            raise ValueError("proposal_probabilities_dtype must be 'auto', 'float32', or 'bfloat16'")
+        if self.proposal_probabilities_dtype != "auto" and (
+            self.speculation is None or self.speculation.draft_tokens < 1
+        ):
+            raise ValueError("--proposal-probabilities-dtype requires positive learned draft depth")
+        if self.proposal_probabilities_dtype == "bfloat16" and not block_scaled_proposal_probabilities_enabled(
+            is_dfly2=(self.speculation is not None and self.speculation.method == "dfly2"),
+            vocabulary_parallel_sampling=self.vocabulary_parallel_sampling,
+            markov_head_quantization=self.draft_quantization.markov_head_quantization,
+            proposal_probabilities_dtype="bfloat16",
+        ):
+            raise ValueError(
+                "--proposal-probabilities-dtype bfloat16 requires full-vocabulary DSpark without NVFP4 Markov head"
+            )
         if self.max_concurrency_per_rank is not None:
             if (
                 type(self.max_concurrency_per_rank) is not int
@@ -624,6 +653,18 @@ class DeepSeek41Parameters(RecipeParameters):
                 raise UsageError("reference SM103 preparation does not support --speculative-schedule")
         if self.packed_grammar_mask and self.speculative_schedule == "fused":
             raise UsageError("--packed-grammar-mask requires --speculative-schedule split or both")
+        if self.proposal_probabilities_dtype != "auto":
+            if self.speculation is None or self.speculation.draft_tokens < 1:
+                raise UsageError("--proposal-probabilities-dtype requires positive learned draft depth")
+            if self.proposal_probabilities_dtype == "bfloat16" and not block_scaled_proposal_probabilities_enabled(
+                is_dfly2=(self.speculation.method == "dfly2"),
+                vocabulary_parallel_sampling=self.vocabulary_parallel_sampling,
+                markov_head_quantization=self.draft_quantization.markov_head_quantization,
+                proposal_probabilities_dtype="bfloat16",
+            ):
+                raise UsageError(
+                    "--proposal-probabilities-dtype bfloat16 requires full-vocabulary DSpark without NVFP4 Markov head"
+                )
         if self.speculation is not None and self.speculation.method == "dfly2":
             if self.speculation.draft_tokens < 1:
                 raise UsageError("DeepSeek V4.1 DFly2 requires positive draft depth")
@@ -834,6 +875,7 @@ class DeepSeek41Parameters(RecipeParameters):
                     is_dfly2=(self.speculation.method == "dfly2"),
                     vocabulary_parallel_sampling=False,
                     markov_head_quantization=self.draft_quantization.markov_head_quantization,
+                    proposal_probabilities_dtype=self.proposal_probabilities_dtype,
                 ),
             )
         return weights_bytes
@@ -920,6 +962,8 @@ class DeepSeek41Parameters(RecipeParameters):
             entries = [item for item in entries if item[0] != "speculative_schedule"]
         if not self.packed_grammar_mask:
             entries = [item for item in entries if item[0] != "packed_grammar_mask"]
+        if self.proposal_probabilities_dtype == "auto":
+            entries = [item for item in entries if item[0] != "proposal_probabilities_dtype"]
         entries.extend(self._active_dp_ep_parameters(context))
         return entries
 
@@ -969,6 +1013,8 @@ class DeepSeek41Parameters(RecipeParameters):
             result["speculative_schedule"] = self.speculative_schedule
         if self.packed_grammar_mask:
             result["packed_grammar_mask"] = True
+        if self.proposal_probabilities_dtype != "auto":
+            result["proposal_probabilities_dtype"] = self.proposal_probabilities_dtype
         for key, _, value in self._active_dp_ep_parameters(context):
             result[key] = value
         return result

@@ -75,9 +75,9 @@ def _make_state(device: torch.device, batch: int, vocab: int, seeds: list[int], 
 
 
 def test_scratch_layout_direct_cuda_omits_safe_probability_buffers():
-    batch, width, vocab = 128, 8, 129280
+    batch, width, vocab, compact_rows = 128, 8, 129280, 192
     direct = PreparedStochasticVerification.scratch_layout(
-        batch, width, vocab, compact_target=True, direct_cuda=True
+        batch, width, vocab, compact_target=True, direct_cuda=True, compact_rows=compact_rows
     )
     assert "safe_draft_probs" not in direct
     assert "safe_target_probs" not in direct
@@ -87,7 +87,15 @@ def test_scratch_layout_direct_cuda_omits_safe_probability_buffers():
         "offset",
         "independent_accepted",
         "emitted_drafts",
+        "pos_buf",
+        "u_buf",
+        "tile_sums",
+        "tile_last",
+        "compact_used",
     }
+    assert direct["compact_used"] == ((compact_rows,), torch.int32)
+    direct_dense = PreparedStochasticVerification.scratch_layout(batch, width, vocab, direct_cuda=True)
+    assert "compact_used" not in direct_dense
     legacy_compact = PreparedStochasticVerification.scratch_layout(
         batch, width, vocab, consume_inputs=True, compact_target=True
     )

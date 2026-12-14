@@ -803,29 +803,15 @@ def test_chunked_verify_forwards_packed_grammar_mask_and_compact_verify_forwards
     # 1. Chunked verify branch in PreparedParallelDraftRound.prepare() forwards packed_grammar_mask.
     captured_dist_kwargs = {}
 
+    class _StopAfterTarget(Exception):
+        pass
+
     class _FakeDist:
         def __init__(self, *args, **kwargs):
             captured_dist_kwargs.update(kwargs)
-            self.layout = {}
-
-        def prepare(self):
-            pass
-
-        def functional(self, **_kw):
-            return self
-
-    class _FakeVerify:
-        def __init__(self, *args, **kwargs):
-            self.layout = {}
-
-        def prepare(self):
-            pass
-
-        def functional(self, **_kw):
-            return self
+            raise _StopAfterTarget()
 
     monkeypatch.setattr(pd, "PreparedSpeculativeDistributions", _FakeDist)
-    monkeypatch.setattr(pd, "PreparedStochasticVerification", _FakeVerify)
 
     vocab = 32
     b, w, cb = 4, 4, 2
@@ -876,10 +862,8 @@ def test_chunked_verify_forwards_packed_grammar_mask_and_compact_verify_forwards
     r.decoder_scratch_layout = {}
     r.draft_scratch_layout = {}
     r.decoder.functional = lambda **_kw: r.decoder
-    try:
+    with pytest.raises(_StopAfterTarget):
         r.prepare()
-    except Exception:
-        pass
     assert captured_dist_kwargs.get("chunk_batch") == cb
     assert captured_dist_kwargs.get("packed_grammar_mask") is pgm
 
@@ -981,6 +965,70 @@ def test_chunked_verify_forwards_packed_grammar_mask_and_compact_verify_forwards
         mp.run(base, None, None, noncontig_probs, None, None, None, block_scales=contig_scales)
     with pytest.raises(ValueError, match="proposal block scales"):
         mp.run(base, None, None, contig_probs, None, None, None, block_scales=noncontig_scales)
+
+
+def test_verify_round_has_selector_symmetry_and_aliased_storage_fail_closed_and_cli_toggle():
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from ignition.errors import UsageError
+    from ignition.parameters import ParameterContext, ParameterScope
+    from hyperflare_recipes.components import parallel_draft as pd
+    from hyperflare_recipes.recipes.deepseek41.bootstrap import _allocate_split_proposal_storage
+    from hyperflare_recipes.recipes.deepseek41.recipe import RECIPE
+
+    # 1. Verification-only round with has_selector=True must match proposal round (disable fused Markov).
+    owner = SimpleNamespace(
+        block_proposal_broadcast=True,
+        markov_runtime=None,
+        weights=SimpleNamespace(draft=SimpleNamespace(markov_head=torch.zeros((16, 16), dtype=torch.bfloat16))),
+        forwards=SimpleNamespace(markov=object()),
+    )
+    vr = object.__new__(pd.PreparedParallelDraftRound)
+    vr.owner = owner
+    vr.batch = 2
+    vr.width = 4
+    vr.sparse_verification = False
+    vr.vocabulary_parallel = False
+    vr.generate_proposals = False
+    vr._has_selector = False
+    assert vr._can_fuse_markov() is True
+    vr._has_selector = True
+    assert vr._can_fuse_markov() is False
+
+    # 2. _allocate_split_proposal_storage fails closed when aliasing occurs on a storage lacking register_alias().
+    wide = SimpleNamespace(probabilities=torch.zeros((4, 3, 128), dtype=torch.bfloat16))
+
+    class _NoRegisterStorage:
+        @classmethod
+        def allocate(cls, *args, **kwargs):
+            return SimpleNamespace(probabilities=kwargs.get("probabilities"))
+
+    with pytest.raises(TypeError, match="register_alias"):
+        _allocate_split_proposal_storage(
+            _NoRegisterStorage, 2, 4, 128, device="cpu",
+            probability_dtype=torch.bfloat16, scale_blocks=1, existing_storages=(wide,),
+        )
+
+    # 3. --proposal-probabilities-dtype CLI/COMBINE manifest surface & FP32 A/B rollback.
+    ctx = ParameterContext(recipe=RECIPE, world_size=1)
+    base = replace(RECIPE.parameters, speculative_schedule="split")
+    assert base.proposal_probabilities_dtype == "auto"
+    assert "proposal_probabilities_dtype" not in base.to_dict(ctx)
+    assert "proposal_probabilities_dtype" not in {k for k, _, _ in base.manifest_parameters(ctx)}
+
+    fp32 = replace(base, proposal_probabilities_dtype="float32")
+    assert fp32.to_dict(ctx)["proposal_probabilities_dtype"] == "float32"
+    manifest = {k: (scope, val) for k, scope, val in fp32.manifest_parameters(ctx)}
+    assert manifest["proposal_probabilities_dtype"] == (ParameterScope.COMBINE, "float32")
+    fp32.validate(ctx)
+    assert fp32.adjust_weights_bytes(0, ctx) > base.adjust_weights_bytes(0, ctx)
+
+    bf16 = replace(base, proposal_probabilities_dtype="bfloat16")
+    bf16.validate(ctx)
+    assert bf16.adjust_weights_bytes(0, ctx) == base.adjust_weights_bytes(0, ctx)
+
+    with pytest.raises((ValueError, UsageError), match="proposal-probabilities-dtype"):
+        replace(base, vocabulary_parallel_sampling=True, proposal_probabilities_dtype="bfloat16").validate(ctx)
 
 
 if __name__ == "__main__":
