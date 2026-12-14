@@ -695,5 +695,53 @@ def test_triton_split_grammar_and_draft_publish_in_interpreter():
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+def test_replicated_compact_target_forwards_packed_grammar_mask(monkeypatch):
+    """PreparedParallelDraftRound.prepare() must pass packed_grammar_mask on the compact_target branch."""
+    from types import SimpleNamespace
+    from hyperflare_recipes.components import parallel_draft as pd_mod
+
+    mask = torch.full((2, 4, 2), -1, dtype=torch.int32)
+    captured = {}
+
+    class _StopAfterTarget(RuntimeError):
+        pass
+
+    def _capture_target(*args, **kwargs):
+        captured["kwargs"] = kwargs
+        raise _StopAfterTarget()
+
+    monkeypatch.setattr(pd_mod, "PreparedSpeculativeDistributions", _capture_target)
+
+    round_op = object.__new__(pd_mod.PreparedParallelDraftRound)
+    round_op.operations = None
+    round_op.batch = 2
+    round_op.width = 4
+    round_op.vocabulary_parallel = False
+    round_op.sparse_verification = False
+    round_op.use_compact_target_logits = True
+    round_op.proposal_only = False
+    round_op.packed_grammar_mask = mask
+    round_op.drafts = torch.zeros((2, 3), dtype=torch.int64)
+    round_op.decoder = SimpleNamespace(scratch=SimpleNamespace(logits=torch.zeros((5, 64))))
+    round_op.metadata = SimpleNamespace(sample_indices=torch.zeros((2, 4), dtype=torch.int32))
+    round_op.owner = SimpleNamespace(
+        requests=SimpleNamespace(histogram=torch.zeros((4, 64), dtype=torch.int32)),
+        inputs=SimpleNamespace(
+            row_slot_ids=torch.zeros(4, dtype=torch.int32),
+            row_generations=torch.zeros(4, dtype=torch.int64),
+            live_rows=torch.tensor(2, dtype=torch.int32),
+            query_lengths=torch.full((4,), 4, dtype=torch.int32),
+        ),
+    )
+
+    with pytest.raises(_StopAfterTarget):
+        round_op.prepare()
+
+    assert captured["kwargs"]["packed_grammar_mask"] is mask
+    assert captured["kwargs"]["sample_indices"] is round_op.metadata.sample_indices
+    assert captured["kwargs"]["batch"] == 2
+    assert captured["kwargs"]["width"] == 4
+
+
 if __name__ == "__main__":
     _interpreted_kernels()

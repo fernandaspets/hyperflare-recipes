@@ -601,9 +601,9 @@
     `--packed-grammar-mask`): record explicit project-owner approval (Luke
     Alonso) for paired `packed-proposal*` / `packed-verify*` graph families,
     host-mapped `packed_grammar_drafts`, device `packed_grammar_mask`, and
-    unconditional replacement masking semantics; open and link the companion
+    unconditional replacement masking semantics; land the open companion
     `NVIDIA/hyperflare-inference` split-speculative contract and runtime PRs
-    (which validate `packed_grammar_mask` via
+    (`#913`, `#914`, `#915`, `#916`, which validate `packed_grammar_mask` via
     `ExecutionManifest.graphs[].input_bindings` while intentionally leaving
     `ModelContract.graphs[].inputs` / the Protobuf `InputSource` enum
     unchanged); run
