@@ -129,8 +129,8 @@ def test_supports_fused_mxfp8_wo_eligibility_matrix(monkeypatch):
     # Reset to SM120 for negative cases.
     _patch_cuda_arch(monkeypatch, capability=(12, 0))
 
-    # Wide-head (64H) decode and verify execute in single-pass extend mode above 24 tokens
-    # and enable fused MXFP8 WO strictly above 32 tokens.
+    # Wide-head (64H) decode and verify switch to single-pass extend and enable fused MXFP8 WO
+    # strictly above 32 tokens (>= 33 at 64H).
     for mode in ("decode", "verify"):
         assert ds_attention._supports_fused_mxfp8_wo(
             mode=mode, mla_tokens=64, heads=64,
@@ -509,6 +509,7 @@ def test_prepared_compressed_mla_and_fixture_validate_fused_mxfp8_geometry_and_d
         ("decode", 2, 48, True, "extend", True, None),
         ("decode", 1, 24, True, "decode", False, 24),
         ("decode", 1, 32, True, "decode", False, 32),
+        ("decode", 1, 33, True, "extend", True, None),
         ("decode", 1, 64, True, "extend", True, None),
         ("decode", 1, 64, False, "decode", False, 64),
         ("verify", 2, 32, True, "decode", False, 32),

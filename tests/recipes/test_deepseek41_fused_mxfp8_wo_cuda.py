@@ -395,6 +395,7 @@ def test_deepseek41_prepared_attention_decode_stays_unfused():
         ("decode", 2, 48, 0),
         ("verify", 4, 128, 0),
         ("verify", 1, 64, 3),
+        ("verify", 2, 48, 3),
     ],
 )
 @torch.no_grad()
