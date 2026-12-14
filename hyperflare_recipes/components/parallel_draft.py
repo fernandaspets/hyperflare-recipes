@@ -430,6 +430,7 @@ class PreparedParallelDraftRound:
         elif compact_target:
             target = PreparedSpeculativeDistributions(
                 self.decoder.scratch.logits, *args, self.drafts,
+                packed_grammar_mask=self.packed_grammar_mask,
                 token_limits=o.inputs.query_lengths[:b],
                 sample_indices=self.metadata.sample_indices,
                 batch=b, width=w,
