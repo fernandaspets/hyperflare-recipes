@@ -218,6 +218,8 @@ def test_draft_head_activation_mode_mxfp8_quantized_and_nvfp4_a16_cuda(native_de
     from ignition.preparation.scratch import ScratchArena
 
     device = torch.device("cuda:0")
+    if torch.cuda.get_device_capability(device) not in ((12, 0), (12, 1)):
+        pytest.skip("b12x MXFP8/NVFP4 activation_mode selection check requires SM120/SM121")
     torch.manual_seed(41029)
     vocab, hidden, wide_rows = 4096, 5120, 128
     target = torch.randn((vocab, hidden), device=device, dtype=torch.bfloat16) * 0.02
