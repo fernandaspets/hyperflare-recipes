@@ -837,7 +837,12 @@ def _allocate_shared_split_buffers(
     if schedule in ("split", "both") and getattr(config, "packed_grammar_mask", False):
         max_split_batch = max(batch for batch, _ in all_packed)
         logical_width = max(config.speculative_widths)
-        mask_words = requests.grammar_mask.shape[1]
+        vocab_size = getattr(requests, "vocab_size", None)
+        mask_words = (
+            (int(vocab_size) + 31) // 32
+            if vocab_size is not None
+            else requests.grammar_mask.shape[1]
+        )
         _validate_shared_packed_grammar_buffers(
             state.grammar_drafts,
             state.grammar_mask,
@@ -868,13 +873,13 @@ def _prepare_speculation_catalog(
     forward_inputs,
     host_allocate,
     device,
+    shared_buffers: _SharedSplitBuffers,
     name_prefix: str = "",
     speculative_shapes=None,
     packed_speculative_shapes=None,
-    shared_buffers: _SharedSplitBuffers | None = None,
 ):
     if speculation is None:
-        return None if shared_buffers is None else shared_buffers.confidence
+        return shared_buffers.confidence
     from hyperflare_recipes.components.parallel_draft import PreparedParallelDraftRound
 
     schedule = getattr(config, "speculative_schedule", "fused")
@@ -887,23 +892,14 @@ def _prepare_speculation_catalog(
         draft_tokens=config.draft_tokens,
         is_dfly2=config.is_dfly2,
     )
-    shared = _SharedSplitBuffers() if shared_buffers is None else shared_buffers
+    shared = shared_buffers
     if config.draft_tokens and plan.sorted_packed:
-        if shared_buffers is None or shared.confidence is None or shared.prefix_limits is None:
+        if shared is None or shared.confidence is None or shared.prefix_limits is None:
             raise ValueError(
                 "_prepare_speculation_catalog requires pre-allocated shared_buffers "
                 "from _prepare_speculation_catalogs()"
             )
         if schedule in ("split", "both") and packed_grammar_mask:
-            requests = getattr(speculation, "requests", None)
-            _validate_shared_packed_grammar_buffers(
-                shared.grammar_drafts,
-                shared.grammar_mask,
-                max_split_batch=max(batch for batch, _ in plan.sorted_packed),
-                draft_tokens=config.draft_tokens,
-                logical_width=max(config.speculative_widths),
-                mask_words=requests.grammar_mask.shape[1],
-            )
             if shared.grammar_drafts is None or shared.grammar_mask is None:
                 raise ValueError(
                     "_prepare_speculation_catalog requires pre-allocated packed_grammar_drafts "
@@ -1025,10 +1021,11 @@ def _prepare_speculation_catalog(
                 else _packed_proposal_depth(batch, packed_tokens, config.draft_tokens)
             )
             eff_width = eff_drafts + 1
-            if grammar_mask is not None and batch > 1:
-                # Keep the full published SplitProposalStorage.drafts row stride on batched
-                # masked verifiers so PreparedSplitVerifyRound's .contiguous() stays zero-copy
-                # at the same device buffer address used by split proposal graphs.
+            if (grammar_mask is not None or not plan.emit_fused) and batch > 1:
+                # Keep the full published SplitProposalStorage row stride on batched
+                # split verifiers (all masked verifiers, and unmasked split-only verifiers
+                # where no fused target is reused) so PreparedSplitVerifyRound's
+                # .contiguous() stays zero-copy on SplitProposalStorage.probabilities/drafts.
                 eff_width = logical_width
             target = fused_targets.get((batch, packed_tokens)) if grammar_mask is None else None
             if target is None:

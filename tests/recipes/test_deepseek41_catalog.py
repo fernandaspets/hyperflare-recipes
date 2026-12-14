@@ -344,6 +344,12 @@ def test_split_speculative_schedule_emits_paired_proposal_and_verify_graphs(regi
     if schedule == "split":
         assert fused == []
         assert len(split_targets) == len(config.packed_speculative_shapes)
+        # Unmasked split-only batched verifiers pin eff_width == logical_width so
+        # PreparedSplitVerifyRound's .contiguous() stays zero-copy even for tight-P shapes
+        # such as (2, 4..7) and (4, 6..7).
+        for r in split_targets:
+            if r.batch > 1:
+                assert r.width == max(config.speculative_widths)
         assert {(r.batch, r.width - 1) for r in proposal_rounds} == {
             (batch, config.draft_tokens) for batch in expected_batches
         }
@@ -619,10 +625,25 @@ def test_dual_catalog_dp_ep_world8_full_vocab_narrow_and_shared_buffer_guards(mo
     assert buffers["packed_grammar_drafts"].shape == (32, 7)
     assert buffers["packed_grammar_mask"].shape == (32, 8, 4040)
 
-    from hyperflare_recipes.recipes.deepseek41.bootstrap import _SharedSplitBuffers
+    from hyperflare_recipes.recipes.deepseek41.bootstrap import (
+        _SharedSplitBuffers,
+        _allocate_shared_split_buffers,
+    )
 
-    requests = SimpleNamespace(grammar_mask=torch.empty((1, 4040), dtype=torch.int32))
+    # Derive mask_words from requests.vocab_size even if grammar_mask has extra padded columns.
+    requests = SimpleNamespace(vocab_size=129280, grammar_mask=torch.empty((1, 4096), dtype=torch.int32))
     owner = SimpleNamespace(requests=requests, vocabulary_parallel_sampling=False)
+    alloc_buffers = {}
+    allocated = _allocate_shared_split_buffers(
+        cfg,
+        all_packed=cfg.packed_speculative_shapes,
+        requests=requests,
+        host_allocate=lambda n, s, d: SimpleNamespace(device_view=torch.zeros(s, dtype=d)),
+        buffers=alloc_buffers,
+        device="cpu",
+    )
+    assert allocated.grammar_mask.shape == (32, 8, 4040)
+
     dummy_conf = SimpleNamespace(device_view=torch.zeros((2, cfg.request_capacity, 7), dtype=torch.float32))
     dummy_limits = torch.zeros((cfg.request_capacity,), dtype=torch.int32)
     with pytest.raises(ValueError, match="pre-allocated shared_buffers"):
@@ -634,7 +655,7 @@ def test_dual_catalog_dp_ep_world8_full_vocab_narrow_and_shared_buffer_guards(mo
             device="cpu",
             shared_buffers=None,
         )
-    with pytest.raises(ValueError, match="provided together"):
+    with pytest.raises(ValueError, match="pre-allocated packed_grammar_drafts"):
         _prepare_speculation_catalog(
             cfg, owner,
             add=lambda *a, **kw: None, buffers={},
@@ -647,14 +668,29 @@ def test_dual_catalog_dp_ep_world8_full_vocab_narrow_and_shared_buffer_guards(mo
                 grammar_drafts=torch.zeros((32, 7), dtype=torch.int32),
             ),
         )
-    with pytest.raises(ValueError, match="shared packed_grammar_drafts"):
-        _prepare_speculation_catalog(
-            cfg, owner,
-            add=lambda *a, **kw: None, buffers={},
-            forward_inputs=("row_slot_ids", "query_lengths", "request_state_rows"),
+    with pytest.raises(ValueError, match="provided together"):
+        _allocate_shared_split_buffers(
+            cfg,
+            all_packed=cfg.packed_speculative_shapes,
+            requests=requests,
             host_allocate=lambda n, s, d: SimpleNamespace(device_view=torch.zeros(s, dtype=d)),
+            buffers={},
             device="cpu",
-            shared_buffers=_SharedSplitBuffers(
+            shared=_SharedSplitBuffers(
+                confidence=dummy_conf,
+                prefix_limits=dummy_limits,
+                grammar_drafts=torch.zeros((32, 7), dtype=torch.int32),
+            ),
+        )
+    with pytest.raises(ValueError, match="shared packed_grammar_drafts"):
+        _allocate_shared_split_buffers(
+            cfg,
+            all_packed=cfg.packed_speculative_shapes,
+            requests=requests,
+            host_allocate=lambda n, s, d: SimpleNamespace(device_view=torch.zeros(s, dtype=d)),
+            buffers={},
+            device="cpu",
+            shared=_SharedSplitBuffers(
                 confidence=dummy_conf,
                 prefix_limits=dummy_limits,
                 grammar_drafts=torch.zeros((16, 7), dtype=torch.int32),

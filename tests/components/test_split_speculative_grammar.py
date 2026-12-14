@@ -100,6 +100,7 @@ def _make_split_owner(*, batch=2, capacity=4, width=4, target_width=4, vocab=16,
 
     def fake_verify(admitted, *, probabilities, proposal):
         captured["admitted"] = admitted.clone()
+        captured["probabilities_ptr"] = probabilities.data_ptr()
         captured["probabilities"] = probabilities.clone()
         captured["proposal"] = proposal
         return admitted
@@ -187,7 +188,7 @@ def test_split_rounds_validate_prefix_overlap_and_grammar_draft_buffer():
         ps.PreparedSplitProposalRound(source, limits, confidence_out, storage, name="prop")
 
 
-@pytest.mark.parametrize("target_width", [3, 4, 6])
+@pytest.mark.parametrize("target_width", [3, 4])
 def test_split_proposal_to_verify_roundtrip_single_collective_and_dp_ep(monkeypatch, target_width):
     class _SingleAllReduce:
         single = True
@@ -741,6 +742,42 @@ def test_replicated_compact_target_forwards_packed_grammar_mask(monkeypatch):
     assert captured["kwargs"]["sample_indices"] is round_op.metadata.sample_indices
     assert captured["kwargs"]["batch"] == 2
     assert captured["kwargs"]["width"] == 4
+
+
+def test_split_verify_rejects_target_wider_than_proposal_and_avoids_copy_at_full_width(monkeypatch):
+    class _SingleAllReduce:
+        single = True
+
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def functional(self, *, session=None):
+            return self
+
+        def __call__(self, tensor):
+            return tensor.clone()
+
+    monkeypatch.setattr(ps, "PreparedAllReduce", _SingleAllReduce)
+    monkeypatch.setattr(ps, "PreparedCausalPrefixAllocation", lambda *a, **kw: _CpuCausalPrefixAllocator())
+
+    # Target width > proposal_width must fail closed instead of allocating padded bridge copies.
+    _, _, wide_target, limits, _, _, _ = _make_split_owner(batch=4, capacity=4, width=4, target_width=6, vocab=16)
+    storage = ps.SplitProposalStorage.allocate(4, 4, 16, device="cpu")
+    with pytest.raises(ValueError, match="must not exceed proposal width"):
+        ps.PreparedSplitVerifyRound(wide_target, limits, storage, proposal_width=4, name="ver-too-wide")
+
+    # Full-width batched split verify (eff_width == proposal_width) stays zero-copy on probabilities & drafts.
+    _, source, target, limits, confidence_out, captured, _ = _make_split_owner(
+        batch=4, capacity=4, width=8, target_width=8, vocab=16, world_size=1, runtime=None, live=4,
+    )
+    full_storage = ps.SplitProposalStorage.allocate(4, 8, 16, device="cpu")
+    prop_op = ps.PreparedSplitProposalRound(source, limits, confidence_out, full_storage, name="prop-full")
+    ver_op = ps.PreparedSplitVerifyRound(target, limits, full_storage, proposal_width=8, name="ver-full")
+    prop_op()
+    ver_op()
+    assert captured["probabilities_ptr"] == full_storage.probabilities.data_ptr()
+    assert captured["proposal"].drafts.data_ptr() == full_storage.drafts.data_ptr()
+    assert captured["proposal"].candidates.data_ptr() == full_storage.candidates.data_ptr()
 
 
 if __name__ == "__main__":

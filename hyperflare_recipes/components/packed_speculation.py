@@ -399,6 +399,8 @@ class PreparedSplitVerifyRound:
             raise ValueError("split verify rounds require positive draft depth")
         query_lengths = _validate_prefix_limits(o, b, prefix_limits)
         device = o.pool.backing.device
+        if t.width > proposal_width:
+            raise ValueError("split verify target width must not exceed proposal width")
         prop_d = proposal_width - 1
         if (storage.candidates.shape[0] < b or storage.candidates.shape[1] < proposal_width
                 or storage.probabilities.shape[0] < b or storage.probabilities.shape[1] < prop_d
@@ -468,23 +470,12 @@ class PreparedSplitVerifyRound:
         admitted = admitted & (~submitted | (agreement[0, :batch] == self.world)).all()
         o.inputs.query_lengths[:batch].copy_(torch.where(admitted, o.inputs.query_lengths[:batch], 0))
         eff_w, eff_d = t.width, t.width - 1
-        if eff_d <= prop_d:
-            candidates = st.candidates[:batch, :eff_w].contiguous()
-            drafts = st.drafts[:batch, :eff_d].contiguous()
-            valid = st.valid[:batch, :eff_d].contiguous()
-            probabilities = st.probabilities[:batch, :eff_d].contiguous()
-            tile_masses = None if st.tile_masses is None else st.tile_masses[:batch, :eff_d].contiguous()
-            proposal_confidence = confidence[:, :eff_d].contiguous()
-        else:
-            # Generic component fallback when target width exceeds proposal width; DeepSeek V4.1 has eff_d <= prop_d.
-            pad = eff_d - prop_d
-            candidates = torch.nn.functional.pad(st.candidates[:batch, :self.proposal_width], (0, pad))
-            drafts = torch.nn.functional.pad(st.drafts[:batch, :prop_d], (0, pad))
-            valid = torch.nn.functional.pad(st.valid[:batch, :prop_d], (0, pad))
-            probabilities = torch.nn.functional.pad(st.probabilities[:batch, :prop_d], (0, 0, 0, pad))
-            tile_masses = (None if st.tile_masses is None else
-                           torch.nn.functional.pad(st.tile_masses[:batch, :prop_d], (0, 0, 0, pad)))
-            proposal_confidence = torch.nn.functional.pad(confidence, (0, pad))
+        candidates = st.candidates[:batch, :eff_w].contiguous()
+        drafts = st.drafts[:batch, :eff_d].contiguous()
+        valid = st.valid[:batch, :eff_d].contiguous()
+        probabilities = st.probabilities[:batch, :eff_d].contiguous()
+        tile_masses = None if st.tile_masses is None else st.tile_masses[:batch, :eff_d].contiguous()
+        proposal_confidence = confidence[:, :eff_d].contiguous()
         rotary_offsets = None if st.rotary_offsets is None else st.rotary_offsets[:batch]
         proposal = DraftProposalState(
             before=st.before[:batch],
