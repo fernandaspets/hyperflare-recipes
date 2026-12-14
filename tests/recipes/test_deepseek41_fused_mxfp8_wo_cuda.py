@@ -355,6 +355,7 @@ def test_deepseek41_prepared_attention_fused_mxfp8_wo_prefill_parity_and_graph(
 
 @torch.no_grad()
 def test_deepseek41_prepared_attention_decode_stays_unfused():
+    """Narrow-head small-batch decode (heads=16, tokens=8) stays in split-KV decode mode and unfused."""
     device = torch.device("cuda:0")
     _require_sm12x(device)
 
@@ -381,6 +382,45 @@ def test_deepseek41_prepared_attention_decode_stays_unfused():
             0, weights, source, scratch, metadata, pool, rotary,
             mode="decode", world=world, session=session, name="decode.attn", workspace=None,
         )
+        assert attn.mla_mode == "decode"
         assert not attn.fused_mxfp8_wo
         assert not attn.attention.fused_mxfp8_wo
         assert not attn.output_projection.prequantized
+
+
+@pytest.mark.parametrize("mode", ["decode", "verify"])
+@torch.no_grad()
+def test_deepseek41_prepared_attention_wide_decode_and_verify_extend_fused_wo(mode):
+    """Wide-head (64H) decode and verify above 32 tokens route to single-pass extend + fused MXFP8 WO."""
+    device = torch.device("cuda:0")
+    _require_sm12x(device)
+    if not supports_fused_mxfp8_wo():
+        pytest.skip("b12x fused_mxfp8_wo support unavailable")
+
+    config = _qualified_model_config()
+    world, tokens = 1, 64
+    heads, groups = 64, 8
+    weights = {
+        "qkv_a": torch.zeros((1792, 5120), dtype=torch.bfloat16, device=device),
+        "q_b": torch.zeros((heads * 512, 1280), dtype=torch.bfloat16, device=device),
+        "output": _pack_wo_weights(
+            groups=groups, group_width=4096, rank=1024, hidden=5120, device=device, seed=9400
+        ),
+        "q_norm": torch.ones((1280,), dtype=torch.bfloat16, device=device),
+        "kv_norm": torch.ones((512,), dtype=torch.bfloat16, device=device),
+        "sink": torch.zeros((heads,), dtype=torch.float32, device=device),
+    }
+    pool = ContinuationPool.allocate(config, tokens + 1, 8, device)
+    metadata = Metadata.allocate(tokens, tokens, 2, device, max_query_tokens=4 if mode == "verify" else 1)
+    scratch = ds_attention.AttentionScratch.allocate(tokens, world, device)
+    source = torch.zeros((tokens, 5120), dtype=torch.bfloat16, device=device)
+    rotary = ds_attention.Rotary(config, device)
+    with PreparationSession(device=device, autotune=False, compile_workers=2) as session:
+        attn = ds_attention.PreparedAttention(
+            0, weights, source, scratch, metadata, pool, rotary,
+            mode=mode, world=world, session=session, name=f"{mode}.wide.attn", workspace=None,
+        )
+        assert attn.mla_mode == "extend"
+        assert attn.fused_mxfp8_wo
+        assert attn.attention.fused_mxfp8_wo
+        assert attn.output_projection.prequantized

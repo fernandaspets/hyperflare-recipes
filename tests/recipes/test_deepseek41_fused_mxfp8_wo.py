@@ -486,3 +486,108 @@ def test_prepared_compressed_mla_and_fixture_validate_fused_mxfp8_geometry_and_d
             query, window, None, binding, "deepseek_v41", 128, 64,
             fused_mxfp8_wo=True, mxfp8_heads_per_group=0,
         )
+
+
+@pytest.mark.parametrize(
+    ("mode", "world", "tokens", "expected_mla_mode", "expected_fused", "expected_decode_cap"),
+    [
+        ("decode", 4, 8, "decode", False, 8),
+        ("decode", 1, 24, "extend", False, None),
+        ("decode", 1, 64, "extend", True, None),
+        ("verify", 1, 64, "extend", True, None),
+        ("verify", 4, 128, "extend", True, None),
+        ("draft", 1, 64, "decode", False, 64),
+    ],
+)
+def test_prepared_attention_wires_mla_mode_and_fused_wo(
+    monkeypatch, mode, world, tokens, expected_mla_mode, expected_fused, expected_decode_cap
+):
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from hyperflare_recipes.components.paged_batch import Metadata
+    from hyperflare_recipes.recipes.deepseek41 import config as ds_config
+    from hyperflare_recipes.recipes.deepseek41.pool import ContinuationPool
+
+    _patch_cuda_arch(monkeypatch, capability=(12, 0))
+    monkeypatch.setattr(ds_attention, "supports_fused_mxfp8_wo", lambda: True)
+    monkeypatch.setattr(wo_projection, "input_storage_shapes", _stub_input_storage_shapes, raising=False)
+    monkeypatch.setattr(ds_attention.sm103_projection, "is_sm103", lambda _d: False)
+    monkeypatch.setattr(ds_attention.mla_norm_mxfp8, "is_supported", lambda _d: False)
+
+    recorded = {}
+
+    class _StubOp:
+        def __init__(self, *args, **kwargs):
+            self.args = args
+            self.kwargs = kwargs
+            self.plan = SimpleNamespace()
+
+        def functional(self, *args, **kwargs):
+            return self
+
+    class _StubMLA(_StubOp):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            recorded["mla_args"] = args
+            recorded["mla_kwargs"] = kwargs
+            self.fused_mxfp8_wo = kwargs.get("mxfp8_wo_bases") is not None
+
+    class _StubWO(_StubOp):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            recorded["wo_kwargs"] = kwargs
+            self.prequantized = bool(kwargs.get("prequantized", False))
+
+    monkeypatch.setattr(ds_attention, "UnquantizedProjection", _StubOp)
+    monkeypatch.setattr(ds_attention, "PreparedCompressedCacheWriter", _StubOp)
+    monkeypatch.setattr(ds_attention, "PreparedRMSNorm", _StubOp)
+    monkeypatch.setattr(ds_attention, "PreparedCompressedMLA", _StubMLA)
+    monkeypatch.setattr(ds_attention, "PreparedGroupedOutputProjection", _StubWO)
+
+    config = ds_config.ModelConfig(
+        {
+            **ds_config.TEXT_GEOMETRY,
+            **ds_config.QUALIFIED_ENCODER_SCHEDULE,
+            "rms_norm_eps": 1e-20,
+            "hc_eps": 1e-6,
+            "hc_sinkhorn_iters": 20,
+            "rope_theta": 10000.0,
+            "compress_rope_theta": 10000.0,
+            "rope_scaling": {
+                "original_max_position_embeddings": 4096,
+                "beta_fast": 32,
+                "beta_slow": 1,
+                "factor": 40.0,
+            },
+        },
+        {},
+        draft_override=ds_config.DSparkConfig(1, 8, 0, (0,), 256, 256, 3),
+    )
+    heads = 64 // world
+    groups = heads // 8
+    device = torch.device("cuda:0")
+    with FakeTensorMode():
+        weights = {
+            "qkv_a": torch.zeros((1792, 5120), dtype=torch.bfloat16, device=device),
+            "q_b": torch.zeros((heads * 512, 1280), dtype=torch.bfloat16, device=device),
+            "output": _fake_wo_weights(groups=groups, group_width=4096),
+            "q_norm": torch.ones((1280,), dtype=torch.bfloat16, device=device),
+            "kv_norm": torch.ones((512,), dtype=torch.bfloat16, device=device),
+            "sink": torch.zeros((heads,), dtype=torch.float32, device=device),
+        }
+        pool = ContinuationPool.allocate(config, tokens + 1, 8, device, dspark=mode == "draft")
+        metadata = Metadata.allocate(tokens, tokens, 2, device, max_query_tokens=1)
+        scratch = ds_attention.AttentionScratch.allocate(tokens, world, device)
+        source = torch.zeros((tokens, 5120), dtype=torch.bfloat16, device=device)
+        rotary = ds_attention.Rotary(config, device)
+        attn = ds_attention.PreparedAttention(
+            0, weights, source, scratch, metadata, pool, rotary,
+            mode=mode, world=world, session=object(), name=f"{mode}.attn", workspace=None,
+        )
+
+    assert attn.mla_mode == expected_mla_mode
+    assert attn.fused_mxfp8_wo is expected_fused
+    assert recorded["mla_kwargs"]["mode"] == expected_mla_mode
+    assert recorded["mla_kwargs"]["decode_row_capacity"] == expected_decode_cap
+    assert (recorded["mla_kwargs"].get("mxfp8_wo_bases") is not None) is expected_fused
+    assert (recorded["mla_args"][5] is None) is expected_fused
+    assert recorded["wo_kwargs"].get("prequantized", False) is expected_fused
