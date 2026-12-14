@@ -382,26 +382,36 @@ def test_deepseek41_prepared_attention_decode_stays_unfused():
             0, weights, source, scratch, metadata, pool, rotary,
             mode="decode", world=world, session=session, name="decode.attn", workspace=None,
         )
-        assert attn.mla_mode == "decode"
         assert not attn.fused_mxfp8_wo
         assert not attn.attention.fused_mxfp8_wo
         assert not attn.output_projection.prequantized
 
 
-@pytest.mark.parametrize("mode", ["decode", "verify"])
+@pytest.mark.parametrize(
+    ("mode", "world", "tokens", "layer"),
+    [
+        ("decode", 1, 64, 0),
+        ("verify", 1, 64, 0),
+        ("decode", 2, 48, 0),
+        ("verify", 4, 128, 0),
+        ("verify", 1, 64, 3),
+    ],
+)
 @torch.no_grad()
 def test_deepseek41_prepared_attention_wide_decode_and_verify_extend_fused_wo(
-    tmp_path, monkeypatch, mode
+    tmp_path, monkeypatch, mode, world, tokens, layer
 ):
-    """Wide-head (64H) decode/verify fused extend matches split-KV decode and replays cleanly."""
+    """Wide decode/verify fused extend matches unfused extend 0-ULP, split-KV decode closely, and preserves inactive rows."""
     device = torch.device("cuda:0")
     _require_fused_mxfp8_wo(device)
     monkeypatch.setattr("ignition.preparation.compilation.DEFAULT_CACHE_ROOT", tmp_path)
 
     config = _qualified_model_config()
-    world, tokens = 1, 64
-    heads, groups = 64, 8
-    gen = torch.Generator(device=device).manual_seed(9400 + (0 if mode == "decode" else 100))
+    heads = 64 // world
+    groups = heads // 8
+    group_width = (heads // groups) * 512
+    ratio = config.text["compress_ratios"][layer]
+    gen = torch.Generator(device=device).manual_seed(9400 + (0 if mode == "decode" else 100) + world * 10 + layer)
     weights = {
         "qkv_a": quantize_bf16_linear_as_mxfp8(
             (torch.randn((1792, 5120), device=device, generator=gen) * 0.02).bfloat16()
@@ -410,7 +420,7 @@ def test_deepseek41_prepared_attention_wide_decode_and_verify_extend_fused_wo(
             (torch.randn((heads * 512, 1280), device=device, generator=gen) * 0.02).bfloat16()
         ),
         "output": _pack_wo_weights(
-            groups=groups, group_width=4096, rank=1024, hidden=5120, device=device, seed=9400
+            groups=groups, group_width=group_width, rank=1024, hidden=5120, device=device, seed=9400 + world + layer
         ),
         "q_norm": torch.ones((1280,), dtype=torch.bfloat16, device=device),
         "kv_norm": torch.ones((512,), dtype=torch.bfloat16, device=device),
@@ -419,7 +429,7 @@ def test_deepseek41_prepared_attention_wide_decode_and_verify_extend_fused_wo(
 
     if mode == "decode":
         batch, max_query_tokens = tokens, 1
-        active_reqs = 48
+        active_reqs = (3 * batch) // 4
         counts = torch.tensor(
             [1 if i < active_reqs else 0 for i in range(batch)], dtype=torch.int32, device=device
         )
@@ -429,8 +439,9 @@ def test_deepseek41_prepared_attention_wide_decode_and_verify_extend_fused_wo(
             device=device,
         )
     else:
-        batch, max_query_tokens = 16, 4
-        active_reqs = 12
+        max_query_tokens = 4
+        batch = tokens // max_query_tokens
+        active_reqs = (3 * batch) // 4
         counts = torch.tensor(
             [(i % max_query_tokens) + 1 if i < active_reqs else 0 for i in range(batch)],
             dtype=torch.int32,
@@ -442,14 +453,19 @@ def test_deepseek41_prepared_attention_wide_decode_and_verify_extend_fused_wo(
             device=device,
         )
 
-    pool_ref = ContinuationPool.allocate(config, batch + 1, 8, device)
-    pool_fused = ContinuationPool.allocate(config, batch + 1, 8, device)
-    # Seed non-zero window history identically in both pools so attention attends over live context.
-    seed_window = torch.randint(
-        1, 127, pool_ref.window(0).shape, dtype=torch.uint8, device=device, generator=gen
-    )
-    pool_ref.window(0).copy_(seed_window)
-    pool_fused.window(0).copy_(seed_window)
+    num_pages = max(8, batch * 2 + 2)
+    pool_ref = ContinuationPool.allocate(config, batch + 1, num_pages, device)
+    pool_fused = ContinuationPool.allocate(config, batch + 1, num_pages, device)
+    swa_raw = (torch.randn(((batch + 1) * 128, 512), device=device, generator=gen) * 0.25).bfloat16()
+    seed_window = pack_deepseek_v41_cache_reference(swa_raw, page_size=128, cache_kind="swa")
+    pool_ref.window(layer).copy_(seed_window)
+    pool_fused.window(layer).copy_(seed_window)
+    if ratio:
+        idx_page_size = 128 // ratio
+        idx_raw = (torch.randn((num_pages * idx_page_size, 512), device=device, generator=gen) * 0.25).bfloat16()
+        seed_indexed = pack_deepseek_v41_cache_reference(idx_raw, page_size=idx_page_size, cache_kind="indexed")
+        pool_ref.pages["layer2.latent_page"].copy_(seed_indexed)
+        pool_fused.pages["layer2.latent_page"].copy_(seed_indexed)
 
     metadata = Metadata.allocate(tokens, batch, 2, device, max_query_tokens=max_query_tokens)
     states = torch.arange(1, batch + 1, dtype=torch.int64, device=device)
@@ -464,13 +480,14 @@ def test_deepseek41_prepared_attention_wide_decode_and_verify_extend_fused_wo(
     )
     active_rows = metadata.positions >= 0
     assert bool(active_rows.any()) and bool((~active_rows).any())
+    inactive_states = states[active_reqs:]
 
     source = (torch.randn((tokens, 5120), device=device, generator=gen) * 0.1).bfloat16()
     rotary = ds_attention.Rotary(config, device)
 
-    def build_and_run(*, enable_fused: bool):
+    def build_and_run(*, enable_fused: bool, force_extend: bool = False):
         pool = pool_fused if enable_fused else pool_ref
-        pool.window(0).copy_(seed_window)
+        pool.window(layer).copy_(seed_window)
         scratch = ds_attention.AttentionScratch.allocate(tokens, world, device)
         arena = ScratchArena(device, overlap=True)
         window_staging = (
@@ -481,31 +498,43 @@ def test_deepseek41_prepared_attention_wide_decode_and_verify_extend_fused_wo(
         out = torch.empty((tokens, 5120), dtype=torch.bfloat16, device=device)
         with monkeypatch.context() as mp:
             if not enable_fused:
-                mp.setattr(ds_attention, "_compressed_mla_mode", lambda **_kw: "decode")
                 mp.setattr(ds_attention, "_supports_fused_mxfp8_wo", lambda **_kw: False)
+            if force_extend:
+                orig_mla = ds_attention.PreparedCompressedMLA
+
+                def _extend_mla(*args, **kwargs):
+                    kwargs["mode"] = "extend"
+                    kwargs["decode_row_capacity"] = None
+                    return orig_mla(*args, **kwargs)
+
+                mp.setattr(ds_attention, "PreparedCompressedMLA", _extend_mla)
             with RecordedPreparationSession(
                 device=device,
-                checkpoint=f"ds41-wide-{mode}-{tokens}-{enable_fused}",
+                checkpoint=f"ds41-wide-{mode}-w{world}-t{tokens}-l{layer}-{enable_fused}-{force_extend}",
                 workload_schema=f"{mode}-fused-wo",
                 numerical_policy="checkpoint",
                 compile_workers=2,
             ) as session:
                 session.register_scratch(arena)
                 attn = ds_attention.PreparedAttention(
-                    0, weights, source, scratch, metadata, pool, rotary,
+                    layer, weights, source, scratch, metadata, pool, rotary,
                     mode=mode, world=world, session=session,
-                    name=f"{mode}.wide.{enable_fused}", workspace=arena,
+                    name=f"{mode}.wide.{enable_fused}.{force_extend}", workspace=arena,
                     window_staging=window_staging, mla_compute_mode="bf16",
                 )
-                assert attn.mla_mode == ("extend" if enable_fused else "decode")
                 assert attn.fused_mxfp8_wo is enable_fused
                 assert attn.attention.fused_mxfp8_wo is enable_fused
                 assert attn.output_projection.prequantized is enable_fused
                 session.tune(show_progress=False)
 
                 def step():
-                    selected = torch.full_like(scratch.selected, -1)
-                    result, record, _, _ = attn._run(source, metadata, (selected, None, None))
+                    if ratio:
+                        selected = torch.arange(128 // ratio, dtype=torch.int32, device=device).unsqueeze(0).expand(tokens, -1)
+                        sel_buf = torch.full_like(scratch.selected, -1)
+                        sel_buf[:, : selected.shape[1]].copy_(selected)
+                    else:
+                        sel_buf = torch.full_like(scratch.selected, -1)
+                    result, record, _, _ = attn._run(source, metadata, (sel_buf, None, None))
                     if mode == "verify":
                         attn.commit(counts, record, metadata)
                     out.copy_(result)
@@ -517,11 +546,11 @@ def test_deepseek41_prepared_attention_wide_decode_and_verify_extend_fused_wo(
 
                 graph = torch.cuda.CUDAGraph()
                 try:
-                    pool.window(0).copy_(seed_window)
+                    pool.window(layer).copy_(seed_window)
                     with session.capture(), torch.cuda.graph(graph):
                         compiled()
                     out.fill_(float("nan"))
-                    pool.window(0).copy_(seed_window)
+                    pool.window(layer).copy_(seed_window)
                     before = torch.cuda.memory_stats()["allocation.all.allocated"]
                     graph.replay()
                     torch.cuda.synchronize(device)
@@ -530,9 +559,12 @@ def test_deepseek41_prepared_attention_wide_decode_and_verify_extend_fused_wo(
                 finally:
                     graph.reset()
         assert torch.equal(replay_out[active_rows], eager_out[active_rows])
+        assert torch.equal(pool.window(layer)[inactive_states], seed_window[inactive_states])
         return replay_out
 
-    ref_out = build_and_run(enable_fused=False)
-    fused_out = build_and_run(enable_fused=True)
+    extend_ref_out = build_and_run(enable_fused=False, force_extend=True)
+    decode_ref_out = build_and_run(enable_fused=False, force_extend=False)
+    fused_out = build_and_run(enable_fused=True, force_extend=False)
     assert torch.isfinite(fused_out[active_rows]).all()
-    torch.testing.assert_close(fused_out[active_rows], ref_out[active_rows], atol=2e-2, rtol=2e-2)
+    assert torch.equal(fused_out[active_rows], extend_ref_out[active_rows])
+    torch.testing.assert_close(fused_out[active_rows], decode_ref_out[active_rows], atol=2e-2, rtol=2e-2)

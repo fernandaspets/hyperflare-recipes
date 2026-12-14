@@ -715,38 +715,35 @@ def _should_use_request_page_table(
     )
 
 
-def _compressed_mla_mode(*, mode: str, mla_tokens: int, heads: int) -> str:
-    """Select compressed sparse MLA execution mode from stage, token count, and local query heads.
+_EXTEND_HEAD_TOKEN_THRESHOLD = 1536
 
-    Prefill always uses single-pass ``extend`` and draft stays on ``decode``.
+
+def _is_wide_extend_stage(*, mode: str, mla_tokens: int, heads: int) -> bool:
+    """Return True when decode or verify has enough head-token occupancy for single-pass extend.
+
+    Prefill always runs ``extend`` and draft stays on ``decode``.
     Wide-head configurations (``heads >= 32``, e.g., DP-Attention 64H or TP2 32H)
-    switch ``decode`` and ``verify`` to ``extend`` once ``mla_tokens * heads >= 1536``
-    (``mla_tokens >= 24`` at 64H, ``mla_tokens >= 48`` at 32H). Narrower head
-    partitions (``heads < 32``, e.g., TP3 24H or TP4 16H) keep ``decode`` on split-KV
-    and switch ``verify`` to ``extend`` once ``mla_tokens >= 128`` and
-    ``mla_tokens * heads >= 1536``.
+    qualify for ``decode`` and ``verify`` once ``mla_tokens > 32`` and
+    ``mla_tokens * heads >= 1536`` (``mla_tokens >= 33`` at 64H, ``>= 48`` at 32H).
+    Narrower head partitions (``heads < 32``, e.g., TP3 24H, TP4 16H, or TP8 8H)
+    keep ``decode`` on split-KV and qualify ``verify`` once ``mla_tokens >= 128``
+    and ``mla_tokens * heads >= 1536`` (``>= 128`` at 24H/16H, ``>= 192`` at 8H).
     """
-    if mode == "prefill":
-        return "extend"
     tokens = int(mla_tokens)
     local_heads = int(heads)
+    if tokens <= 32 or tokens * local_heads < _EXTEND_HEAD_TOKEN_THRESHOLD:
+        return False
     if mode == "verify":
-        if tokens * local_heads >= 1536 and (local_heads >= 32 or tokens >= 128):
-            return "extend"
-        return "decode"
-    if mode == "decode" and local_heads >= 32 and tokens * local_heads >= 1536:
-        return "extend"
-    return "decode"
+        return local_heads >= 32 or tokens >= 128
+    if mode == "decode":
+        return local_heads >= 32
+    return False
 
 
-def _supports_fused_mxfp8_wo(*, mla_mode=None, mode=None, mla_tokens, heads, output_weight, angles, device):
+def _supports_fused_mxfp8_wo(*, mode: str, mla_tokens: int, heads: int, output_weight, angles, device) -> bool:
     """Return True when SM120/SM121 single-pass extend can fuse inv-RoPE MXFP8 WO into MLA."""
-    if mla_mode is None:
-        if mode is None:
-            raise ValueError("_supports_fused_mxfp8_wo requires mla_mode or mode")
-        mla_mode = _compressed_mla_mode(mode=mode, mla_tokens=mla_tokens, heads=heads)
     return (
-        mla_mode == "extend"
+        (mode == "prefill" or _is_wide_extend_stage(mode=mode, mla_tokens=mla_tokens, heads=heads))
         and mla_tokens > 32
         and heads % 8 == 0
         and angles is not None
@@ -915,12 +912,13 @@ class PreparedAttention:
             query_buf = scratch.query[:prefix_tokens]
             attended_buf = scratch.attended[:mla_tokens]
         local_heads = int(query_buf.shape[1])
-        mla_mode = _compressed_mla_mode(mode=mode, mla_tokens=mla_tokens, heads=local_heads)
-        self.mla_mode = mla_mode
         self.fused_mxfp8_wo = _supports_fused_mxfp8_wo(
-            mla_mode=mla_mode, mla_tokens=mla_tokens, heads=local_heads,
+            mode=mode, mla_tokens=mla_tokens, heads=local_heads,
             output_weight=output_weight, angles=self.angles, device=device,
         )
+        # Switch decode/verify to single-pass extend only when fused MXFP8 WO activates
+        # so unfused builds (pre-flashinfer#324, SM103, or mla_tokens <= 32) stay on split-KV decode.
+        mla_mode = "extend" if (mode == "prefill" or self.fused_mxfp8_wo) else "decode"
         attended_mxfp8_bases = None
         if self.fused_mxfp8_wo:
             val_shape, sr_shape, sm_shape = wo_projection.input_storage_shapes(

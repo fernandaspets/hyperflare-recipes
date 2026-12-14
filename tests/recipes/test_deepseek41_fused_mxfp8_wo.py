@@ -173,17 +173,9 @@ def test_supports_fused_mxfp8_wo_eligibility_matrix(monkeypatch):
             output_weight=w_tp2, angles=split_angles, device=cuda0,
         )
 
-    # Draft stays unfused; explicit mla_mode="decode" disables fusion even at wide shapes.
+    # Draft stays unfused even at wide shapes.
     assert not ds_attention._supports_fused_mxfp8_wo(
         mode="draft", mla_tokens=64, heads=64,
-        output_weight=w_h64, angles=split_angles, device=cuda0,
-    )
-    assert not ds_attention._supports_fused_mxfp8_wo(
-        mla_mode="decode", mla_tokens=64, heads=64,
-        output_weight=w_h64, angles=split_angles, device=cuda0,
-    )
-    assert ds_attention._supports_fused_mxfp8_wo(
-        mla_mode="extend", mla_tokens=64, heads=64,
         output_weight=w_h64, angles=split_angles, device=cuda0,
     )
 
@@ -237,38 +229,34 @@ def test_supports_fused_mxfp8_wo_eligibility_matrix(monkeypatch):
     )
 
 
-def test_compressed_mla_mode_cutoffs():
-    # Prefill always runs single-pass extend.
-    for heads in (16, 24, 64):
-        for tokens in (1, 16, 24, 128, 4096):
-            assert ds_attention._compressed_mla_mode(mode="prefill", mla_tokens=tokens, heads=heads) == "extend"
-
-    # Wide-head (>= 32 local query heads) switches decode and verify to extend at mla_tokens * heads >= 1536:
-    # 64H (DP-EP / TP1) flips at 24 tokens; 32H (TP2) stays decode at 24/32/47 and flips at 48 tokens.
+def test_wide_extend_stage_cutoffs():
+    # Wide-head (>= 32 local query heads) qualifies decode and verify for fused extend at
+    # mla_tokens > 32 and mla_tokens * heads >= 1536 (33+ at 64H, 48+ at 32H).
     for mode in ("decode", "verify"):
-        assert ds_attention._compressed_mla_mode(mode=mode, mla_tokens=23, heads=64) == "decode"
-        assert ds_attention._compressed_mla_mode(mode=mode, mla_tokens=24, heads=64) == "extend"
-        assert ds_attention._compressed_mla_mode(mode=mode, mla_tokens=512, heads=64) == "extend"
+        for tokens in (1, 23, 24, 32):
+            assert not ds_attention._is_wide_extend_stage(mode=mode, mla_tokens=tokens, heads=64)
+        assert ds_attention._is_wide_extend_stage(mode=mode, mla_tokens=33, heads=64)
+        assert ds_attention._is_wide_extend_stage(mode=mode, mla_tokens=512, heads=64)
         for tokens in (23, 24, 32, 47):
-            assert ds_attention._compressed_mla_mode(mode=mode, mla_tokens=tokens, heads=32) == "decode"
-        assert ds_attention._compressed_mla_mode(mode=mode, mla_tokens=48, heads=32) == "extend"
-        assert ds_attention._compressed_mla_mode(mode=mode, mla_tokens=512, heads=32) == "extend"
+            assert not ds_attention._is_wide_extend_stage(mode=mode, mla_tokens=tokens, heads=32)
+        assert ds_attention._is_wide_extend_stage(mode=mode, mla_tokens=48, heads=32)
+        assert ds_attention._is_wide_extend_stage(mode=mode, mla_tokens=512, heads=32)
 
-    # Narrow-head (< 32 local query heads) keeps decode in decode mode and switches verify at
+    # Narrow-head (< 32 local query heads) keeps decode in decode mode and qualifies verify at
     # max(128, ceil(1536 / heads)) tokens (128 for 16H/24H, 192 for 8H).
     for heads in (8, 16, 24):
         for tokens in (1, 24, 64, 128, 512):
-            assert ds_attention._compressed_mla_mode(mode="decode", mla_tokens=tokens, heads=heads) == "decode"
+            assert not ds_attention._is_wide_extend_stage(mode="decode", mla_tokens=tokens, heads=heads)
     for heads in (16, 24):
-        assert ds_attention._compressed_mla_mode(mode="verify", mla_tokens=127, heads=heads) == "decode"
-        assert ds_attention._compressed_mla_mode(mode="verify", mla_tokens=128, heads=heads) == "extend"
-    assert ds_attention._compressed_mla_mode(mode="verify", mla_tokens=191, heads=8) == "decode"
-    assert ds_attention._compressed_mla_mode(mode="verify", mla_tokens=192, heads=8) == "extend"
+        assert not ds_attention._is_wide_extend_stage(mode="verify", mla_tokens=127, heads=heads)
+        assert ds_attention._is_wide_extend_stage(mode="verify", mla_tokens=128, heads=heads)
+    assert not ds_attention._is_wide_extend_stage(mode="verify", mla_tokens=191, heads=8)
+    assert ds_attention._is_wide_extend_stage(mode="verify", mla_tokens=192, heads=8)
 
     # Draft stays in decode mode across widths and head counts.
     for heads in (16, 64):
         for tokens in (1, 24, 64, 128, 512):
-            assert ds_attention._compressed_mla_mode(mode="draft", mla_tokens=tokens, heads=heads) == "decode"
+            assert not ds_attention._is_wide_extend_stage(mode="draft", mla_tokens=tokens, heads=heads)
 
 
 def test_functional_fused_mxfp8_wo_fx_graph_elides_bf16_attended_buffer(monkeypatch):
@@ -514,22 +502,25 @@ def test_prepared_compressed_mla_and_fixture_validate_fused_mxfp8_geometry_and_d
 
 
 @pytest.mark.parametrize(
-    ("mode", "world", "tokens", "expected_mla_mode", "expected_fused", "expected_decode_cap"),
+    ("mode", "world", "tokens", "has_fused_b12x", "expected_mla_mode", "expected_fused", "expected_decode_cap"),
     [
-        ("decode", 4, 8, "decode", False, 8),
-        ("decode", 2, 32, "decode", False, 32),
-        ("decode", 2, 48, "extend", True, None),
-        ("decode", 1, 24, "extend", False, None),
-        ("decode", 1, 64, "extend", True, None),
-        ("verify", 2, 32, "decode", False, 32),
-        ("verify", 2, 48, "extend", True, None),
-        ("verify", 1, 64, "extend", True, None),
-        ("verify", 4, 128, "extend", True, None),
-        ("draft", 1, 64, "decode", False, 64),
+        ("decode", 4, 8, True, "decode", False, 8),
+        ("decode", 2, 32, True, "decode", False, 32),
+        ("decode", 2, 48, True, "extend", True, None),
+        ("decode", 1, 24, True, "decode", False, 24),
+        ("decode", 1, 32, True, "decode", False, 32),
+        ("decode", 1, 64, True, "extend", True, None),
+        ("decode", 1, 64, False, "decode", False, 64),
+        ("verify", 2, 32, True, "decode", False, 32),
+        ("verify", 2, 48, True, "extend", True, None),
+        ("verify", 1, 64, True, "extend", True, None),
+        ("verify", 4, 128, True, "extend", True, None),
+        ("verify", 4, 128, False, "decode", False, 128),
+        ("draft", 1, 64, True, "decode", False, 64),
     ],
 )
 def test_prepared_attention_wires_mla_mode_and_fused_wo(
-    monkeypatch, mode, world, tokens, expected_mla_mode, expected_fused, expected_decode_cap
+    monkeypatch, mode, world, tokens, has_fused_b12x, expected_mla_mode, expected_fused, expected_decode_cap
 ):
     from torch._subclasses.fake_tensor import FakeTensorMode
     from hyperflare_recipes.components.paged_batch import Metadata
@@ -537,7 +528,7 @@ def test_prepared_attention_wires_mla_mode_and_fused_wo(
     from hyperflare_recipes.recipes.deepseek41.pool import ContinuationPool
 
     _patch_cuda_arch(monkeypatch, capability=(12, 0))
-    monkeypatch.setattr(ds_attention, "supports_fused_mxfp8_wo", lambda: True)
+    monkeypatch.setattr(ds_attention, "supports_fused_mxfp8_wo", lambda: has_fused_b12x)
     monkeypatch.setattr(wo_projection, "input_storage_shapes", _stub_input_storage_shapes, raising=False)
     monkeypatch.setattr(ds_attention.sm103_projection, "is_sm103", lambda _d: False)
     monkeypatch.setattr(ds_attention.mla_norm_mxfp8, "is_supported", lambda _d: False)
@@ -613,7 +604,6 @@ def test_prepared_attention_wires_mla_mode_and_fused_wo(
             mode=mode, world=world, session=object(), name=f"{mode}.attn", workspace=None,
         )
 
-    assert attn.mla_mode == expected_mla_mode
     assert attn.fused_mxfp8_wo is expected_fused
     assert recorded["mla_kwargs"]["mode"] == expected_mla_mode
     assert recorded["mla_kwargs"]["decode_row_capacity"] == expected_decode_cap
