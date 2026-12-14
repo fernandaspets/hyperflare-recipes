@@ -1708,6 +1708,9 @@ class PreparedSpeculativeStateCommit:
                 num_warps = max(num_warps, 8)
             elif max(block_b, block_c) > 64:
                 num_warps = max(num_warps, 4)
+            launch_kwargs = {"num_warps": num_warps, "num_stages": 1}
+            if max(block_b, block_c) > 64:
+                launch_kwargs["maxnreg"] = 255
             torch.library.wrap_triton(_fused_speculative_commit_kernel)[(1,)](
                 state.generation, state.status, state.error_code, state.consumed_tokens,
                 state.generated_tokens, state.pending_token, state.max_new_tokens,
@@ -1741,7 +1744,7 @@ class PreparedSpeculativeStateCommit:
                 RUNNING_STATE=RUNNING, FINISHED_STATE=FINISHED, ERROR_STATE=ERROR,
                 ERR_INVALID_DIST=INVALID_DISTRIBUTION, ERR_DUP_SLOT=DUPLICATE_SLOT,
                 ERR_INVALID_SPEC=INVALID_SPECULATION,
-                num_warps=num_warps, num_stages=1, maxnreg=255,
+                **launch_kwargs,
             )
             if stage_pool:
                 state.consumed_tokens.copy_(consumed_stage)
