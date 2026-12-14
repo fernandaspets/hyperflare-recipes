@@ -320,7 +320,7 @@ def narrow_packed_speculative_shapes(
     max_fleet_concurrency: int,
     width: int,
     token_capacity: int | None = None,
-    graph_budget: int = 24,
+    graph_budget: int | None = 24,
 ) -> tuple[tuple[int, int], ...]:
     """Compact tile-aligned packed verification shapes for dual-catalog narrow graphs."""
     from ignition.components.capacity import speculative_token_capacity
@@ -347,7 +347,8 @@ def narrow_packed_speculative_shapes(
             total += upper - lower + 1
             interval(batch, lower, upper)
     narrow_cap = 24 + 4 * max(0, len(batches) - 6)
-    budget = max(len(shapes), min(int(graph_budget), narrow_cap))
+    resolved_budget = 24 if graph_budget is None else int(graph_budget)
+    budget = max(len(shapes), min(resolved_budget, narrow_cap))
     while len(shapes) < min(budget, total) and intervals:
         _, _, neg_batch, lower, upper = heapq.heappop(intervals)
         batch = -neg_batch

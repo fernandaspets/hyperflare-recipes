@@ -1280,3 +1280,14 @@ def test_narrow_catalog_sizing_shared_between_config_and_bootstrap(monkeypatch):
     assert cfg.narrow_pcie_all_reduce_tokens == direct.pcie_all_reduce_tokens
     assert cfg.narrow_packed_prefill_shapes == direct.packed_prefill_shapes
     assert cfg.narrow_packed_speculative_shapes == direct.packed_speculative_shapes
+
+
+def test_narrow_catalog_sizing_defaults_accept_none_graph_budget():
+    from hyperflare_recipes.recipes.deepseek41.config import narrow_catalog_sizing
+
+    default_sizing = narrow_catalog_sizing(max_fleet_concurrency=32, prefill_chunk=4096)
+    explicit_sizing = narrow_catalog_sizing(max_fleet_concurrency=32, prefill_chunk=4096, graph_budget=24)
+    assert default_sizing == explicit_sizing
+    assert narrow_packed_speculative_shapes(32, 8, graph_budget=None) == narrow_packed_speculative_shapes(
+        32, 8, graph_budget=24
+    )
