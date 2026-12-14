@@ -73,7 +73,8 @@ class PreparedCausalPrefixAllocation:
 
     ``submitted`` is the expected cohort, independent of proposal validation.
     Every submitted row must have ``source_valid`` set, a unique slot in
-    ``[0, request_capacity)``, a limit in ``[1, D + 1]``, and finite confidence
+    ``[0, request_capacity)`` (with ``request_capacity <= MAX_CAUSAL_PREFIX_CAPACITY``,
+    currently ``512``), a limit in ``[1, D + 1]``, and finite confidence
     in ``[0, 1]`` at all D positions. Padding is ignored. Any invalid submitted
     row, or more pending tokens than ``token_capacity``, clears both outputs
     for the entire cohort. Successful lengths include the pending token.
@@ -97,7 +98,7 @@ class PreparedCausalPrefixAllocation:
                 f"prefix allocation requires 1 <= batch <= request_capacity <= {MAX_CAUSAL_PREFIX_CAPACITY} "
                 "and positive depth within Int32 token lengths"
             )
-        if not isinstance(token_capacity, int) or not 0 <= token_capacity <= 2147483647:
+        if type(token_capacity) is not int or not 0 <= token_capacity <= 2147483647:
             raise ValueError("prefix token capacity must be a nonnegative Int32 value")
         if confidence.stride(0) <= 0 or confidence.stride(1) <= 0:
             raise ValueError("prefix confidence requires positive strides")

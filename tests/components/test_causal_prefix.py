@@ -91,7 +91,7 @@ def test_constructor_cuda_capacity_bounds_accept_through_max_capacity():
 
     assert MAX_CAUSAL_PREFIX_CAPACITY == 512
 
-    def build(batch, request_capacity):
+    def build(batch, request_capacity, *, token_capacity=None):
         confidence = torch.empty((batch, 7), dtype=torch.float32, device="cuda")
         return PreparedCausalPrefixAllocation(
             confidence,
@@ -101,7 +101,7 @@ def test_constructor_cuda_capacity_bounds_accept_through_max_capacity():
             torch.empty(batch, dtype=torch.int32, device="cuda"),
             torch.empty(batch, dtype=torch.int32, device="cuda"),
             torch.empty(batch, dtype=torch.bool, device="cuda"),
-            token_capacity=max(1, batch * 8),
+            token_capacity=max(1, batch * 8) if token_capacity is None else token_capacity,
             request_capacity=request_capacity,
         )
 
@@ -113,10 +113,13 @@ def test_constructor_cuda_capacity_bounds_accept_through_max_capacity():
         for batch, cap in ((0, 128), (129, 128), (1, 513), (513, 513), (1, True)):
             with pytest.raises(ValueError, match="prefix allocation requires"):
                 build(batch, cap)
+        with pytest.raises(ValueError, match="prefix token capacity"):
+            build(1, 64, token_capacity=True)
 
 
 def test_allocate_kernel_matches_oracle_above_64_in_interpreter():
     import os
+    from pathlib import Path
     import subprocess
     import sys
 
@@ -141,6 +144,8 @@ def check(conf_rows, slots, submitted, source_valid, limits, budget, capacity):
         conf, slots_t, sub_t, src_t, lim_t, out_len, out_val,
         conf.stride(0), conf.stride(1), batch, depth, budget, capacity,
         triton.next_power_of_2(batch),
+        num_warps=4,
+        enable_fp_fusion=False,
     )
     exp_len, exp_val = allocate(conf_rows, slots, submitted, source_valid, limits, budget, capacity)
     assert out_len.tolist() == exp_len, f"lengths mismatch for B={batch}"
@@ -185,5 +190,25 @@ tight_lim[99] = 1
 check(nan_conf, base_slots, base_sub, base_src, tight_lim, 200, 128)
 check(base_conf, base_slots, base_sub, base_src, base_lim, 127, 128)
 """
-    env = {**os.environ, "TRITON_INTERPRET": "1", "CUDA_VISIBLE_DEVICES": ""}
-    subprocess.run([sys.executable, "-c", script], env=env, check=True)
+    repo_root = Path(__file__).resolve().parents[2]
+    existing_pythonpath = os.environ.get("PYTHONPATH")
+    pythonpath = (
+        f"{repo_root}{os.pathsep}{existing_pythonpath}"
+        if existing_pythonpath
+        else str(repo_root)
+    )
+    env = {
+        **os.environ,
+        "PYTHONPATH": pythonpath,
+        "TRITON_INTERPRET": "1",
+        "CUDA_VISIBLE_DEVICES": "",
+    }
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=repo_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    assert result.returncode == 0, f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
