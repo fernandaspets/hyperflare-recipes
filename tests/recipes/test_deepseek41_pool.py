@@ -192,7 +192,7 @@ def test_interleaved_contract_registers_single_plane_and_preserves_selene_codec_
     assert slab_region["storage"]["offset"] == 0
     assert slab_region["storage"]["stride"] == 113_920
     assert slab_region["storage"]["nbytes"] == 113_920
-    assert slab_region["tokens_per_record"] == 1
+    assert slab_region["tokens_per_record"] == PAGE_TOKENS
 
     # State-pool codec fields are bit-for-bit identical between 8-plane and interleaved layouts.
     base_state_fields = [f for f in base_contract["cache"]["codec_layout"]["fields"] if f["buffer"] == "state_pool"]
@@ -217,11 +217,13 @@ def test_interleaved_contract_registers_single_plane_and_preserves_selene_codec_
     ]
 
 
-def test_interleaved_kv_pages_parameter_manifest_and_validation():
+def test_interleaved_kv_pages_parameter_manifest_and_validation(monkeypatch):
     from types import SimpleNamespace
+    from hyperflare_recipes.recipes.deepseek41 import pool as ds_pool
     from hyperflare_recipes.recipes.deepseek41.bootstrap import PreparationConfig, _default_parameters
     from hyperflare_recipes.recipes.deepseek41.sm103 import ExpertPlacement, SM103Config
 
+    monkeypatch.setattr(ds_pool, "supports_interleaved_kv_pages", lambda: True)
     base = RECIPE.parameters
     ctx = ParameterContext(recipe=RECIPE, world_size=4)
     assert base.interleaved_kv_pages is False
@@ -246,6 +248,9 @@ def test_interleaved_kv_pages_parameter_manifest_and_validation():
     sm103_ctx = ParameterContext(recipe=RECIPE, world_size=1, gpus=(sm103_gpu,))
     with pytest.raises(UsageError, match="SM103"):
         enabled.validate(sm103_ctx)
+    sm103_tp4_ctx = ParameterContext(recipe=RECIPE, world_size=4, gpus=(sm103_gpu,) * 4)
+    with pytest.raises(UsageError, match="SM103"):
+        enabled.validate(sm103_tp4_ctx)
 
     sm103_cfg = SM103Config(placements=(("layer0", ExpertPlacement(experts=1, host=(), hbm=(0,))),))
     with pytest.raises(ValueError, match="SM103"):
@@ -257,78 +262,64 @@ def test_interleaved_kv_pages_parameter_manifest_and_validation():
         )
 
 
-def test_reference_sm103_rejects_interleaved_kv_pages_before_side_effects():
+def test_prepare_rank_and_components_reject_interleaved_when_b12x_unsupported(tmp_path, monkeypatch):
     from types import SimpleNamespace
-    from hyperflare_recipes.recipes.deepseek41.bootstrap import (
-        _assemble_reference_prepared_model,
-        _prepare_reference_rank,
-        _reject_reference_sm103_interleaved_kv_pages,
-        prepare_rank,
+    from hyperflare_recipes.components import compressed_mla as comp_mla
+    from hyperflare_recipes.components import mxfp4_indexer as comp_idx
+    from hyperflare_recipes.recipes.deepseek41 import bootstrap as ds_bootstrap
+    from hyperflare_recipes.recipes.deepseek41 import pool as ds_pool
+
+    monkeypatch.setattr(comp_mla, "supports_strided_kv_pages", lambda: False)
+    monkeypatch.setattr(ds_pool, "supports_interleaved_kv_pages", lambda: False)
+
+    # Programmatic component constructors reject strided indexed/index_k_cache views when unsupported.
+    strided_latent = torch.empty_strided((2, 18_432), (113_920, 1), dtype=torch.uint8)
+    strided_index = torch.empty_strided((2, 4_352), (113_920, 1), dtype=torch.uint8)
+    with pytest.raises(ValueError, match="strided interleaved KV slab support"):
+        comp_mla.PreparedCompressedCacheWriter(
+            torch.zeros((4, 512), dtype=torch.bfloat16),
+            strided_latent,
+            torch.zeros((4,), dtype=torch.int64),
+            page_size=64,
+            kind="indexed",
+            session=object(),
+            name="writer",
+        )
+    with pytest.raises(ValueError, match="strided interleaved KV slab support"):
+        comp_mla.PreparedCompressedMLA(
+            torch.zeros((4, 16, 512), dtype=torch.bfloat16),
+            torch.zeros((2, 128 * 528), dtype=torch.uint8),
+            torch.zeros((4, 128), dtype=torch.int32),
+            torch.zeros((4,), dtype=torch.int32),
+            torch.zeros((16,), dtype=torch.float32),
+            torch.zeros((4, 16, 512), dtype=torch.bfloat16),
+            indexed=strided_latent,
+            session=object(),
+            name="mla",
+            workspace=None,
+        )
+    with pytest.raises(ValueError, match="strided interleaved KV slab support"):
+        comp_idx.PreparedMXFP4Indexer(
+            torch.zeros((4, 32, 128), dtype=torch.bfloat16),
+            torch.zeros((4, 32), dtype=torch.float32),
+            strided_index,
+            torch.zeros((4, 2), dtype=torch.int32),
+            torch.zeros((4,), dtype=torch.int32),
+            torch.zeros((1,), dtype=torch.int32),
+            torch.zeros((4, 512), dtype=torch.int32),
+            page_size=64,
+            session=object(),
+            name="idx",
+            workspace=None,
+        )
+
+    # prepare_rank enforces the b12x guard fail-closed before touching checkpoint/weights/pool.
+    cfg = ds_bootstrap.PreparationConfig(
+        parameters=replace(RECIPE.parameters, interleaved_kv_pages=True),
+        devices=(0, 1, 2, 3),
     )
-
-    touched: list[str] = []
-
-    class _NoTouchSentinel:
-        def __init__(self, label: str):
-            object.__setattr__(self, "_label", label)
-
-        def __getattr__(self, name: str):
-            touched.append(f"{object.__getattribute__(self, '_label')}.{name}")
-            raise AssertionError(f"unexpected access to {touched[-1]}")
-
-        def __fspath__(self):
-            touched.append(f"{object.__getattribute__(self, '_label')}.__fspath__")
-            raise AssertionError(f"unexpected fspath on {touched[-1]}")
-
-    # Stub configs without an interleaved_kv_pages attribute default to False.
-    _reject_reference_sm103_interleaved_kv_pages(SimpleNamespace())
-
-    msg = "reference SM103 preparation does not support --interleaved-kv-pages"
-
-    # 1. Public prepare_rank -> _prepare_reference_rank path rejects before
-    # touching snapshot, storage, checkpoint metadata, or CUDA.
-    with pytest.raises(ValueError, match=msg):
-        prepare_rank(
-            _NoTouchSentinel("snapshot"),
-            SimpleNamespace(
-                sm103=_NoTouchSentinel("sm103"),
-                interleaved_kv_pages=True,
-                autotune_effort="default",
-            ),
-            rank=0,
-            group=None,
-            core_storage=_NoTouchSentinel("core_storage"),
-        )
-    assert touched == []
-
-    # 2. Direct _prepare_reference_rank caller rejects before any preparation side effect.
-    with pytest.raises(ValueError, match=msg):
-        _prepare_reference_rank(
-            _NoTouchSentinel("snapshot"),
-            SimpleNamespace(interleaved_kv_pages=True),
-            rank=0,
-            group=None,
-            core_storage=_NoTouchSentinel("core_storage"),
-        )
-    assert touched == []
-
-    # 3. Direct _assemble_reference_prepared_model caller rejects before touching
-    # model, metadata_path, storage, session, or CUDA.
-    with pytest.raises(ValueError, match=msg):
-        _assemble_reference_prepared_model(
-            model=_NoTouchSentinel("model"),
-            config=SimpleNamespace(interleaved_kv_pages=True),
-            metadata_path=_NoTouchSentinel("metadata_path"),
-            snapshot_name="",
-            identity="",
-            session=_NoTouchSentinel("session"),
-            core_storage=_NoTouchSentinel("core_storage"),
-            sequence=_NoTouchSentinel("sequence"),
-            frame=_NoTouchSentinel("frame"),
-            weights_bytes=0,
-            tier_bytes=0,
-        )
-    assert touched == []
+    with pytest.raises(RuntimeError, match="strided interleaved KV slab support"):
+        ds_bootstrap.prepare_rank(tmp_path, cfg, rank=0, group=None, core_storage=SimpleNamespace())
 
 
 def test_mxfp4_indexer_fixture_wraps_interleaved_non_distinct_page_table():

@@ -41,6 +41,39 @@ def checkpoint_encoding(name, dtype, shape):
     return c.default_field_encoding(name, dtype, shape)
 
 
+def _validate_plane_encoding(encoding, *, offset: int, length: int, label: str) -> int:
+    if not isinstance(encoding, c.CodecEncoding):
+        encoding = c.CodecEncoding(int(encoding))
+    if offset % encoding.offset_alignment != 0:
+        raise ValueError(
+            f"codec field {label} offset {offset} must align to {encoding.offset_alignment} bytes"
+        )
+    if length <= 0 or length % encoding.block_bytes != 0:
+        raise ValueError(
+            f"codec field {label} length {length} must be a positive multiple of {encoding.block_bytes} bytes"
+        )
+    return int(encoding)
+
+
+def _expand_plane_fields(buffer_name: str, base_offset: int, planes, dtype):
+    fields = []
+    for plane in planes:
+        offset = base_offset + plane.offset
+        encoding = _validate_plane_encoding(
+            checkpoint_encoding(plane.name, dtype, (plane.nbytes,)),
+            offset=offset,
+            length=plane.nbytes,
+            label=f"{buffer_name}:{plane.name}",
+        )
+        fields.append(dict(
+            buffer=buffer_name,
+            offset=offset,
+            length=plane.nbytes,
+            encoding=encoding,
+        ))
+    return fields
+
+
 def _expand_interleaved_codec_layout(codec_layout, pool):
     """Expand single-slab KV codec fields into typed per-plane slices for Selene."""
     kv_slab = getattr(pool, "kv_slab", None)
@@ -66,39 +99,14 @@ def _expand_interleaved_codec_layout(codec_layout, pool):
             and entry["offset"] == state_kv.offset
             and entry["length"] == slab_bytes
         ):
-            base = state_kv.offset
-            for plane in planes:
-                encoding = c._validate_codec_encoding(
-                    checkpoint_encoding(plane.name, kv_slab.dtype, (plane.nbytes,)),
-                    offset=base + plane.offset,
-                    length=plane.nbytes,
-                    label=f"state_pool:{plane.name}",
-                )
-                expanded.append(dict(
-                    buffer="state_pool",
-                    offset=base + plane.offset,
-                    length=plane.nbytes,
-                    encoding=encoding,
-                ))
+            expanded.extend(_expand_plane_fields("state_pool", state_kv.offset, planes, kv_slab.dtype))
             expanded_state = True
         elif (
             entry["buffer"] == slab_buffer
             and entry["offset"] == 0
             and entry["length"] == slab_bytes
         ):
-            for plane in planes:
-                encoding = c._validate_codec_encoding(
-                    checkpoint_encoding(plane.name, kv_slab.dtype, (plane.nbytes,)),
-                    offset=plane.offset,
-                    length=plane.nbytes,
-                    label=f"{slab_buffer}:{plane.name}",
-                )
-                expanded.append(dict(
-                    buffer=slab_buffer,
-                    offset=plane.offset,
-                    length=plane.nbytes,
-                    encoding=encoding,
-                ))
+            expanded.extend(_expand_plane_fields(slab_buffer, 0, planes, kv_slab.dtype))
             expanded_cache = True
         else:
             expanded.append(entry)
@@ -113,7 +121,7 @@ def prepare(signatures, buffers, pool, *, image_slots=4, page_tokens, draft_lag,
     kv_slab = getattr(pool, "kv_slab", None)
     if kv_slab is not None:
         regions.append(c.history_region(buffers, "cache." + INTERLEAVED_KV_SLAB_NAME, kv_slab,
-            p.PAGED_LATENT, tokens_per_record=1))
+            p.PAGED_LATENT, tokens_per_record=page_tokens))
     else:
         for name, tensor in pool.pages.items():
             layer = int(name.split(".")[0].removeprefix("layer"))

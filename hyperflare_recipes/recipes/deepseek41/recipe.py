@@ -124,8 +124,9 @@ class DeepSeek41Parameters(RecipeParameters):
         scope=ParameterScope.COMBINE,
         default_label="off",
         help="pack all eight compressed latent and MXFP4 index KV planes into one"
-             " 256B-aligned [pages, 113920] KV slab so host/NVMe page transfers"
-             " and partial-page snapshots issue one contiguous copy per page",
+             " 256B-aligned contiguous KV slab (113,920 B/page on DeepSeek V4.1-Flash)"
+             " so host/NVMe page transfers and partial-page snapshots issue one"
+             " contiguous copy per page",
         status_label=lambda v: "interleaved KV slab" if v else None,
         in_dict=False,
     )
@@ -263,14 +264,11 @@ class DeepSeek41Parameters(RecipeParameters):
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
         if self.interleaved_kv_pages and any(gpu.capability == (10, 3) for gpu in context.gpus):
-            raise UsageError("reference SM103 preparation does not support --interleaved-kv-pages")
+            raise UsageError("--interleaved-kv-pages is not supported on SM103; select SM120 or SM121 GPUs")
         if self.interleaved_kv_pages:
-            from .pool import supports_interleaved_kv_pages
+            from .pool import require_interleaved_kv_pages_support
 
-            if not supports_interleaved_kv_pages():
-                raise UsageError(
-                    "--interleaved-kv-pages requires a b12x build with strided interleaved KV slab support"
-                )
+            require_interleaved_kv_pages_support(UsageError)
         if self.speculation is not None and self.speculation.method == "dfly2":
             if self.speculation.draft_tokens < 1:
                 raise UsageError("DeepSeek V4.1 DFly2 requires positive draft depth")

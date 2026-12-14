@@ -729,15 +729,7 @@ def _bind_reference_draft_heads(model, config):
     model.bind_draft_heads(draft_head=draft_head, target_head=target_head, markov_head=markov_head)
 
 
-def _reject_reference_sm103_interleaved_kv_pages(config) -> None:
-    if getattr(config, "interleaved_kv_pages", False):
-        raise ValueError(
-            "reference SM103 preparation does not support --interleaved-kv-pages"
-        )
-
-
 def _prepare_reference_rank(snapshot, config, *, rank, group, progress=None, core_storage=None):
-    _reject_reference_sm103_interleaved_kv_pages(config)
     import gc
     from deepinfer.model_executor.execution_settings import ExecutionSettings
     from deepinfer.model_executor.parallel_utils.parallel_state import LocalProcessGroup, PG
@@ -871,7 +863,6 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
                                        session, core_storage, sequence, frame, weights_bytes,
                                        tier_bytes, has_vision=True, progress=None,
                                        compute_sm_count=0):
-    _reject_reference_sm103_interleaved_kv_pages(config)
     import inspect
     from hyperflare_recipes.components.speculation import SpeculativeRngState
     from ignition.preparation.compilation import _OPTIONS as _COMPILE_OPTIONS
@@ -1576,6 +1567,10 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                                        progress=progress, core_storage=core_storage)
     if core_storage is None:
         raise ValueError("DeepSeek preparation requires core storage")
+    if config.interleaved_kv_pages:
+        from .pool import require_interleaved_kv_pages_support
+
+        require_interleaved_kv_pages_support()
     snapshot = Path(snapshot).resolve()
     shard = TensorParallelShard(rank, len(config.devices))
     lcm_shards = config.lcm_shards
@@ -1711,20 +1706,12 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         device=device, sequence=sequence, frame=frame, host_allocator=core_storage.host_allocate, progress=progress,
         shard=shard, lcm_shards=lcm_shards)
     with phase(progress, "Allocate model state and collectives"):
-        interleaved_kv_pages = bool(getattr(config, "interleaved_kv_pages", False))
-        if interleaved_kv_pages:
-            from .pool import supports_interleaved_kv_pages
-
-            if not supports_interleaved_kv_pages():
-                raise RuntimeError(
-                    "--interleaved-kv-pages requires a b12x build with strided interleaved KV slab support"
-                )
-        interleaved_kwargs = {"interleaved_kv_pages": True} if interleaved_kv_pages else {}
+        interleaved_kv_pages = config.interleaved_kv_pages
         layout = continuation_layout(
             weights.config,
             dspark=config.dspark and not config.is_dfly2,
             dfly2=config.is_dfly2,
-            **interleaved_kwargs,
+            interleaved_kv_pages=interleaved_kv_pages,
         )
         snapshots = layout.snapshot_capacity(config.snapshot_budget_bytes)
         if snapshots < 1:
@@ -1735,14 +1722,15 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         pages = (config.prefill_chunk_size + PAGE_TOKENS - 1) // PAGE_TOKENS + 2 * slots
         if config.kv_pages is not None:
             pages = config.kv_pages
-        bytes_per_page = page_bytes(weights.config, **interleaved_kwargs)
+        bytes_per_page = page_bytes(weights.config, interleaved_kv_pages=interleaved_kv_pages)
         total_memory = virtual_device_memory(device, group, tuning_replica=config.tuning_replica)
         max_row_bytes = min(total_memory, 64 << 30)
         pool = ContinuationPool.allocate(weights.config, state_rows + 1, pages, device,
             storage=core_storage, maximum_pages=total_memory // bytes_per_page,
             maximum_rows=max(state_rows + 1, max_row_bytes // layout.row_bytes),
             backed_slots=min(state_rows + 1, 1 + execution_rows + slots),
-            dspark=config.dspark and not config.is_dfly2, dfly2=config.is_dfly2, **interleaved_kwargs)
+            dspark=config.dspark and not config.is_dfly2, dfly2=config.is_dfly2,
+            interleaved_kv_pages=interleaved_kv_pages)
         requests = DeviceRequestState.allocate(device, vocab_size=129280, capacity=slots)
         has_steering = getattr(weights, "steering", None) is not None
         inputs = BatchInputs.allocate(
